@@ -11,6 +11,10 @@ $(TARGET): src/main.cpp src/decode_batches.hpp src/engine.hpp src/orpo_pairs.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) src/main.cpp $(LDFLAGS) -o $(TARGET)
 
+build/metal_rl_worker: src/rl_worker.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp src/lookup.hpp src/lookup_policy.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) src/rl_worker.cpp $(LDFLAGS) -o $@
+
 build/test_cache_gate_up: tests/cache_gate_up.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
