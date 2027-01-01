@@ -29,7 +29,8 @@ struct ClusterContext {
 
   // Coalesced single-shot AllReduce: packs all LoRA gradients into ONE contiguous 1D buffer
   // so 84 LoRA tensors traverse the LAN ring in 1 round-trip instead of 84!
-  void all_reduce_coalesced(std::vector<mx::array>& grads, float scale) const {
+  void all_reduce_coalesced(std::vector<mx::array>& grads, float scale,
+                            bool start_early = false) const {
     if (world_size <= 1 || grads.empty()) return;
     std::vector<mx::array> flat;
     std::vector<mx::Shape> shapes;
@@ -44,7 +45,11 @@ struct ClusterContext {
       if (i + 1 < grads.size()) split_pts.push_back(acc);
     }
     mx::array packed = mx::concatenate(flat, 0);
-    mx::array reduced = mx::distributed::all_sum(packed, group) * scale;
+    auto total = mx::distributed::all_sum(packed, group);
+    // Start just the collective. Scaling and the optimizer stay on the GPU
+    // and consume its result after any independent prefix computation.
+    if (start_early) mx::async_eval(total);
+    mx::array reduced = total * scale;
     auto parts = mx::split(reduced, split_pts, 0);
     for (size_t i = 0; i < grads.size(); ++i) {
       grads[i] = mx::reshape(parts[i], shapes[i]);

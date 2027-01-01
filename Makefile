@@ -94,3 +94,7 @@ build/test_gqa_mma: tests/gqa_mma.cpp src/engine.hpp src/work.hpp src/kernels.hp
 test-gqa-mma: build/test_gqa_mma
 	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
 	./$< "$(MODEL)"
+
+build/test_orpo_overlap: tests/orpo_overlap.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@

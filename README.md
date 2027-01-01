@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v20`)
+## Performance Progression (`v0` Baseline → `v21`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -31,6 +31,21 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v18`** | **6th `.metal` kernel `train_res_rmsnorm_bf16` (`custom_vjp`, `-312` dispatches/step)** | `154.6 tok/s` (`77.0` Mini) | **`833.2 tok/s`** (`7.68 ms`) | **`1,825.9 tok/s` (`8.40` TFLOPS, Mini `625.8`!)** | **`1,653.1 tok/s` Q4 (`9.12` TFLOPS, `<10 GiB` RAM!)** |
 | **`v19`** | Shared causal attention for preference pairs | `156.2 tok/s` | `715.1 tok/s` | `1,822.2 tok/s` | **`1,701.7 tok/s` Q4** |
 | **`v20`** | GQA query fold onto MMA attention | `156.0 tok/s` | `714.9 tok/s` | **`1,949.3 tok/s`** (`657.8` Mini) | `1,695.9 tok/s` Q4 |
+| **`v21`** | Overlap gradient reduction | — | — | — | **`1,732.4 tok/s` Q4** |
+
+### Overlap gradient reduction with the frozen prefix
+
+The two Macs sustained **1,732.4 input tok/s** (1.692 pairs/s, 9.52 effective TFLOPS) over 12 timed updates. Counting the shared prompt once gives 1,299.3 tok/s. Peak active memory was 9,714 MiB on the Pro and 7,894 MiB on the Mini.
+
+```sh
+bash scripts/launch_cluster.sh --q4 --g128 --test-kernels --batch 128 --lora-start 16 --cache-decode-all --cache-train-all --cache-head --orpo-steps 12 --share-prompts --bf16-blocks --bf16-head --rank0-pairs 2 --share-attention --overlap-reduce
+```
+
+The chart records training on v19 with this change. The v20 merge changed only the inference path. A second 12-step run after the merge shared the Pro with another MLX training job and reached 1,518.9 tok/s. The history records it separately.
+
+With `--overlap-reduce`, both ranks start the packed gradient sum while the GPU can run the next step's frozen layers. The next trainable layer depends on the updated adapters. Each step recomputes its prefix, uses the same global batch and synchronizes the same FP32 gradients as v19. The timed region includes the last reduction and parameter update. The serial schedule still applies with one rank, one step or no frozen prefix.
+
+Two four-step comparisons with reversed order measured 1,698.4 → 1,743.3 tok/s (+2.6%) and 1,661.9 → 1,735.6 tok/s (+4.4%). On both machines the local losses, synchronized gradients and updated adapter tensors matched exactly at every step. Build `make build/test_orpo_overlap` locally on each Mac, then run `build/test_orpo_overlap --model CHECKPOINT --backend ring` with the benchmark's rank and hostfile settings. The test also covers a one-step run.
 
 ### Batched decode attention on the matrix kernel
 

@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
       orpo.prompts = mrl::PromptMode::shared;
       orpo.share_attention = true;
     }
+    else if (a == "--overlap-reduce") orpo.overlap_reduce = true;
     else if (a == "--bf16-blocks") orpo.bf16_blocks = true;
     else if (a == "--bf16-head") orpo.bf16_head = true;
     else if (a == "--rloo") orpo.use_rloo = true;
@@ -155,6 +156,10 @@ int main(int argc, char** argv) {
       std::cout << "ORPO mixed precision, " << (orpo.bf16_blocks ? "BF16" : "standard")
                 << " blocks, FP32 adapters, " << (orpo.bf16_head ? "BF16" : "FP32")
                 << " vocabulary projection\n" << std::flush;
+    if (orpo.overlap_reduce && cluster.rank == 0)
+      std::cout << "ORPO gradient reduction overlaps "
+                << (cluster.world_size > 1 && lora_start > 0 ? orpo_steps - 1 : 0)
+                << " frozen prefix passes\n" << std::flush;
     double train_tok_s = eng.bench_distributed_orpo(cluster, seq_len, orpo_steps, lora_start, orpo);
     double flops = eng.work().orpo_flops(seq_len, seq_len - 1 - prompt_len, lora_start,
                                          eng.LORA_RANK, prompts == mrl::PromptMode::shared ? prompt_len : 0,

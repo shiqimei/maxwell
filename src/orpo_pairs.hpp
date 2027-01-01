@@ -18,11 +18,13 @@ struct OrpoOptions {
   bool bf16_head = false;
   bool share_attention = false;
   bool use_rloo = false;
+  bool overlap_reduce = false;
 };
 
 struct OrpoStep {
   mx::array loss;
   std::vector<mx::array> gradients;
+  std::vector<mx::array> parameters;  // Post-update snapshot for tests only.
 };
 
 // Chosen rows precede rejected rows. A shared pair stores [prompt, chosen,

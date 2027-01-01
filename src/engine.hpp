@@ -924,11 +924,16 @@ struct MiniCPM5Engine {
       mx::eval(xp);  // Flushes prefix command buffer -> zero watchdog risk + frees prefix activations!
       auto vg = mx::value_and_grad([&](const std::vector<mx::array>& p) { return tail_orpo_fn(xp, p); }, argnums);
       auto [vals, grads] = vg(params);
-      cluster.all_reduce_coalesced(grads, inv_tot);
+      // The next frozen prefix is independent of this update. Its trainable
+      // tail consumes the updated parameters and waits on the collective.
+      // Always finish the last update before stopping the benchmark clock.
+      bool overlap = opts.overlap_reduce && cluster.world_size > 1 &&
+                     lora_start > 0 && s + 1 < n_steps;
+      cluster.all_reduce_coalesced(grads, inv_tot, overlap);
       for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * grads[i];
-      mx::eval(params);
+      if (!overlap) mx::eval(params);
       mx::eval(vals);
-      if (audit) audit->push_back({vals[0], grads});
+      if (audit) audit->push_back({vals[0], grads, params});
     }
     double dt = elapsed_s(t0) / n_steps;
     return (static_cast<double>(total_pairs_per_step) * 2.0 * seq_len) / dt;
