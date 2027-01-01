@@ -116,6 +116,16 @@ struct RLWorker {
     sync_lora_to_inference();
   }
 
+  void avg_lora(const std::string& other_path, float w_self, float w_other) {
+    auto [m, meta] = mx::load_safetensors(other_path);
+    for (size_t i = 0; i < params.size(); ++i) {
+      mx::array op = mx::astype(m.at("p" + std::to_string(i)), mx::float32);
+      params[i] = params[i] * w_self + op * w_other;
+    }
+    mx::eval(params);
+    sync_lora_to_inference();
+  }
+
   // Persistent Multi-Turn Delta-KV Cache Session (eliminates 7x multi-turn re-prefill!)
   struct Session {
     bool active = false;
@@ -1488,6 +1498,12 @@ int main(int argc, char** argv) {
       std::string p;
       std::cin >> p;
       worker.load_lora(p);
+      std::cout << "OK\n" << std::flush;
+    } else if (cmd == "AVG_LORA") {
+      std::string p;
+      float ws, wo;
+      std::cin >> p >> ws >> wo;
+      worker.avg_lora(p, ws, wo);
       std::cout << "OK\n" << std::flush;
     } else if (cmd == "ORPO") {
       float lr, beta;
