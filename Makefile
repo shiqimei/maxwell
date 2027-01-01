@@ -15,6 +15,11 @@ build/metal_rl_worker: src/rl_worker.cpp src/engine.hpp src/orpo_pairs.hpp src/w
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) src/rl_worker.cpp $(LDFLAGS) -o $@
 
+.PHONY: test-worker
+test-worker: build/metal_rl_worker
+	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
+	bash tests/worker_rpc.sh ./$< "$(MODEL)" benchmarks/lookup.ids
+
 build/test_cache_gate_up: tests/cache_gate_up.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@

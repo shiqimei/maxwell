@@ -236,3 +236,14 @@ make
 # 2-node cluster (Jarvis + Mac Mini):
 bash scripts/launch_cluster.sh --q4 --batch 64
 ```
+
+### Persistent worker
+
+Build with the local MLX headers and libraries on each Mac. The worker uses the same attention compatibility wrapper for masked prefill and decode on MLX 0.32 and 0.33.
+
+```sh
+make test-worker MODEL="$MODEL" MLX_ROOT="$MLX_ROOT"
+./build/metal_rl_worker "$MODEL"
+```
+
+The [line protocol](src/rl_worker.cpp) accepts token IDs on stdin after `READY`. The test compares a short greedy response on its own and in two left-padded slots beside a longer prompt. It then runs ORPO and RLOO updates, merges the adapters and generates again without reloading the model. It checks finite losses on each device. The two MLX builds may round differently.

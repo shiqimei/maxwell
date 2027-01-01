@@ -270,11 +270,11 @@ struct MiniCPM5Engine {
   template <typename Str>
   static mx::array sdpa_compat(
       const mx::array& q, const mx::array& k, const mx::array& v, float scale, const Str& mask_mode,
-      bool force_fused = true) {
-    if constexpr (requires { mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, std::nullopt, std::nullopt, true); }) {
-      return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, std::nullopt, std::nullopt, force_fused);
+      bool force_fused = true, const std::optional<mx::array>& mask = std::nullopt) {
+    if constexpr (requires { mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, mask, std::nullopt, true); }) {
+      return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, mask, std::nullopt, force_fused);
     } else {
-      return mx::fast::scaled_dot_product_attention(q, k, v, scale, mask_mode);
+      return mx::fast::scaled_dot_product_attention(q, k, v, scale, mask_mode, mask);
     }
   }
 

@@ -156,7 +156,7 @@ struct RLWorker {
       k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, pref_rope_off);
       k_cache[i] = mx::slice_update(k_cache[i], k, {0, 0, 0, 0}, {B, mrl::MiniCPM5Engine::N_KV, max_p, mrl::MiniCPM5Engine::HEAD_DIM});
       v_cache[i] = mx::slice_update(v_cache[i], v, {0, 0, 0, 0}, {B, mrl::MiniCPM5Engine::N_KV, max_p, mrl::MiniCPM5Engine::HEAD_DIM});
-      mx::array o = mx::fast::scaled_dot_product_attention(q, k, v, mrl::MiniCPM5Engine::ATTN_SCALE, -1, "", pref_mask, std::nullopt, true);
+      mx::array o = eng.sdpa_compat(q, k, v, eng.ATTN_SCALE, "", true, pref_mask);
       o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B, max_p, mrl::MiniCPM5Engine::Q_DIM});
       x = mx::add(x, L.w_o.forward(o));
       mx::array h2 = mx::fast::rms_norm(x, L.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
@@ -222,11 +222,11 @@ struct RLWorker {
         k_cache[i] = mx::slice_update(k_cache[i], k, {0, 0, pos, 0}, {B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
         v_cache[i] = mx::slice_update(v_cache[i], v, {0, 0, pos, 0}, {B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
 
-        mx::array o = mx::fast::scaled_dot_product_attention(
+        mx::array o = eng.sdpa_compat(
             q,
             mx::slice(k_cache[i], {0, 0, 0, 0}, {B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
             mx::slice(v_cache[i], {0, 0, 0, 0}, {B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
-            mrl::MiniCPM5Engine::ATTN_SCALE, -1, "", dec_mask, std::nullopt, true);
+            eng.ATTN_SCALE, "", true, dec_mask);
         mx::array attn_out = L.w_o.forward(mx::reshape(o, {B, 1, mrl::MiniCPM5Engine::Q_DIM}));
         auto [x1, h_mlp] = eng.fused_res_rmsnorm(xd, attn_out, L.post_norm);
         xd = x1;
