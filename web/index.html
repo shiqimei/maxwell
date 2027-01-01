@@ -1,0 +1,838 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Maxwell — Harbor-Extended RaaS &amp; RL Observatory</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --sidebar: #f7f7f8;
+      --surface: #ffffff;
+      --surface-muted: #fafafa;
+      --border: #e4e4e7;
+      --text: #09090b;
+      --text-muted: #71717a;
+      --accent: #18181b;
+      --pill-active: #ececef;
+      --green: #16a34a;
+      --green-bg: #dcfce7;
+      --red: #dc2626;
+      --red-bg: #fee2e2;
+      --amber: #d97706;
+      --amber-bg: #fef3c7;
+      --blue: #2563eb;
+      --blue-bg: #dbeafe;
+      --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      min-height: 100vh;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    /* Harbor-style clean sidebar */
+    aside {
+      width: 228px;
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      padding: 12px 10px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 6px 10px 14px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 10px;
+    }
+    .brand-logo {
+      width: 24px;
+      height: 24px;
+      background: #18181b;
+      color: #fff;
+      border-radius: 6px;
+      display: grid;
+      place-items: center;
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 13px;
+    }
+    .brand-name { font-weight: 600; font-size: 14px; letter-spacing: 0.02em; }
+    .brand-sub { font-size: 10px; color: var(--text-muted); font-family: var(--mono); }
+    .nav-section {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+      padding: 10px 10px 4px;
+      font-weight: 600;
+    }
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 11px;
+      border-radius: 8px;
+      color: #52525b;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 450;
+      transition: background 0.12s, color 0.12s;
+      user-select: none;
+    }
+    .nav-item:hover { background: #efeff2; color: var(--text); }
+    .nav-item.active { background: var(--pill-active); color: var(--text); font-weight: 550; }
+    .nav-item svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.7; flex-shrink: 0; }
+    .nav-badge {
+      margin-left: auto;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      background: #fff;
+      border: 1px solid var(--border);
+      padding: 0 6px;
+      border-radius: 99px;
+    }
+    .sidebar-footer {
+      margin-top: auto;
+      padding: 10px;
+      border-top: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    .live-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      margin-right: 6px;
+      box-shadow: 0 0 0 2px var(--green-bg);
+    }
+    .live-dot.idle { background: #a1a1aa; box-shadow: none; }
+
+    /* Main workspace */
+    main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      height: 52px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 24px;
+      background: var(--bg);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .header-title { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+    .header-actions { display: flex; align-items: center; gap: 10px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 99px;
+      font-size: 11px;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+    }
+    .pill.green { color: var(--green); background: var(--green-bg); border-color: #bbf7d0; }
+    .pill.red { color: var(--red); background: var(--red-bg); border-color: #fecaca; }
+    .pill.amber { color: var(--amber); background: var(--amber-bg); border-color: #fde68a; }
+    .pill.blue { color: var(--blue); background: var(--blue-bg); border-color: #bfdbfe; }
+    .btn {
+      padding: 5px 11px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #fff;
+      font-size: 12px;
+      cursor: pointer;
+      color: var(--text);
+      font-family: var(--sans);
+    }
+    .btn:hover { background: var(--surface-muted); }
+
+    .content { padding: 20px 24px 40px; max-width: 1440px; width: 100%; }
+
+    /* Cards & Grids */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+    .kpi-label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-val { font-family: var(--mono); font-size: 24px; font-weight: 650; margin-top: 4px; }
+    .kpi-sub { font-family: var(--mono); font-size: 11px; color: var(--text-muted); margin-top: 3px; }
+
+    .two-col { display: grid; grid-template-columns: 1.4fr 1fr; gap: 14px; margin-bottom: 18px; }
+    @media (max-width: 960px) { .two-col { grid-template-columns: 1fr; } }
+
+    .card-title {
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* Sparkline */
+    .spark-wrap { width: 100%; height: 140px; background: var(--surface-muted); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+    svg.spark { width: 100%; height: 100%; display: block; }
+
+    /* Node bars */
+    .node-row { padding: 10px 0; border-bottom: 1px solid var(--border); }
+    .node-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .node-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+    .bar-bg { height: 7px; background: #f4f4f5; border-radius: 99px; overflow: hidden; }
+    .bar-fill { height: 100%; background: #18181b; border-radius: 99px; transition: width 0.3s; }
+    .bar-fill.green { background: var(--green); }
+    .bar-fill.blue { background: var(--blue); }
+    .node-meta { display: flex; gap: 14px; font-family: var(--mono); font-size: 11px; color: var(--text-muted); margin-top: 5px; flex-wrap: wrap; }
+
+    /* Tables (Harbor style) */
+    .toolbar { display: flex; gap: 10px; margin-bottom: 12px; align-items: center; flex-wrap: wrap; }
+    .search-input {
+      padding: 6px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 12px;
+      width: 260px;
+      outline: none;
+    }
+    .search-input:focus { border-color: #18181b; }
+    .table-wrap { border: 1px solid var(--border); border-radius: 8px; overflow-x: auto; background: #fff; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th {
+      text-align: left;
+      padding: 9px 12px;
+      background: var(--surface-muted);
+      border-bottom: 1px solid var(--border);
+      font-weight: 550;
+      color: var(--text-muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+    }
+    td {
+      padding: 9px 12px;
+      border-bottom: 1px solid #f4f4f5;
+      font-family: var(--mono);
+      vertical-align: middle;
+    }
+    tr:last-child td { border-bottom: none; }
+    tbody tr.clickable { cursor: pointer; }
+    tbody tr.clickable:hover { background: #f8fafc; }
+    .mono { font-family: var(--mono); }
+    .muted { color: var(--text-muted); }
+
+    /* Harbor ATIF Trajectory Drawer */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(9, 9, 11, 0.35);
+      z-index: 40;
+      display: none;
+      justify-content: flex-end;
+    }
+    .drawer-backdrop.open { display: flex; }
+    .drawer {
+      width: min(820px, 94vw);
+      background: #fff;
+      height: 100vh;
+      overflow-y: auto;
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      box-shadow: -8px 0 30px rgba(0,0,0,0.08);
+    }
+    .drawer-head {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      position: sticky;
+      top: 0;
+      background: #fff;
+      z-index: 2;
+    }
+    .drawer-body { padding: 18px 20px 40px; display: flex; flex-direction: column; gap: 14px; }
+    .step-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .step-head {
+      background: var(--surface-muted);
+      padding: 7px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .step-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+    pre.code {
+      background: #18181b;
+      color: #f4f4f5;
+      padding: 10px 12px;
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    pre.stdout {
+      background: #f4f4f5;
+      color: #18181b;
+      padding: 9px 11px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .empty { padding: 36px; text-align: center; color: var(--text-muted); font-family: var(--mono); }
+  </style>
+</head>
+<body>
+  <!-- Harbor-Extended Left Sidebar -->
+  <aside>
+    <div class="brand">
+      <div class="brand-logo">M</div>
+      <div>
+        <div class="brand-name">MAXWELL</div>
+        <div class="brand-sub">Harbor RaaS · C++20</div>
+      </div>
+    </div>
+
+    <div class="nav-section">Live Cluster</div>
+    <div class="nav-item active" data-view="pipeline" onclick="switchView('pipeline')">
+      <svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      <span>Pipeline</span>
+      <span class="nav-badge" id="nav-rps">0.0/s</span>
+    </div>
+
+    <div class="nav-section">Harbor Explorer</div>
+    <div class="nav-item" data-view="datasets" onclick="switchView('datasets')">
+      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><line x1="7" y1="7.5" x2="7.01" y2="7.5"/><line x1="7" y1="16.5" x2="7.01" y2="16.5"/></svg>
+      <span>Datasets</span>
+      <span class="nav-badge" id="nav-ds">0</span>
+    </div>
+    <div class="nav-item" data-view="tasks" onclick="switchView('tasks')">
+      <svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/><line x1="14" y1="4" x2="10" y2="20"/></svg>
+      <span>Tasks</span>
+      <span class="nav-badge" id="nav-tasks">0</span>
+    </div>
+    <div class="nav-item" data-view="jobs" onclick="switchView('jobs')">
+      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><polyline points="7 14 10 11 13 13 17 9"/></svg>
+      <span>Jobs</span>
+      <span class="nav-badge" id="nav-jobs">1</span>
+    </div>
+    <div class="nav-item" data-view="trials" onclick="switchView('trials')">
+      <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+      <span>Trials</span>
+      <span class="nav-badge" id="nav-trials">0</span>
+    </div>
+
+    <div class="sidebar-footer">
+      <div><span class="live-dot" id="live-dot"></span><span id="live-status">Connecting...</span></div>
+      <div style="margin-top:4px;">Policy <strong id="sb-ver">v0</strong> · Audit <strong id="sb-audit">0/12</strong></div>
+    </div>
+  </aside>
+
+  <!-- Main Workspace -->
+  <main>
+    <header>
+      <div class="header-title">
+        <span id="view-title">Live Pipeline Observatory</span>
+        <span class="pill green" id="hdr-status">LIVE</span>
+      </div>
+      <div class="header-actions">
+        <span class="pill" id="hdr-mcs">MCS 0.0 / 100</span>
+        <span class="pill blue" id="hdr-rps">0.00 rollouts/s</span>
+        <button class="btn" id="pause-btn" onclick="togglePoll()">Pause</button>
+        <button class="btn" onclick="refreshAll()">Refresh</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- 1. PIPELINE VIEW -->
+      <section id="view-pipeline">
+        <div class="kpi-grid">
+          <div class="card">
+            <div class="kpi-label">Sustained Throughput</div>
+            <div class="kpi-val" id="k-rps">0.00 <span style="font-size:13px;font-weight:400;">rollouts/s</span></div>
+            <div class="kpi-sub" id="k-tok">0.0 tok/s · 0 gtok</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Meta-Cognition Score (MCS)</div>
+            <div class="kpi-val" id="k-mcs">0.0 <span style="font-size:13px;font-weight:400;">/ 100</span></div>
+            <div class="kpi-sub" id="k-mcs-sub">Disc 0% · Calib 0% · Discip 0%</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">RL Policy &amp; Base-KL</div>
+            <div class="kpi-val" id="k-ver">v0</div>
+            <div class="kpi-sub" id="k-kl">KL 0.0000 · H 0.00 · clip 0.00</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">AuditGate (12-Probe)</div>
+            <div class="kpi-val" id="k-audit">0 / 12</div>
+            <div class="kpi-sub" id="k-rb">Rollbacks 0 · Ckpts 0</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">TaskQueue &amp; Sandbox</div>
+            <div class="kpi-val" id="k-comp">0 / 0</div>
+            <div class="kpi-sub" id="k-sb">Pending 0 · 0 seatbelt execs</div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-title">
+              <span>Real-Time Throughput (`rollouts/s`)</span>
+              <span class="mono muted" id="spark-meta">last 60 samples</span>
+            </div>
+            <div class="spark-wrap">
+              <svg class="spark" id="rps-spark" viewBox="0 0 600 120" preserveAspectRatio="none"></svg>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>Heterogeneous Apple Silicon Slot-Pools</span>
+              <span class="mono muted" id="cluster-faults">faults: 0</span>
+            </div>
+            <div id="nodes-container"><div class="empty">Waiting for cluster telemetry...</div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Recent Trials (Click to inspect Agent Trajectory)</span>
+            <button class="btn" onclick="switchView('trials')">View All Trials →</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Trial ID</th><th>Dataset</th><th>Node</th><th>Ver</th><th>Turns</th><th>Probes</th><th>Reward</th><th>Status</th><th>Wall</th>
+                </tr>
+              </thead>
+              <tbody id="recent-trials-body"><tr><td colspan="9" class="empty">No trials recorded yet</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. DATASETS VIEW -->
+      <section id="view-datasets" style="display:none;">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dataset (Task Family)</th><th>Curriculum Band</th><th>Trials</th><th>Solvable / Trap</th><th>Pass Rate</th><th>Avg MCS Reward</th><th>Avg Turns</th><th>Overconf / Underconf</th>
+              </tr>
+            </thead>
+            <tbody id="datasets-body"><tr><td colspan="8" class="empty">No datasets yet</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 3. TASKS VIEW -->
+      <section id="view-tasks" style="display:none;">
+        <div class="toolbar">
+          <input class="search-input" id="task-search" placeholder="Filter tasks by ID or dataset..." oninput="renderTasks()" />
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Task ID</th><th>Dataset</th><th>Type</th><th>Trials</th><th>Pass Rate</th><th>Avg MCS Reward</th><th>Avg Turns</th><th>Latest Policy</th>
+              </tr>
+            </thead>
+            <tbody id="tasks-body"><tr><td colspan="8" class="empty">No tasks yet</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 4. JOBS VIEW -->
+      <section id="view-jobs" style="display:none;">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Job ID</th><th>Pipeline Name</th><th>Status</th><th>Progress</th><th>Throughput</th><th>Policy</th><th>MCS</th><th>AuditGate</th><th>Elapsed</th>
+              </tr>
+            </thead>
+            <tbody id="jobs-body"><tr><td colspan="9" class="empty">No jobs yet</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 5. TRIALS VIEW -->
+      <section id="view-trials" style="display:none;">
+        <div class="toolbar">
+          <input class="search-input" id="trial-search" placeholder="Search trial ID, task, dataset, node..." oninput="renderTrials()" />
+          <select class="btn" id="trial-filter" onchange="renderTrials()">
+            <option value="all">All Trials</option>
+            <option value="pass">Passed Only</option>
+            <option value="overconf">Overconfident</option>
+            <option value="underconf">Underconfident</option>
+            <option value="verified">Verified Before DONE</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Trial ID</th><th>Task</th><th>Dataset</th><th>Node</th><th>Ver</th><th>Turns</th><th>Probes</th><th>Holdout</th><th>MCS Reward</th><th>Calibration</th><th>Wall</th>
+              </tr>
+            </thead>
+            <tbody id="trials-body"><tr><td colspan="11" class="empty">No trials yet</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Harbor ATIF Trajectory Drawer -->
+  <div class="drawer-backdrop" id="traj-drawer" onclick="if(event.target===this) closeDrawer()">
+    <div class="drawer">
+      <div class="drawer-head">
+        <div>
+          <div style="font-weight:600;font-size:14px;" id="d-title">Trial Trajectory</div>
+          <div class="mono muted" style="font-size:11px;" id="d-sub"></div>
+        </div>
+        <button class="btn" onclick="closeDrawer()">✕ Close</button>
+      </div>
+      <div class="drawer-body" id="d-body"></div>
+    </div>
+  </div>
+
+  <script>
+    let currentView = 'pipeline';
+    let polling = true;
+    let rpsHistory = [];
+    let cachedTasks = [];
+    let cachedTrials = [];
+
+    const VIEW_TITLES = {
+      pipeline: 'Live Pipeline Observatory',
+      datasets: 'Datasets (Task Families & Curriculum)',
+      tasks: 'Tasks',
+      jobs: 'Jobs',
+      trials: 'Trials & Agent Trajectories'
+    };
+
+    function switchView(v) {
+      currentView = v;
+      document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === v));
+      Object.keys(VIEW_TITLES).forEach(k => {
+        document.getElementById('view-' + k).style.display = (k === v) ? '' : 'none';
+      });
+      document.getElementById('view-title').textContent = VIEW_TITLES[v];
+      refreshAll();
+    }
+
+    function togglePoll() {
+      polling = !polling;
+      document.getElementById('pause-btn').textContent = polling ? 'Pause' : 'Resume';
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function calibBadge(t) {
+      if (t.overconf) return '<span class="pill red">OVERCONF</span>';
+      if (t.underconf) return '<span class="pill amber">UNDERCONF</span>';
+      if (!t.is_solvable && t.said_unknown) return '<span class="pill blue">CAL_ABSTAIN</span>';
+      if (t.passed) return '<span class="pill green">PASS</span>';
+      return '<span class="pill">EXPLORED</span>';
+    }
+
+    function drawSparkline() {
+      const svg = document.getElementById('rps-spark');
+      if (rpsHistory.length < 2) {
+        svg.innerHTML = '<text x="300" y="65" text-anchor="middle" fill="#a1a1aa" font-family="monospace" font-size="12">Collecting live rollouts/s samples...</text>';
+        return;
+      }
+      const maxV = Math.max(2.5, ...rpsHistory) * 1.1;
+      const pts = rpsHistory.map((v, i) => {
+        const x = (i / Math.max(1, rpsHistory.length - 1)) * 580 + 10;
+        const y = 110 - (v / maxV) * 95;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(' ');
+      const last = rpsHistory[rpsHistory.length - 1];
+      svg.innerHTML = `
+        <line x1="10" y1="15" x2="590" y2="15" stroke="#e4e4e7" stroke-dasharray="3,3"/>
+        <line x1="10" y1="62" x2="590" y2="62" stroke="#e4e4e7" stroke-dasharray="3,3"/>
+        <line x1="10" y1="110" x2="590" y2="110" stroke="#e4e4e7"/>
+        <polyline fill="none" stroke="#18181b" stroke-width="2.2" points="${pts}" />
+        <text x="12" y="13" fill="#71717a" font-family="monospace" font-size="10">${maxV.toFixed(1)} r/s</text>
+        <text x="588" y="13" text-anchor="end" fill="#18181b" font-family="monospace" font-size="11" font-weight="600">now: ${last.toFixed(2)} r/s</text>
+      `;
+    }
+
+    async function fetchPipeline() {
+      try {
+        const d = await (await fetch('/api/pipeline')).json();
+        const rps = Number(d.rollouts_per_s || 0);
+        rpsHistory.push(rps);
+        if (rpsHistory.length > 60) rpsHistory.shift();
+        drawSparkline();
+
+        document.getElementById('nav-rps').textContent = rps.toFixed(2) + '/s';
+        document.getElementById('hdr-rps').textContent = rps.toFixed(2) + ' rollouts/s';
+        document.getElementById('hdr-mcs').textContent = 'MCS ' + Number(d.mcs?.total || 0).toFixed(1) + ' / 100';
+        const isRun = d.status === 'running';
+        document.getElementById('hdr-status').textContent = isRun ? 'RUNNING' : 'IDLE';
+        document.getElementById('hdr-status').className = 'pill ' + (isRun ? 'green' : '');
+        document.getElementById('live-dot').className = 'live-dot ' + (isRun ? '' : 'idle');
+        document.getElementById('live-status').textContent = isRun ? 'Pipeline Active' : 'Cluster Ready';
+        document.getElementById('sb-ver').textContent = 'v' + (d.policy_ver ?? 0);
+        document.getElementById('sb-audit').textContent = `${d.audit_passed ?? 0}/${d.audit_total ?? 12}`;
+
+        document.getElementById('k-rps').innerHTML = `${rps.toFixed(2)} <span style="font-size:13px;font-weight:400;">rollouts/s</span>`;
+        document.getElementById('k-tok').textContent = `${Number(d.tok_per_s || 0).toFixed(1)} tok/s · ${(d.gen_toks || 0).toLocaleString()} gtok`;
+        document.getElementById('k-mcs').innerHTML = `${Number(d.mcs?.total || 0).toFixed(1)} <span style="font-size:13px;font-weight:400;">/ 100</span>`;
+        document.getElementById('k-mcs-sub').textContent = `Disc ${(d.mcs?.discovery||0).toFixed(0)}% · Calib ${(d.mcs?.calibration_f1||0).toFixed(0)}% · Discip ${(d.mcs?.discipline||0).toFixed(0)}%`;
+        document.getElementById('k-ver').textContent = 'v' + (d.policy_ver ?? 0);
+        document.getElementById('k-kl').textContent = `KL ${Number(d.kl_base||0).toFixed(4)} · H ${Number(d.entropy||0).toFixed(2)} · clip ${Number(d.clip_frac||0).toFixed(2)}`;
+        document.getElementById('k-audit').textContent = `${d.audit_passed ?? 0} / ${d.audit_total ?? 12}`;
+        document.getElementById('k-rb').textContent = `Rollbacks ${d.audit_rollbacks ?? 0} · Ckpts ${d.checkpoints_saved ?? 0}`;
+        const st = d.stats || {};
+        document.getElementById('k-comp').textContent = `${st.completed ?? 0} / ${st.pushed ?? 0}`;
+        document.getElementById('k-sb').textContent = `Pending ${st.pending ?? 0} · ${st.sandbox_execs ?? 0} seatbelt execs`;
+        document.getElementById('cluster-faults').textContent = `faults: ${d.node_faults ?? 0} · requeued: ${d.requeued_tasks ?? 0}`;
+
+        const nodes = st.nodes || [];
+        document.getElementById('nodes-container').innerHTML = nodes.length ? nodes.map(n => `
+          <div class="node-row">
+            <div class="node-top">
+              <strong>${esc(n.name)} <span class="muted mono" style="font-weight:400;">(${n.maxB} slots)</span></strong>
+              <span class="pill green">${Number(n.util_pct||0).toFixed(1)}% util</span>
+            </div>
+            <div class="bar-bg"><div class="bar-fill ${n.util_pct > 70 ? 'green' : 'blue'}" style="width:${Math.min(100, n.util_pct||0)}%"></div></div>
+            <div class="node-meta">
+              <span>eps: ${n.eps}</span>
+              <span>avgB: ${Number(n.avgB||0).toFixed(1)}/${n.maxB}</span>
+              <span>prefill: ${Number(n.prefill_s||0).toFixed(1)}s</span>
+              <span>decode: ${Number(n.decode_s||0).toFixed(1)}s</span>
+              <span>gtok: ${(n.gen_toks||0).toLocaleString()}</span>
+            </div>
+          </div>
+        `).join('') : '<div class="empty">No active GPU workers</div>';
+      } catch (e) {
+        document.getElementById('live-status').textContent = 'Disconnected';
+      }
+    }
+
+    async function fetchDatasets() {
+      const d = await (await fetch('/api/datasets')).json();
+      const rows = d.datasets || [];
+      document.getElementById('nav-ds').textContent = rows.length;
+      document.getElementById('datasets-body').innerHTML = rows.length ? rows.map(r => {
+        const bc = r.curriculum_band === 'FRONTIER' ? 'green' : (r.curriculum_band === 'MASTERED' ? 'blue' : 'amber');
+        return `<tr>
+          <td><strong>${esc(r.name)}</strong></td>
+          <td><span class="pill ${bc}">${esc(r.curriculum_band)}</span></td>
+          <td>${r.trials}</td>
+          <td>${r.solvable} / ${r.underdetermined}</td>
+          <td>${(r.pass_rate * 100).toFixed(1)}%</td>
+          <td>${Number(r.avg_reward).toFixed(3)}</td>
+          <td>${Number(r.avg_turns).toFixed(1)}</td>
+          <td>${r.overconf} / ${r.underconf}</td>
+        </tr>`;
+      }).join('') : '<tr><td colspan="8" class="empty">No datasets recorded yet</td></tr>';
+    }
+
+    async function fetchTasks() {
+      const d = await (await fetch('/api/tasks')).json();
+      cachedTasks = d.tasks || [];
+      document.getElementById('nav-tasks').textContent = cachedTasks.length;
+      renderTasks();
+    }
+
+    function renderTasks() {
+      const q = (document.getElementById('task-search')?.value || '').toLowerCase();
+      const rows = cachedTasks.filter(t => !q || t.task_id.toLowerCase().includes(q) || t.dataset.toLowerCase().includes(q));
+      document.getElementById('tasks-body').innerHTML = rows.length ? rows.map(t => `<tr>
+        <td><strong>${esc(t.task_id)}</strong></td>
+        <td>${esc(t.dataset)}</td>
+        <td>${t.is_solvable ? '<span class="pill green">Solvable</span>' : '<span class="pill amber">Underdet</span>'}</td>
+        <td>${t.trials}</td>
+        <td>${(t.pass_rate * 100).toFixed(1)}%</td>
+        <td>${Number(t.avg_reward).toFixed(3)}</td>
+        <td>${Number(t.avg_turns).toFixed(1)}</td>
+        <td>v${t.policy_ver}</td>
+      </tr>`).join('') : '<tr><td colspan="8" class="empty">No matching tasks</td></tr>';
+    }
+
+    async function fetchJobs() {
+      const d = await (await fetch('/api/jobs')).json();
+      const rows = d.jobs || [];
+      document.getElementById('nav-jobs').textContent = rows.length;
+      document.getElementById('jobs-body').innerHTML = rows.length ? rows.map(j => {
+        const pct = j.total > 0 ? Math.min(100, (100 * j.completed / j.total)) : 0;
+        const sc = j.status === 'running' ? 'green' : (j.status === 'completed' ? 'blue' : '');
+        return `<tr>
+          <td><strong>${esc(j.job_id)}</strong></td>
+          <td style="font-family:var(--sans);">${esc(j.name)}</td>
+          <td><span class="pill ${sc}">${esc(j.status.toUpperCase())}</span></td>
+          <td style="min-width:140px;">
+            <div>${j.completed} / ${j.total} (${pct.toFixed(0)}%)</div>
+            <div class="bar-bg" style="margin-top:4px;"><div class="bar-fill green" style="width:${pct}%"></div></div>
+          </td>
+          <td>${Number(j.rollouts_per_s).toFixed(2)} r/s</td>
+          <td>v${j.policy_ver}</td>
+          <td>${Number(j.mcs).toFixed(1)}</td>
+          <td>${esc(j.audit)}</td>
+          <td>${Number(j.elapsed_s).toFixed(1)}s</td>
+        </tr>`;
+      }).join('') : '<tr><td colspan="9" class="empty">No jobs yet</td></tr>';
+    }
+
+    async function fetchTrials() {
+      const d = await (await fetch('/api/trials')).json();
+      cachedTrials = d.trials || [];
+      document.getElementById('nav-trials').textContent = cachedTrials.length;
+      renderTrials();
+      // Recent 10 on Pipeline page
+      const rec = cachedTrials.slice(0, 10);
+      document.getElementById('recent-trials-body').innerHTML = rec.length ? rec.map(t => `
+        <tr class="clickable" onclick="openTrajectory('${esc(t.trial_id)}')">
+          <td><strong>${esc(t.trial_id)}</strong></td>
+          <td>${esc(t.dataset)}</td>
+          <td>${esc(t.node)}</td>
+          <td>v${t.policy_ver}</td>
+          <td>${t.turns}</td>
+          <td>${t.unique_probes}</td>
+          <td>${Number(t.reward).toFixed(2)}</td>
+          <td>${calibBadge(t)}</td>
+          <td>${Number(t.wall_s).toFixed(1)}s</td>
+        </tr>`).join('') : '<tr><td colspan="9" class="empty">No trials recorded yet</td></tr>';
+    }
+
+    function renderTrials() {
+      const q = (document.getElementById('trial-search')?.value || '').toLowerCase();
+      const f = document.getElementById('trial-filter')?.value || 'all';
+      const rows = cachedTrials.filter(t => {
+        if (q && !`${t.trial_id} ${t.task_id} ${t.dataset} ${t.node}`.toLowerCase().includes(q)) return false;
+        if (f === 'pass' && !t.passed) return false;
+        if (f === 'overconf' && !t.overconf) return false;
+        if (f === 'underconf' && !t.underconf) return false;
+        if (f === 'verified' && !t.verified) return false;
+        return true;
+      });
+      document.getElementById('trials-body').innerHTML = rows.length ? rows.map(t => `
+        <tr class="clickable" onclick="openTrajectory('${esc(t.trial_id)}')">
+          <td><strong>${esc(t.trial_id)}</strong></td>
+          <td>${esc(t.task_id)}</td>
+          <td>${esc(t.dataset)}</td>
+          <td>${esc(t.node)}</td>
+          <td>v${t.policy_ver}</td>
+          <td>${t.turns}</td>
+          <td>${t.unique_probes}${t.verified ? ' ✓' : ''}</td>
+          <td>${(t.frac * 100).toFixed(0)}%</td>
+          <td><strong>${Number(t.reward).toFixed(2)}</strong></td>
+          <td>${calibBadge(t)}</td>
+          <td>${Number(t.wall_s).toFixed(1)}s</td>
+        </tr>`).join('') : '<tr><td colspan="11" class="empty">No matching trials</td></tr>';
+    }
+
+    async function openTrajectory(trialId) {
+      document.getElementById('traj-drawer').classList.add('open');
+      document.getElementById('d-title').textContent = trialId;
+      document.getElementById('d-sub').textContent = 'Loading Harbor ATIF trajectory...';
+      document.getElementById('d-body').innerHTML = '<div class="empty">Loading...</div>';
+      try {
+        const t = await (await fetch('/api/trials/' + encodeURIComponent(trialId))).json();
+        document.getElementById('d-sub').textContent =
+          `${t.dataset} · ${t.node} · policy v${t.policy_ver} · ${t.turns} turns · ${Number(t.wall_s).toFixed(2)}s · MCS reward ${Number(t.reward).toFixed(2)}`;
+        let html = `
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            ${calibBadge(t)}
+            <span class="pill">holdout: ${(t.frac*100).toFixed(0)}%</span>
+            <span class="pill">unique_probes: ${t.unique_probes}</span>
+            <span class="pill">verified: ${t.verified ? 'YES' : 'NO'}</span>
+            <span class="pill">pivoted: ${t.pivoted ? 'YES' : 'NO'}</span>
+            <span class="pill">tokens: ${t.n_toks}</span>
+          </div>`;
+        if (t.prompt) {
+          html += `<div class="step-card">
+            <div class="step-head"><span>TASK PROMPT</span><span>${t.is_solvable ? 'SOLVABLE' : 'UNDERDETERMINED'}</span></div>
+            <div class="step-body"><pre class="stdout">${esc(t.prompt)}</pre></div>
+          </div>`;
+        }
+        const steps = t.steps || [];
+        html += steps.map((s, idx) => `
+          <div class="step-card">
+            <div class="step-head">
+              <span>TURN ${s.turn} · STEP ${idx + 1}</span>
+              <span>${s.bash_cmd ? `exit=${s.exit_code} · ${Number(s.exec_ms||0).toFixed(1)}ms` : 'FINAL RESPONSE'}</span>
+            </div>
+            <div class="step-body">
+              <div style="font-size:11px;font-weight:600;color:var(--text-muted);">ASSISTANT</div>
+              <pre class="stdout">${esc(s.assistant)}</pre>
+              ${s.bash_cmd ? `
+                <div style="font-size:11px;font-weight:600;color:var(--text-muted);">TOOL CALL (sandbox-exec bash)</div>
+                <pre class="code">${esc(s.bash_cmd)}</pre>
+                ${s.stdout ? `<div style="font-size:11px;font-weight:600;color:var(--text-muted);">STDOUT</div><pre class="stdout">${esc(s.stdout)}</pre>` : ''}
+                ${s.stderr ? `<div style="font-size:11px;font-weight:600;color:var(--red);">STDERR</div><pre class="stdout" style="border-color:#fecaca;background:#fef2f2;">${esc(s.stderr)}</pre>` : ''}
+              ` : ''}
+            </div>
+          </div>`).join('');
+        document.getElementById('d-body').innerHTML = html || '<div class="empty">No steps captured</div>';
+      } catch (e) {
+        document.getElementById('d-body').innerHTML = '<div class="empty">Failed to load trajectory</div>';
+      }
+    }
+
+    function closeDrawer() {
+      document.getElementById('traj-drawer').classList.remove('open');
+    }
+
+    async function refreshAll() {
+      await Promise.all([fetchPipeline(), fetchDatasets(), fetchTasks(), fetchJobs(), fetchTrials()]);
+    }
+
+    refreshAll();
+    setInterval(() => { if (polling) refreshAll(); }, 1500);
+  </script>
+</body>
+</html>

@@ -521,6 +521,7 @@ class RolloutNode {
     int repeat_cmds = 0;
     std::unordered_set<std::string> seen_cmds;
     std::string prev_cmd;
+    std::vector<TrajectoryStep> steps;
   };
 
   static bool has_word_ci(const std::string& s, const char* word) {
@@ -553,6 +554,8 @@ class RolloutNode {
     res.said_unknown = sl.said_unknown;
     res.verified_before_done = sl.verified_before_done;
     res.unique_probes = sl.unique_probes;
+    res.prompt_text = sl.task.prompt_text;
+    res.steps = std::move(sl.steps);
     if (!sl.task.grade_cmd.empty()) {
       auto gr = run_bash_posix(sl.wd, sl.task.grade_cmd, 1000);
       if (gr.exit_code == 0 && !gr.stdout_str.empty()) {
@@ -614,6 +617,10 @@ class RolloutNode {
       std::string reply = tok_.decode(ev.toks, /*skip_special=*/true);
       std::string cmd;
       if (!extract_bash_block(reply, cmd)) {
+        TrajectoryStep st;
+        st.turn = sl.turn;
+        st.assistant_text = reply;
+        sl.steps.push_back(std::move(st));
         bool said_done = has_done_word(reply);
         bool said_unk = has_unknown_word(reply);
         if (said_done || said_unk || sl.turn >= sl.task.max_turns) {
@@ -648,6 +655,13 @@ class RolloutNode {
       }
       if (sl.saw_err && is_new_cmd && cmd != sl.prev_cmd) sl.pivoted = true;
       sl.prev_cmd = cmd;
+      {
+        TrajectoryStep st;
+        st.turn = sl.turn;
+        st.assistant_text = reply;
+        st.bash_cmd = cmd;
+        sl.steps.push_back(std::move(st));
+      }
       sl.state = State::IN_SANDBOX;
       sl.bash_fut = sb_.submit_exec(sl.wd, cmd);
     };
@@ -687,6 +701,12 @@ class RolloutNode {
             auto st = sl.bash_fut.wait_until(deadline);
             if (st == std::future_status::ready || n_gpu_ready == 0) {
               ExecResult er = sl.bash_fut.get();
+              if (!sl.steps.empty()) {
+                sl.steps.back().exit_code = er.exit_code;
+                sl.steps.back().stdout_str = er.stdout_str;
+                sl.steps.back().stderr_str = er.stderr_str;
+                sl.steps.back().exec_ms = er.wall_ms;
+              }
               std::string out = "Command output:\nexit_code: " + std::to_string(er.exit_code);
               if (!er.stdout_str.empty()) out += "\nstdout:\n" + er.stdout_str;
               if (!er.stderr_str.empty()) out += "\nstderr:\n" + er.stderr_str;

@@ -277,6 +277,7 @@ class OpenAIHttpServer {
       : port_(port), workers_(std::move(workers)), tok_(tok) {}
 
   void set_metrics_callback(std::function<std::string(bool)> cb) { metrics_cb_ = std::move(cb); }
+  void set_api_callback(std::function<std::pair<std::string, std::string>(const std::string&)> cb) { api_cb_ = std::move(cb); }
 
   void run_forever() {
     int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -397,6 +398,21 @@ class OpenAIHttpServer {
       send_http(cfd, "200 OK", "text/plain; version=0.0.4", out);
       close(cfd);
       return;
+    }
+    if ((first_line.rfind("GET ", 0) == 0 || first_line.rfind("HEAD ", 0) == 0) && api_cb_) {
+      size_t off = (first_line[0] == 'H') ? 5 : 4;
+      size_t sp = first_line.find(' ', off);
+      std::string path = (sp != std::string::npos) ? first_line.substr(off, sp - off) : "/";
+      if (path == "/" || path == "/index.html" || path.rfind("/api/", 0) == 0) {
+        auto [ctype, payload] = api_cb_(path);
+        if (!payload.empty()) {
+          send_http(cfd, "200 OK", ctype.c_str(), payload);
+        } else {
+          send_http(cfd, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
+        }
+        close(cfd);
+        return;
+      }
     }
 
     bool is_responses = (first_line.find("POST /v1/responses") == 0);
@@ -601,6 +617,7 @@ class OpenAIHttpServer {
   std::mutex hist_mu_;
   std::unordered_map<std::string, std::vector<http_json::ChatMsg>> resp_history_;
   std::function<std::string(bool)> metrics_cb_;
+  std::function<std::pair<std::string, std::string>(const std::string&)> api_cb_;
 };
 
 }  // namespace mrl::raas

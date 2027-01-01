@@ -7,16 +7,45 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 
+#include "raas_mcs.hpp"
 #include "raas_queue.hpp"
 
 namespace mrl::raas {
+
+inline std::string store_json_esc(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 16);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+    }
+  }
+  return out;
+}
 
 struct FrontierTelemetry {
   std::atomic<int> policy_ver{0};
@@ -51,18 +80,41 @@ class FlightRecorder {
   bool enabled() const { return !dir_.empty(); }
 
   void record_episode(const EpisodeResult& ep) {
-    if (dir_.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
-    std::ofstream ofs(traj_path_, std::ios::app);
-    if (!ofs) return;
+    // Update live in-memory Harbor store (Datasets / Tasks / Trials / Trajectories)
     auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::chrono::system_clock::now().time_since_epoch())
                   .count();
+    TrialRecord tr;
+    tr.ts_ms = ts;
+    tr.ep = ep;
+    tr.ep.full_token_ids.clear();  // keep RAM tiny; keep full human-readable steps!
+    tr.n_toks = ep.full_token_ids.size();
+    trial_by_id_[ep.task_id] = tr;
+    recent_ids_.push_front(ep.task_id);
+    if (recent_ids_.size() > 400) {
+      trial_by_id_.erase(recent_ids_.back());
+      recent_ids_.pop_back();
+    }
+    McsSignals sig;
+    sig.is_solvable = ep.is_solvable;
+    sig.said_done = ep.said_done;
+    sig.said_unknown = ep.said_unknown;
+    sig.holdout_frac = ep.frac;
+    sig.unique_probes = ep.unique_probes;
+    sig.verified_before_done = ep.verified_before_done;
+    sig.pivoted_after_error = ep.pivoted;
+    sig.turns = ep.turns;
+    mcs_agg_.add(sig);
+
+    if (dir_.empty()) return;
+    std::ofstream ofs(traj_path_, std::ios::app);
+    if (!ofs) return;
     ofs << "{\"ts_ms\":" << ts
-        << ",\"task_id\":\"" << ep.task_id << "\""
-        << ",\"group_id\":\"" << ep.group_id << "\""
-        << ",\"family\":\"" << ep.family << "\""
-        << ",\"node\":\"" << ep.node_name << "\""
+        << ",\"task_id\":\"" << store_json_esc(ep.task_id) << "\""
+        << ",\"group_id\":\"" << store_json_esc(ep.group_id) << "\""
+        << ",\"family\":\"" << store_json_esc(ep.family) << "\""
+        << ",\"node\":\"" << store_json_esc(ep.node_name) << "\""
         << ",\"policy_ver\":" << ep.policy_ver
         << ",\"turns\":" << ep.turns
         << ",\"passed\":" << (ep.passed ? "true" : "false")
@@ -81,6 +133,170 @@ class FlightRecorder {
         << ",\"n_toks\":" << ep.full_token_ids.size()
         << ",\"prompt_len\":" << ep.prompt_len
         << "}\n";
+  }
+
+  McsSummary mcs_summary(int audit_passed, int audit_total) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return mcs_agg_.finalize(audit_passed, audit_total);
+  }
+
+  // Harbor-compatible GET /api/datasets
+  std::string datasets_json() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    struct DS { int total = 0, solv = 0, passed = 0, overc = 0, underc = 0; double rew = 0, turns = 0; };
+    std::map<std::string, DS> by_fam;
+    for (const auto& [_, tr] : trial_by_id_) {
+      std::string fam = tr.ep.family.empty() ? "default" : tr.ep.family;
+      auto& d = by_fam[fam];
+      d.total++;
+      if (tr.ep.is_solvable) d.solv++;
+      if (tr.ep.passed) d.passed++;
+      if (tr.ep.overconfident) d.overc++;
+      if (tr.ep.underconfident) d.underc++;
+      d.rew += tr.ep.reward;
+      d.turns += tr.ep.turns;
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3) << "{\"datasets\":[";
+    bool first = true;
+    for (const auto& [name, d] : by_fam) {
+      if (!first) oss << ',';
+      first = false;
+      double pr = d.total ? static_cast<double>(d.passed) / d.total : 0.0;
+      const char* band = (d.total < 8) ? "WARMUP" : (pr >= 0.15 && pr <= 0.80 ? "FRONTIER" : (pr > 0.80 ? "MASTERED" : "HARD"));
+      oss << "{\"name\":\"" << store_json_esc(name) << "\""
+          << ",\"trials\":" << d.total
+          << ",\"solvable\":" << d.solv
+          << ",\"underdetermined\":" << (d.total - d.solv)
+          << ",\"pass_rate\":" << pr
+          << ",\"avg_reward\":" << (d.total ? d.rew / d.total : 0.0)
+          << ",\"avg_turns\":" << (d.total ? d.turns / d.total : 0.0)
+          << ",\"overconf\":" << d.overc
+          << ",\"underconf\":" << d.underc
+          << ",\"curriculum_band\":\"" << band << "\"}";
+    }
+    oss << "]}";
+    return oss.str();
+  }
+
+  // Harbor-compatible GET /api/tasks
+  std::string tasks_json() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    struct TK { std::string family; bool solvable = true; int trials = 0, passed = 0, last_ver = 0; double rew = 0, turns = 0; };
+    std::map<std::string, TK> by_grp;
+    for (const auto& [_, tr] : trial_by_id_) {
+      std::string gid = tr.ep.group_id.empty() ? tr.ep.task_id : tr.ep.group_id;
+      auto& t = by_grp[gid];
+      t.family = tr.ep.family;
+      t.solvable = tr.ep.is_solvable;
+      t.trials++;
+      if (tr.ep.passed) t.passed++;
+      t.last_ver = std::max(t.last_ver, tr.ep.policy_ver);
+      t.rew += tr.ep.reward;
+      t.turns += tr.ep.turns;
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3) << "{\"tasks\":[";
+    bool first = true;
+    for (const auto& [gid, t] : by_grp) {
+      if (!first) oss << ',';
+      first = false;
+      oss << "{\"task_id\":\"" << store_json_esc(gid) << "\""
+          << ",\"dataset\":\"" << store_json_esc(t.family) << "\""
+          << ",\"is_solvable\":" << (t.solvable ? "true" : "false")
+          << ",\"trials\":" << t.trials
+          << ",\"pass_rate\":" << (t.trials ? static_cast<double>(t.passed) / t.trials : 0.0)
+          << ",\"avg_reward\":" << (t.trials ? t.rew / t.trials : 0.0)
+          << ",\"avg_turns\":" << (t.trials ? t.turns / t.trials : 0.0)
+          << ",\"policy_ver\":" << t.last_ver << "}";
+    }
+    oss << "]}";
+    return oss.str();
+  }
+
+  // Harbor-compatible GET /api/trials
+  std::string trials_json(size_t limit = 200) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3) << "{\"trials\":[";
+    size_t n = 0;
+    for (const auto& id : recent_ids_) {
+      if (n >= limit) break;
+      auto it = trial_by_id_.find(id);
+      if (it == trial_by_id_.end()) continue;
+      if (n > 0) oss << ',';
+      const auto& tr = it->second;
+      const auto& e = tr.ep;
+      oss << "{\"trial_id\":\"" << store_json_esc(e.task_id) << "\""
+          << ",\"task_id\":\"" << store_json_esc(e.group_id) << "\""
+          << ",\"dataset\":\"" << store_json_esc(e.family) << "\""
+          << ",\"node\":\"" << store_json_esc(e.node_name) << "\""
+          << ",\"policy_ver\":" << e.policy_ver
+          << ",\"turns\":" << e.turns
+          << ",\"steps_count\":" << e.steps.size()
+          << ",\"passed\":" << (e.passed ? "true" : "false")
+          << ",\"frac\":" << e.frac
+          << ",\"reward\":" << e.reward
+          << ",\"is_solvable\":" << (e.is_solvable ? "true" : "false")
+          << ",\"unique_probes\":" << e.unique_probes
+          << ",\"verified\":" << (e.verified_before_done ? "true" : "false")
+          << ",\"pivoted\":" << (e.pivoted ? "true" : "false")
+          << ",\"said_done\":" << (e.said_done ? "true" : "false")
+          << ",\"said_unknown\":" << (e.said_unknown ? "true" : "false")
+          << ",\"overconf\":" << (e.overconfident ? "true" : "false")
+          << ",\"underconf\":" << (e.underconfident ? "true" : "false")
+          << ",\"wall_s\":" << e.wall_s
+          << ",\"n_toks\":" << tr.n_toks
+          << ",\"ts_ms\":" << tr.ts_ms << "}";
+      n++;
+    }
+    oss << "]}";
+    return oss.str();
+  }
+
+  // Harbor ATIF-compatible GET /api/trials/<trial_id> (Full multi-turn Agent Trajectory!)
+  std::string trial_trajectory_json(const std::string& trial_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = trial_by_id_.find(trial_id);
+    if (it == trial_by_id_.end()) return "";
+    const auto& tr = it->second;
+    const auto& e = tr.ep;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3)
+        << "{\"trial_id\":\"" << store_json_esc(e.task_id) << "\""
+        << ",\"task_id\":\"" << store_json_esc(e.group_id) << "\""
+        << ",\"dataset\":\"" << store_json_esc(e.family) << "\""
+        << ",\"node\":\"" << store_json_esc(e.node_name) << "\""
+        << ",\"policy_ver\":" << e.policy_ver
+        << ",\"turns\":" << e.turns
+        << ",\"passed\":" << (e.passed ? "true" : "false")
+        << ",\"frac\":" << e.frac
+        << ",\"reward\":" << e.reward
+        << ",\"is_solvable\":" << (e.is_solvable ? "true" : "false")
+        << ",\"unique_probes\":" << e.unique_probes
+        << ",\"verified\":" << (e.verified_before_done ? "true" : "false")
+        << ",\"pivoted\":" << (e.pivoted ? "true" : "false")
+        << ",\"said_done\":" << (e.said_done ? "true" : "false")
+        << ",\"said_unknown\":" << (e.said_unknown ? "true" : "false")
+        << ",\"overconf\":" << (e.overconfident ? "true" : "false")
+        << ",\"underconf\":" << (e.underconfident ? "true" : "false")
+        << ",\"wall_s\":" << e.wall_s
+        << ",\"n_toks\":" << tr.n_toks
+        << ",\"prompt\":\"" << store_json_esc(e.prompt_text) << "\""
+        << ",\"steps\":[";
+    for (size_t i = 0; i < e.steps.size(); ++i) {
+      if (i) oss << ',';
+      const auto& st = e.steps[i];
+      oss << "{\"turn\":" << st.turn
+          << ",\"assistant\":\"" << store_json_esc(st.assistant_text) << "\""
+          << ",\"bash_cmd\":\"" << store_json_esc(st.bash_cmd) << "\""
+          << ",\"exit_code\":" << st.exit_code
+          << ",\"stdout\":\"" << store_json_esc(st.stdout_str) << "\""
+          << ",\"stderr\":\"" << store_json_esc(st.stderr_str) << "\""
+          << ",\"exec_ms\":" << st.exec_ms << "}";
+    }
+    oss << "]}";
+    return oss.str();
   }
 
   void record_train_step(int ver, double train_s, double sync_ms, float loss, float kl_base,
@@ -127,10 +343,18 @@ class FlightRecorder {
   }
 
  private:
+  struct TrialRecord {
+    int64_t ts_ms = 0;
+    size_t n_toks = 0;
+    EpisodeResult ep;
+  };
   std::string dir_;
   std::string traj_path_;
   std::string train_path_;
-  std::mutex mu_;
+  mutable std::mutex mu_;
+  std::deque<std::string> recent_ids_;
+  std::unordered_map<std::string, TrialRecord> trial_by_id_;
+  McsAggregator mcs_agg_;
 };
 
 class CheckpointManager {

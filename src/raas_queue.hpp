@@ -16,6 +16,16 @@
 
 namespace mrl::raas {
 
+struct TrajectoryStep {
+  int turn = 1;
+  std::string assistant_text;
+  std::string bash_cmd;
+  int exit_code = 0;
+  std::string stdout_str;
+  std::string stderr_str;
+  double exec_ms = 0.0;
+};
+
 struct RolloutTask {
   std::string task_id;
   std::string group_id;
@@ -27,6 +37,7 @@ struct RolloutTask {
   int max_new_t1 = 128;
   int max_new_tn = 160;
   std::vector<int> prompt_ids;    // Pre-tokenized Turn-1 prompt IDs
+  std::string prompt_text;        // Human-readable prompt for Harbor Trajectory Viewer
   std::string work_dir;           // Optional sandbox working directory (created if empty)
   std::string setup_cmd;          // Shell command to initialize sandbox environment
   std::string grade_cmd;          // Shell command returning "<frac> <detail>" on stdout
@@ -55,6 +66,8 @@ struct EpisodeResult {
   double wall_s = 0.0;
   std::string node_name;
   std::string detail;
+  std::string prompt_text;
+  std::vector<TrajectoryStep> steps;
   std::vector<int> full_token_ids;  // Full episode token trajectory for ORPO / KL-RLOO
   int prompt_len = 0;
 };

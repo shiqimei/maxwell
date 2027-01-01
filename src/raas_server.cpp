@@ -175,6 +175,7 @@ int main(int argc, char** argv) {
   std::string peer_host = "shiqi@192.168.1.132";
   std::string prompt_file = "/tmp/metal_rl_cluster/benchmarks/lookup.ids";
   std::string ckpt_dir = "/tmp/maxwell/runs/latest";
+  std::string web_dir = "/tmp/maxwell/web";
   bool resume = false;
   bool bench_144 = false;
   bool bench_pipeline = false;
@@ -204,6 +205,7 @@ int main(int argc, char** argv) {
     else if (a == "--mini-slots" && i + 1 < argc) mini_slots = std::stoi(argv[++i]);
     else if (a == "--tick" && i + 1 < argc) tick_steps = std::stoi(argv[++i]);
     else if (a == "--checkpoint-dir" && i + 1 < argc) ckpt_dir = argv[++i];
+    else if (a == "--web-dir" && i + 1 < argc) web_dir = argv[++i];
     else if (a == "--no-checkpoint") ckpt_dir.clear();
     else if (a == "--resume") resume = true;
   }
@@ -369,7 +371,82 @@ int main(int argc, char** argv) {
       }
       return pm.str();
     });
-    if (port == 0 && !bench_144) {
+    // Harbor-Extended Maxwell Web UI & REST API (/, /api/pipeline, /api/datasets, /api/tasks, /api/jobs, /api/trials, /api/trials/<id>)
+    http_srv->set_api_callback([&](const std::string& path) -> std::pair<std::string, std::string> {
+      if (path == "/" || path == "/index.html") {
+        std::string fpath = web_dir + "/index.html";
+        if (!std::filesystem::exists(fpath)) fpath = "web/index.html";
+        std::ifstream ifs(fpath, std::ios::binary);
+        if (!ifs) return {"text/plain", "Maxwell Web UI not found at " + fpath};
+        std::string html((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        return {"text/html; charset=utf-8", std::move(html)};
+      }
+      if (path == "/api/pipeline") {
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
+        std::lock_guard<std::mutex> lk(nodes_mu);
+        uint64_t tot_gtok = 0;
+        for (auto* n : nodes) tot_gtok += n->gen_toks.load();
+        auto mcs = recorder.mcs_summary(telemetry.audit_passed.load(), std::max(1, telemetry.audit_total.load()));
+        std::ostringstream js;
+        js << std::fixed << std::setprecision(3)
+           << "{\"status\":\"" << (tq.pending() > 0 || rq.total_episodes() < tq.total_pushed() ? "running" : "idle") << "\""
+           << ",\"elapsed_s\":" << dt
+           << ",\"rollouts_per_s\":" << (dt > 0.01 ? rq.total_episodes() / dt : 0.0)
+           << ",\"tok_per_s\":" << (dt > 0.01 ? tot_gtok / dt : 0.0)
+           << ",\"gen_toks\":" << tot_gtok
+           << ",\"policy_ver\":" << telemetry.policy_ver.load()
+           << ",\"loss\":" << telemetry.last_loss.load()
+           << ",\"kl_base\":" << std::setprecision(5) << telemetry.last_kl_base.load()
+           << ",\"entropy\":" << std::setprecision(3) << telemetry.last_entropy.load()
+           << ",\"clip_frac\":" << telemetry.last_clip_frac.load()
+           << ",\"kl_beta\":" << telemetry.active_kl_beta.load()
+           << ",\"audit_passed\":" << telemetry.audit_passed.load()
+           << ",\"audit_total\":" << telemetry.audit_total.load()
+           << ",\"audit_rollbacks\":" << telemetry.audit_rollbacks.load()
+           << ",\"checkpoints_saved\":" << telemetry.checkpoints_saved.load()
+           << ",\"node_faults\":" << telemetry.node_faults.load()
+           << ",\"requeued_tasks\":" << telemetry.requeued_tasks.load()
+           << ",\"mcs\":{\"total\":" << mcs.mcs_total
+           << ",\"discovery\":" << (mcs.discovery * 100.0)
+           << ",\"calibration_f1\":" << (mcs.calibration_f1 * 100.0)
+           << ",\"discipline\":" << (mcs.discipline * 100.0)
+           << ",\"audit_retention\":" << (mcs.audit_retention * 100.0)
+           << ",\"overconf\":" << mcs.n_overconfident
+           << ",\"underconf\":" << mcs.n_underconfident << "}"
+           << ",\"stats\":" << make_stats_json(tq, rq, sb, nodes, trainer.policy_ver, dt) << "}";
+        return {"application/json", js.str()};
+      }
+      if (path == "/api/datasets") return {"application/json", recorder.datasets_json()};
+      if (path == "/api/tasks") return {"application/json", recorder.tasks_json()};
+      if (path == "/api/jobs") {
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
+        auto mcs = recorder.mcs_summary(telemetry.audit_passed.load(), std::max(1, telemetry.audit_total.load()));
+        uint64_t comp = rq.total_episodes(), pushed = tq.total_pushed();
+        std::string st = (pushed > 0 && comp < pushed) ? "running" : (comp > 0 ? "completed" : "idle");
+        std::ostringstream js;
+        js << std::fixed << std::setprecision(2)
+           << "{\"jobs\":[{\"job_id\":\"maxwell_live_job\""
+           << ",\"name\":\"Maxwell 5-Family Continuous RL Pipeline\""
+           << ",\"status\":\"" << st << "\""
+           << ",\"completed\":" << comp
+           << ",\"total\":" << pushed
+           << ",\"pending\":" << tq.pending()
+           << ",\"rollouts_per_s\":" << (dt > 0.01 ? comp / dt : 0.0)
+           << ",\"policy_ver\":" << telemetry.policy_ver.load()
+           << ",\"mcs\":" << mcs.mcs_total
+           << ",\"audit\":\"" << telemetry.audit_passed.load() << "/" << telemetry.audit_total.load() << "\""
+           << ",\"elapsed_s\":" << dt
+           << ",\"checkpoint_dir\":\"" << store_json_esc(ckpt_dir) << "\"}]}";
+        return {"application/json", js.str()};
+      }
+      if (path == "/api/trials") return {"application/json", recorder.trials_json(200)};
+      if (path.rfind("/api/trials/", 0) == 0) {
+        std::string tid = path.substr(12);
+        return {"application/json", recorder.trial_trajectory_json(tid)};
+      }
+      return {"application/json", ""};
+    });
+    if (port == 0 && !bench_144 && !bench_pipeline) {
       http_srv->run_forever();
     } else {
       std::thread([p = http_srv.get()] { p->run_forever(); }).detach();
@@ -442,6 +519,7 @@ int main(int argc, char** argv) {
           t.max_new_t1 = 96;
           t.max_new_tn = 128;
           t.prompt_ids = gp;
+          t.prompt_text = user_p;
           t.setup_cmd = families[f].setup_cmd;
           t.grade_cmd = "echo 1.0";
           all_tasks.push_back(std::move(t));

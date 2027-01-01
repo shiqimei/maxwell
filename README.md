@@ -59,8 +59,8 @@ Full logs: [`benchmarks/e2e_history.jsonl`](benchmarks/e2e_history.jsonl) (E2E &
 # 1. Build pure C++20 Maxwell binaries (Jarvis M4 Pro & Mac Mini M4)
 make
 
-# 2. Run 5-family 240-rollout continuous pipeline benchmark (North-Star Metric)
-./build/maxwell --bench-pipeline --tick 16
+# 2. Run 5-family 240-rollout continuous pipeline benchmark + live Harbor Web UI (http://<host>:9102/)
+./build/maxwell --bench-pipeline --http-port 9102 --tick 16
 
 # 3. Start live Maxwell RaaS daemon: TCP TaskQueue (:9100) + OpenAI /v1/responses HTTP (:9102 for Pi agent)
 ./build/maxwell --port 9100 --http-port 9102 --tick 16
@@ -84,4 +84,5 @@ echo "ADD_WORKER mac3 192.168.1.140 9101 16" | nc 127.0.0.1 9100
 - [`src/raas_audit.hpp`](src/raas_audit.hpp) — `AuditService` (`GEN_CACHED` zero-regression gate + `<10ms` in-RAM LoRA rollback)
 - [`src/raas_store.hpp`](src/raas_store.hpp) — `FlightRecorder` (`trajectories.jsonl`/`train_log.jsonl`), atomic `CheckpointManager` (`--resume`), and `FrontierTelemetry`
 - [`src/raas_http.hpp`](src/raas_http.hpp) — OpenAI Responses RFC (`/v1/responses`), `/v1/chat/completions`, Prometheus `/metrics` & `/metrics.json` with Prefix-KV pre-warming for `pi` agent
-- [`src/raas_server.cpp`](src/raas_server.cpp) — Main `maxwell` entry point (`--bench-pipeline`, `--bench-144`, `--port`, `--http-port`)
+- [`web/index.html`](web/index.html) — Harbor-extended Maxwell Web UI (`Pipeline`, `Datasets`, `Tasks`, `Jobs`, `Trials` + multi-turn Agent Trajectory Inspector, served directly at `/` on `:9102`)
+- [`src/raas_server.cpp`](src/raas_server.cpp) — Main `maxwell` entry point (`--bench-pipeline`, `--bench-144`, `--port`, `--http-port`, `--web-dir`)
