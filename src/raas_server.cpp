@@ -180,8 +180,8 @@ int main(int argc, char** argv) {
   int port = 0;
   int http_port = 0;
   int jarvis_slots = 32;
-  int mini_slots = 12;
-  int tick_steps = 24;
+  int mini_slots = 16;
+  int tick_steps = 16;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
   const std::vector<int> FENCE_IDS = {1746, 2755, 35941, 51216, 60883, 73476, 93595};
   const std::vector<int> TURN_SUFFIX = tok.encode_user_turn_suffix("Command output:\nexit_code: 0\nstdout:\n42");
 
-  // 1. Boot Jarvis + Mac Mini workers in parallel (pure C++20 std::async!)
+  // 1. Boot Jarvis + Mac Mini workers in parallel (pure C++20 std::async, dense_min=64 optimal BF16/Q4 crossover!)
   auto fj = std::async(std::launch::async, [&] {
     auto w = std::make_unique<WorkerRPC>("jarvis", worker_bin, model_jarvis, "true-hybrid-q4", "", 64, medusa_jarvis);
     w->set_stop_fence(FENCE_IDS);
@@ -270,6 +270,17 @@ int main(int argc, char** argv) {
   }
   TrainerService trainer(*jarvis, mini.get(), nodes, peer_host);
   AuditService auditor(mini ? *mini : *jarvis, *jarvis, mini.get(), nodes, tok, peer_host, /*allowed_drop=*/0);
+
+  // Pre-warm shared SYS_PROMPT Prefix-KV once on BOTH nodes (~80ms) so ALL 240 rollouts skip SYS_PROMPT prefill!
+  {
+    auto sys_pref_ids = tok.encode("<s><|im_start|>system\n" + SYS_PROMPT + "<|im_end|>\n<|im_start|>user\n", false);
+    auto pj = std::async(std::launch::async, [&] { return jarvis->prefix_warm(sys_pref_ids); });
+    double pm_ms = 0.0;
+    if (mini) pm_ms = mini->prefix_warm(sys_pref_ids);
+    double pj_ms = pj.get();
+    std::cout << "  [PrefixKV-Warm] SYS_PROMPT (" << sys_pref_ids.size() << " toks) pinned: jarvis="
+              << static_cast<int>(pj_ms) << "ms mini=" << static_cast<int>(pm_ms) << "ms\n" << std::flush;
+  }
 
   // Baseline OOD Cognitive Audit before any LoRA update (saves in-RAM anchor for automatic <10ms rollback!)
   auditor.evaluate_and_gate("r0_base", "");

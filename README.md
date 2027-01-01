@@ -19,10 +19,10 @@ flowchart LR
 
 | Metric | Current Best | Target / Guardrail |
 |---|---:|---|
-| **Sustained Pipeline Throughput** (`--bench-pipeline --tick 16`, 5 families × 48 = 240 rollouts + 5× KL-RLOO + 5× Async `AuditGate`) | **`1.77 rollouts/s`** (`135.72s`, `1,028` sandboxes, `34,285` gtok) | **Primary North-Star** (push higher!) |
+| **Sustained Pipeline Throughput** (`--bench-pipeline --tick 16`, 5 families × 48 = 240 rollouts + 5× KL-RLOO + 5× Async `AuditGate`) | **`1.89 rollouts/s`** (`127.17s`, `40,856` gtok = `321.3 tok/s`) | **Primary North-Star** (push higher!) |
 | **144-Rollout Real-Text RaaS** (`--bench-144 --tick 16`, 760 bash + 3× RLOO + 3× `AuditGate`) | **`80.18s`** (`1.80 rollouts/s`) | `< 84s` |
 | **Heterogeneous GPU Utilization** (`Jarvis 32` + `Mini 12` auto-balanced) | **`76.6%` / `81.8%`** (`166` vs `74` eps) | `> 85%` |
-| **Zero-`scp` Binary LoRA LAN Sync** (`GET/PUT/AVG_LORA_BIN`, `1.0 MB`) | **`6.80 ms`** (`6.8–15.6 ms`) | `< 15 ms` |
+| **Zero-`scp` Binary LoRA LAN Sync** (`GET/PUT/AVG_LORA_BIN`, `1.0 MB`) | **`5.96 ms`** (`5.96–15.6 ms`) | `< 15 ms` |
 | **Async OOD `AuditGate`** (`GEN_CACHED` frozen `L00..33` + in-RAM rollback) | **`0.71–0.73s`** (`5/5 PASS`) | Zero regression |
 | **Real `pi` Agent `/v1/responses` + 560-tok Prefix-KV Pre-Warming** | **`416 ms`** T1 `TOOL(bash)` · **`620 ms`** T2 | `< 450 ms` |
 | **Kernel Micro-Bench Ceilings** (2-Node `ring` Q4 `g128`, `--test-kernels`) | **`2,039.2 tok/s`** Decode · **`1,775.7 tok/s`** ORPO | Numerically exact |
@@ -41,7 +41,8 @@ Full logs: [`benchmarks/e2e_history.jsonl`](benchmarks/e2e_history.jsonl) (E2E &
 | `e2e-v20` | `GEN_CACHED` `L00..33` + Tile-32 Evict + 2-Bucket Prefill | `15.4s` / 48-rollout (`30.3×`), 3R+4A **`78.6s`** |
 | `e2e-v21–v22` | 100% Pure C++20 RaaS (`metal_raas_server`), `0.09s` BPE Tokenizer, Staleness Gate (`<=1`), `AuditGate` (`0.71s`) | `76.1s` / 144 eps, `99.9%` auto-balance |
 | `e2e-v23` | OpenAI Responses RFC (`/v1/responses`), real `pi` tool calls, 560-tok Prefix-KV warm, `6.8ms` binary LoRA, `compact_pool_left()` | Real `pi` E2E **`1.03s`**, binary sync **17× faster** |
-| **`e2e-v24`** | **5-Family 240-Rollout Continuous Pipeline (`--bench-pipeline --tick 16`) + Async `AuditGate`** | **`1.77 rollouts/s`** sustained (`80.18s` / 144 eps) |
+| `e2e-v24` | 5-Family 240-Rollout Continuous Pipeline (`--bench-pipeline --tick 16`) + Async `AuditGate` | `1.77 rollouts/s` (`135.72s`, `252.6 tok/s`) |
+| **`e2e-v25`** | **Zero-Copy Full-Pool Decode + O(1) Where-Scatter + SlotPool `SYS_PROMPT` Prefix-KV + Batched `K=4` RLOO** | **`1.89 rollouts/s`** (`127.17s`, **`321.3 tok/s`**, `5.96ms` sync) |
 
 ## Quickstart
 

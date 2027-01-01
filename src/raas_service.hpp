@@ -679,7 +679,7 @@ class RolloutNode {
         }
       }
 
-      // 5. Batched POOL_PREFILL for all READY_PREFILL slots
+      // 5. Batched POOL_PREFILL for all READY_PREFILL slots (no deferral -> keep GPU slots saturated!)
       std::vector<int> p_slots, p_mnews;
       std::vector<float> p_temps;
       std::vector<std::vector<int>> p_deltas;
@@ -705,9 +705,14 @@ class RolloutNode {
       if (n_dec > 0) {
         tick_count.fetch_add(1, std::memory_order_relaxed);
         active_slot_sum.fetch_add(n_dec, std::memory_order_relaxed);
-        auto [dms, _] = rpc.pool_decode_tick(tick_steps, on_slot_done);
+        auto [dms, still] = rpc.pool_decode_tick(tick_steps, on_slot_done);
         double cur = decode_s.load();
         decode_s.store(cur + dms / 1000.0);
+        if (still == 0) {
+          for (auto& [sid, sl] : slots) {
+            if (sl.state == State::DECODING) sl.state = State::DONE;
+          }
+        }
       } else if (slots.empty() && tq_.is_closed()) {
         break;
       } else if (slots.empty()) {
@@ -726,6 +731,7 @@ class RolloutNode {
   bool has_pending_lora_ = false;
   int pending_lora_ver_ = 0;
   std::string pending_lora_bytes_;
+  int defer_ticks_ = 0;
 };
 
 // Pure C++20 Decoupled TrainerService (2-node parallel KL-RLOO L34..41 + AVG_LORA + Hot Broadcast).
