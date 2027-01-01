@@ -1,3 +1,4 @@
+#include <charconv>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -16,6 +17,7 @@ int main(int argc, char** argv) {
   int q4_group = 64;
   int batch = 128;
   int lora_start = 16;
+  int orpo_steps = 4;
   std::string backend = "any";
   bool run_orpo = true;
   bool test_kernels = false;
@@ -32,6 +34,15 @@ int main(int argc, char** argv) {
     else if (a == "--g128") q4_group = 128;
     else if (a == "--batch" && i + 1 < argc) batch = std::stoi(argv[++i]);
     else if (a == "--lora-start" && i + 1 < argc) lora_start = std::stoi(argv[++i]);
+    else if (a == "--orpo-steps") {
+      std::string value = i + 1 < argc ? argv[++i] : "";
+      const auto end = value.data() + value.size();
+      auto result = std::from_chars(value.data(), end, orpo_steps);
+      if (result.ec != std::errc{} || result.ptr != end) {
+        std::cerr << "Expected an integer after --orpo-steps\n";
+        return 2;
+      }
+    }
     else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
     else if (a == "--no-orpo") run_orpo = false;
     else if (a == "--cache-train") cache_train = true;
@@ -40,13 +51,17 @@ int main(int argc, char** argv) {
     else if (a == "--test-kernels") test_kernels = true;
   }
 
+  if (batch < 1 || orpo_steps < 1 || lora_start < 0 || lora_start >= mrl::MiniCPM5Engine::N_LAYERS) {
+    std::cerr << "Expected positive --batch and --orpo-steps and --lora-start in [0, 41]\n";
+    return 2;
+  }
   auto cluster = mrl::ClusterContext::init(backend);
   int local_b = (cluster.world_size > 1 && cluster.rank == 1) ? std::max(1, batch / 2) : batch;
 
   mrl::MiniCPM5Engine eng(model_path, use_q4, cluster.rank, q4_group, q_bits);
 
   if (cache_gate_up) eng.cache_gate_up();
-  if (cache_head && local_b >= 64) eng.cache_decode_head();
+  if (cache_head && local_b >= mrl::LinearWeight::DENSE_MIN_ROWS) eng.cache_decode_head();
   if (test_kernels) {
     bool pass = eng.verify_custom_kernels();
     if (cluster.all_sum_scalar(pass ? 1 : 0) != cluster.world_size) return 1;
@@ -58,12 +73,15 @@ int main(int argc, char** argv) {
   double agg_tok_s = cluster.all_sum_scalar(mb.tok_s);
   std::cout << "[Rank " << cluster.rank << "/" << cluster.world_size << "] "
             << (use_q4 ? ("Q" + std::to_string(q_bits)) : "BF16") << " B=1: " << std::fixed << std::setprecision(1) << m1.tok_s
-            << " tok/s (" << m1.eff_bw_gbs << " GB/s) | B=" << local_b << ": " << mb.tok_s << " tok/s\n"
+            << " tok/s (" << m1.eff_bw_gbs << " GB/s est. weight reads, "
+            << std::setprecision(2) << m1.flops_per_token * m1.tok_s / 1e12
+            << " effective TFLOPS) | B=" << std::setprecision(1) << local_b << ": " << mb.tok_s << " tok/s\n"
             << std::flush;
 
   if (cluster.rank == 0) {
     std::cout << "==> CLUSTER AGGREGATE DECODE (" << cluster.world_size << " nodes): "
-              << std::fixed << std::setprecision(1) << agg_tok_s << " tok/s\n"
+              << std::fixed << std::setprecision(1) << agg_tok_s << " tok/s ("
+              << std::setprecision(2) << mb.flops_per_token * agg_tok_s / 1e12 << " effective TFLOPS)\n"
               << std::flush;
   }
 
@@ -84,13 +102,17 @@ int main(int argc, char** argv) {
     // the smaller cache. Prepare once before warmup, outside timed steps.
     if (cache_train) eng.cache_batch_weights(/*full=*/cluster.rank == 0);
     mlx::core::reset_peak_memory();
-    double train_tok_s = eng.bench_distributed_orpo(cluster, /*seq_len=*/512, /*n_steps=*/4, lora_start);
+    constexpr int seq_len = 512;
+    double train_tok_s = eng.bench_distributed_orpo(cluster, seq_len, orpo_steps, lora_start);
+    double flops = eng.work().orpo_flops(seq_len, seq_len - 1 - seq_len / 2, lora_start, eng.LORA_RANK);
     std::cout << "[Rank " << cluster.rank << "] ORPO peak active memory: " << std::fixed
               << std::setprecision(1) << mlx::core::get_peak_memory() / 1048576.0 << " MiB\n" << std::flush;
     if (cluster.rank == 0) {
       std::cout << "==> CLUSTER HETEROGENEOUS ORPO TRAINING (" << cluster.world_size
                 << " nodes, L" << lora_start << "..41, all_sum): "
-                << std::fixed << std::setprecision(1) << train_tok_s << " train tok/s\n"
+                << std::fixed << std::setprecision(1) << train_tok_s << " train tok/s ("
+                << std::setprecision(2) << flops * train_tok_s / 1e12 << " effective TFLOPS, "
+                << orpo_steps << " timed steps)\n"
                 << std::flush;
     }
   }

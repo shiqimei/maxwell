@@ -13,6 +13,7 @@
 
 #include "distributed.hpp"
 #include "kernels.hpp"
+#include "work.hpp"
 #include "mlx/mlx.h"
 
 namespace mrl {
@@ -54,9 +55,21 @@ struct LinearWeight {
     return lw;
   }
 
+  static constexpr int DENSE_MIN_ROWS = 64;
+
+  bool use_dense(size_t rows) const {
+    return dense_batch && rows >= DENSE_MIN_ROWS;
+  }
+
+  size_t weight_bytes(size_t rows) const {
+    if (!is_q) return w.nbytes();
+    if (use_dense(rows)) return dense_batch->nbytes();
+    return w.nbytes() + scales.nbytes() + biases.nbytes();
+  }
+
   mx::array forward(const mx::array& x) const {
     if (is_q) {
-      if (dense_batch && x.size() / x.shape(-1) >= 64)
+      if (use_dense(x.size() / x.shape(-1)))
         return mx::matmul(x, mx::transpose(*dense_batch));
       return mx::quantized_matmul(x, w, scales, biases, /*transpose=*/true, group_size, bits);
     }
@@ -78,11 +91,13 @@ struct BenchMetric {
   double ms_per_step = 0.0;
   double tok_s = 0.0;
   double eff_bw_gbs = 0.0;
+  double flops_per_token = 0.0;
 };
 
 struct MiniCPM5Engine {
   static constexpr int N_LAYERS = 42;
   static constexpr int D_MODEL = 2048;
+  static constexpr int LORA_RANK = 16;
   static constexpr int D_FF = 6144;
   static constexpr int N_HEADS = 16;
   static constexpr int N_KV = 2;
@@ -284,8 +299,26 @@ struct MiniCPM5Engine {
     return mx::argmax(mx::squeeze(lm_head.forward(h), 1), -1);
   }
 
+  ModelWork work() const {
+    return {N_LAYERS, D_MODEL, D_FF, Q_DIM, KV_DIM, lm_head.w.shape(0)};
+  }
+
+  // One pass over the selected projections, norms and one embedding row per
+  // sequence. Excludes activation and KV traffic, cache hits and re-reads.
+  size_t decode_weight_bytes(int batch) const {
+    size_t bytes = final_norm.nbytes() + lm_head.weight_bytes(batch)
+                 + batch * (embed_w.nbytes() / embed_w.shape(0));
+    for (const auto& layer : layers) {
+      bytes += layer.in_norm.nbytes() + layer.post_norm.nbytes()
+             + layer.w_qkv.weight_bytes(batch) + layer.w_o.weight_bytes(batch)
+             + layer.w_gate_up.weight_bytes(batch) + layer.w_down.weight_bytes(batch);
+    }
+    return bytes;
+  }
+
   BenchMetric bench_decode(int B, int prefill_len = 256, int decode_steps = 64) const {
-    int max_len = prefill_len + decode_steps + 4;
+    constexpr int warmup = 4;
+    int max_len = prefill_len + decode_steps + warmup;
     std::vector<mx::array> k_cache, v_cache;
     k_cache.reserve(N_LAYERS);
     v_cache.reserve(N_LAYERS);
@@ -297,14 +330,14 @@ struct MiniCPM5Engine {
     mx::eval(v_cache);
 
     mx::array tok = mx::full({B}, 100, mx::int32);
-    for (int s = 0; s < 4; ++s) tok = decode_step(tok, k_cache, v_cache, prefill_len + s);
+    for (int s = 0; s < warmup; ++s) tok = decode_step(tok, k_cache, v_cache, prefill_len + s);
     mx::eval(tok);
 
     auto t0 = Clock::now();
     std::vector<mx::array> q;
     q.reserve(8);
     for (int s = 0; s < decode_steps; ++s) {
-      tok = decode_step(tok, k_cache, v_cache, prefill_len + 4 + s);
+      tok = decode_step(tok, k_cache, v_cache, prefill_len + warmup + s);
       q.push_back(tok);
       if (q.size() == 8 || s == decode_steps - 1) {
         mx::async_eval(q);
@@ -315,8 +348,9 @@ struct MiniCPM5Engine {
     double dt = elapsed_s(t0);
     double ms = (dt / decode_steps) * 1000.0;
     double tok_s = (static_cast<double>(B) * decode_steps) / dt;
-    double bw = active_weight_gb / (ms / 1000.0);
-    return {B, ms, tok_s, bw};
+    double bw = decode_weight_bytes(B) / 1e9 / (ms / 1000.0);
+    double mean_context = prefill_len + warmup + (decode_steps + 1) / 2.0;
+    return {B, ms, tok_s, bw, work().decode_flops(mean_context)};
   }
 
   // Multi-token parallel verify pass for GPU-side Speculative Decoding:
@@ -570,7 +604,7 @@ struct MiniCPM5Engine {
   //   3. Coalesced 1-shot `all_sum` across all LoRA gradient tensors (1 LAN RTT instead of 52!)
   //   4. 3:1 Heterogeneous batching (Jarvis M4 Pro = 3 pairs B=6, Mac Mini M4 = 1 pair B=2 -> 4 pairs/step, zero straggler!)
   double bench_distributed_orpo(const ClusterContext& cluster, int seq_len = 512, int n_steps = 4, int lora_start = 16) const {
-    const int R = 16;
+    const int R = LORA_RANK;
     const float LORA_SCALE = 2.0f / static_cast<float>(R);
     const float LR = 1.5e-5f;
     const int local_pairs = (cluster.world_size > 1 && cluster.rank == 0) ? 3 : 1;

@@ -13,15 +13,33 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v2`** | C++20 + `.metal` Fused Kernels (1-Node) | `150.5 tok/s` | `150.5 tok/s` | `1,129.2 tok/s` | `489.6 tok/s` |
 | **`v3`** | 2-Node LAN `ring` (Jarvis + Mac Mini, 1:1) | `152.4 tok/s` | `152.4 tok/s` | `1,685.7 tok/s` | `408.9 tok/s` |
 | **`v4`** | GPU `spec_verify_metal` + 2:1 ORPO + Q4 Repack | `152.0 tok/s` | `559.2 tok/s` | `1,685.8 tok/s` | `613.4 tok/s` |
-| **`v5`** | Q4 `g128` + `B=128/64` + Batched `B=4/2` ORPO | `157.8 tok/s` (85.5% BW) | `554.8 tok/s` (8L: `300.6`) | `1,772.4 tok/s` (38.0x) | `619.5 tok/s` (8.3x) |
+| **`v5`** | Q4 `g128` + `B=128/64` + Batched `B=4/2` ORPO | `157.8 tok/s` | `554.8 tok/s` (8L: `300.6`) | `1,772.4 tok/s` (38.0x) | `619.5 tok/s` (8.3x) |
 | **`v6`** | Coalesced 1-Shot `all_sum` + Assistant-Masked `lm_head` | `158.6 tok/s` | `565.9 tok/s` | `1,771.7 tok/s` | `706.7 tok/s` (9.5x) |
 | **`v7`** | 4th `.metal` Kernel `fused_qkv_rope_metal` (`-462` ops/tok) | `156.3 tok/s` | `550.9 tok/s` | **`1,778.1 tok/s` (38.2x!)** | `697.9 tok/s` |
 | **`v8`** | `K=7` GEMV SpecDecode + `L16..41` Selective ORPO + `--test-kernels` | `156.3 tok/s` (`95.0` M4 Q3) | **`824.2 tok/s`** | **`1,778.1 tok/s` (38.2x!)** | **`891.7 tok/s` Q3 / `783.6` Q4** |
-| **`v9`** | **Pre-Tape Frozen `L00..15` + 3:1 `B=6/2` ORPO + Q3 `g128`** | **`177.1 tok/s` (94% M4 Pro BW!)** | **`824.2 tok/s` Q3 / `789.3` Q4 (8L: `387.7`!)** | **`1,778.1 tok/s` (`B=128/64` sweet spot)** | **`891.7 tok/s` Q3 / `862.6` Q4 (11.9x!)** |
+| **`v9`** | **Pre-Tape Frozen `L00..15` + 3:1 `B=6/2` ORPO + Q3 `g128`** | **`177.1 tok/s`** | **`824.2 tok/s` Q3 / `789.3` Q4 (8L: `387.7`!)** | **`1,778.1 tok/s` (`B=128/64` sweet spot)** | **`891.7 tok/s` Q3 / `862.6` Q4 (11.9x!)** |
 | **`v10`** | Q4 `g128` + cached gate/up | `155.9 tok/s` | `816.8 tok/s` | **`1,807.4 tok/s`** | **`923.7 tok/s` Q4** |
 | **`v11`** | Q4 `g128` + rank 0 training cache | `156.3 tok/s` | `710.1 tok/s` | `1,807.9 tok/s` | **`972.9 tok/s` Q4** |
 | **`v12`** | Q4 `g128` + fused SwiGLU backward | `156.2 tok/s` | `719.1 tok/s` | `1,807.7 tok/s` | **`1,038.0 tok/s` Q4** |
 | **`v13`** | Q4 `g128` + cached vocabulary projection | `156.0 tok/s` | `826.0 tok/s` | `1,800.6 tok/s` | `1,031.6 tok/s` Q4 |
+| **`v13-12`** | Same configuration, 12 timed ORPO steps | `156.6 tok/s` | `709.8 tok/s` | `1,823.3 tok/s` | `1,030.7 tok/s` Q4 |
+
+### Reading the throughput numbers
+
+The benchmark reports **effective TFLOPS** by multiplying measured tokens per second by estimated arithmetic per token and dividing by 10¹². [The calculation](src/work.hpp) counts two operations per multiply-add in linear layers, attention and LoRA. It excludes elementwise operations, unpacking and communication from the operation count. The timing includes their costs. Hardware peak TFLOPS and memory-controller utilization require separate measurements.
+
+| Workload | v3 tok/s | v3 effective TFLOPS | v13-12 tok/s | v13-12 effective TFLOPS |
+|---|---:|---:|---:|---:|
+| M4 Pro single request | 152.4 | 0.70 | 156.6 | 0.72 |
+| M4 single request | 73.7 | 0.34 | 77.2 | 0.35 |
+| Two independent decode batches | 1,685.7 | 7.75 | 1,823.3 | 8.39 |
+| Synchronized ORPO, input tokens | 408.9 | 3.78 | 1,030.7 | 7.34 |
+
+- Decode starts with 256 zero-filled KV slots. After four warmup tokens, the 64 timed steps attend to 292.5 positions on average. The 2.249 billion linear weights plus attention cost about 4.599 GFLOPs per generated token. The cluster rate sums independently timed batches, 64/32 for v3 and 128/64 for v13.
+- ORPO uses synthetic sequences of 512 tokens. The v3 run used adapters on all 42 output projections and scored 511 positions (9.236 GFLOPs/input token). The v13 run used the last 26 projections and scored 255 positions (7.121 GFLOPs/input token). Both include the frozen forward pass and synchronized adapter updates. The token rates reflect different amounts of work.
+- Estimated weight reads count one pass over the selected projections and norms plus one input embedding row per sequence. The previous bandwidth figures included unused weights or a fixed model size. Actual traffic depends on KV data, activations, reuse and cache behavior.
+
+Run `make test-work` to check the arithmetic. Reproduce the longer run on both ranks with `--q4 --g128 --test-kernels --batch 128 --lora-start 16 --cache-gate-up --cache-train --cache-head --orpo-steps 12`. The default is four timed ORPO steps.
 
 ### Batched vocabulary projection
 
@@ -66,19 +84,21 @@ Run `make test-cache MODEL=/path/to/model.safetensors` on each rank to compare a
 ## Measured Benchmarks (`MiniCPM5-2B`, 42L, 16Q/2KV, d=128)
 
 ### Single-Node (Apple M4 Pro, `shiqis-jarvis`)
-- **BF16 `B=1`**: `19.40 ms/step` = **`259.3 GB/s` (95% of M4 Pro 273 GB/s ceiling)**
-- **Q4 `B=1`**: `6.56 ms/step` = **`152.4 tok/s` (`225.5 GB/s`, 83% of ceiling; 3.3x vs `mlx_lm.generate()`)**
+- **BF16 `B=1`** reached `19.40 ms/step` (estimated weight reads of `231.9 GB/s`).
+- **Q4 `B=1`** reached `152.4 tok/s` (estimated weight reads of `192.9 GB/s`).
 - **Q4 `B=64`**: **`1,129.4 tok/s` (24.2x vs baseline)**
 - **C++20 Autograd ORPO (2×512 tok)**: **`2.09 s/pair` (`489.6 train tok/s`)**
 
 ### Live 2-Node Cluster (`shiqis-jarvis` M4 Pro 20-core + `shiqis-mac-mini` M4 10-core, `ring` LAN 0.76ms RTT)
-| Node | Hardware | Q4 `B=1` (BW Utilization) | Batched Decode | Role |
+| Node | Hardware | Q4 `B=1` (est. weight reads) | Batched Decode | Role |
 |---|---|---:|---:|---|
-| **Rank 0 (`shiqis-jarvis`)** | Apple M4 Pro (20 GPU, 64 GB, 273 GB/s) | **`152.4 tok/s`** (`225.5 GB/s`, **83%**) | **`1,129.4 tok/s`** (`B=64`) | Coordinator + DP Rollout |
-| **Rank 1 (`shiqis-mac-mini`)** | Apple M4 (10 GPU, 16 GB, 120 GB/s) | **`73.7 tok/s`** (`109.1 GB/s`, **91%**) | **`556.3 tok/s`** (`B=32`) | Worker + DP Rollout |
-| **2-Node Aggregate** | **30 GPU Cores / 80 GB Unified** | — | **`1,685.8 tok/s` (36.2x vs baseline!)** | **2:1 Heterogeneous `all_sum` ORPO: `613.4 train tok/s` (+50% vs 1:1!)** |
+| **Rank 0 (`shiqis-jarvis`)** | Apple M4 Pro (20 GPU, 64 GB, 273 GB/s) | **`152.4 tok/s`** (`192.9 GB/s`) | **`1,129.4 tok/s`** (`B=64`) | Coordinator + DP Rollout |
+| **Rank 1 (`shiqis-mac-mini`)** | Apple M4 (10 GPU, 16 GB, 120 GB/s) | **`73.7 tok/s`** (`93.3 GB/s`) | **`556.3 tok/s`** (`B=32`) | Worker + DP Rollout |
+| **2-Node Aggregate** | **30 GPU cores / separate 64 and 16 GB pools** | — | **`1,685.8 tok/s` (36.2x vs baseline!)** | **2:1 Heterogeneous `all_sum` ORPO: `613.4 train tok/s` (+50% vs 1:1!)** |
 
-### GPU-Side Speculative Decoding & Hot Q4 LoRA Re-Quantization (Measured Live)
+### Speculative decoding estimates and measured Q4 repack time
+The verification time was measured. Token rates below assume the indicated yield per cycle.
+
 - **Parallel 5-Token Verify (`verify_chunk` + `spec_verify_metal`, zero CPU loop)**:
   - **Jarvis (M4 Pro)**: `7.15 ms` for **5 tokens** (only `+0.57 ms` vs `6.58 ms` for 1 token!) → **`559.2 tok/s`** (`PromptLookup`, `E=4`) / **`222.6–292.8 tok/s`** (`8L Self-Speculative`, `E=3.8..5`) at **`B=1`**!
   - **Mac Mini (M4)**: `23.04 ms` for 5 tokens → **`173.6 tok/s`** (`PromptLookup`) / **`94.2–124.0 tok/s`** (`8L Self-Speculative`) at **`B=1`**!

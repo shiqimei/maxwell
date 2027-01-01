@@ -35,6 +35,14 @@ int main(int argc, char** argv) {
   auto cached = reference;
   if (test_head) cached.cache_decode_head();
   else cached.cache_gate_up();
+  const size_t linear_weights = 2249195520ULL;
+  const size_t packed = linear_weights * reference.q_bits / 8
+                      + linear_weights / reference.q4_group * 4;
+  const size_t norms_and_row = (2 * Engine::N_LAYERS + 2) * Engine::D_MODEL * 2;
+  if (cached.decode_weight_bytes(1) != packed + norms_and_row ||
+      cached.decode_weight_bytes(63) != reference.decode_weight_bytes(63) ||
+      cached.decode_weight_bytes(64) <= reference.decode_weight_bytes(64))
+    throw std::runtime_error("incorrect decode weight traffic estimate");
   double worst = 0;
   for (const int rows : {1, 63, 64, 128, 512}) {
     auto x = mx::random::normal({rows, Engine::D_MODEL}, mx::bfloat16);

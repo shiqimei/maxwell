@@ -7,11 +7,11 @@ TARGET := build/metal_rl_engine
 
 all: $(TARGET)
 
-$(TARGET): src/main.cpp src/engine.hpp src/kernels.hpp src/distributed.hpp
+$(TARGET): src/main.cpp src/engine.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) src/main.cpp $(LDFLAGS) -o $(TARGET)
 
-build/test_cache_gate_up: tests/cache_gate_up.cpp src/engine.hpp src/kernels.hpp src/distributed.hpp
+build/test_cache_gate_up: tests/cache_gate_up.cpp src/engine.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
 
@@ -29,7 +29,7 @@ test-head-cache: build/test_cache_gate_up
 	./$< "$(MODEL)" 128 4 --head
 	./$< "$(MODEL)" 128 3 --head
 
-build/test_cache_train: tests/cache_train.cpp src/engine.hpp src/kernels.hpp src/distributed.hpp
+build/test_cache_train: tests/cache_train.cpp src/engine.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
 
@@ -39,6 +39,10 @@ test-train-cache: build/test_cache_train
 	./$< "$(MODEL)" 64 4
 	./$< "$(MODEL)" 128 4
 	./$< "$(MODEL)" 128 3
+
+.PHONY: test-work
+test-work:
+	$(CXX) -std=c++20 -Isrc -fsyntax-only tests/work.cpp
 
 clean:
 	rm -rf build
