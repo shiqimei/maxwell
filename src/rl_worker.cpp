@@ -43,7 +43,7 @@ static std::vector<int> read_int_line() {
 }
 
 struct RLWorker {
-  static constexpr int LORA_START = 28;  // Top-14 reasoning-hub layers L28..41 (fastest autograd + 1.8MB LAN LoRA!)
+  static constexpr int LORA_START = 30;  // Top-12 reasoning-hub layers L30..41 (1.5MB LAN LoRA, ~5.5s 2-node RLOO!)
   static constexpr int LORA_RANK = 16;
   static constexpr float LORA_SCALE = 2.0f / static_cast<float>(LORA_RANK);
   static constexpr int EOS1 = 1;
@@ -1418,7 +1418,70 @@ struct RLWorker {
     return x;
   }
 
-  // Micro-batched Online RLOO: batched (K, max_L) frozen prefix + fast fused no-grad ref_lp + L24..41 compact-tail!
+  // Assistant-gathered batched (K, max_L, D) tail L28..41:
+  // Runs L28..40 in ONE batched tensor (4x fewer weight reads!), then gathers ONLY scored assistant tokens
+  // before L41 MLP + lm_head (ZERO wasted vocab projection on prompt/pad tokens!).
+  std::vector<mx::array> tail_logps_batched_compact(
+      const mx::array& xp_all, const mx::array& asst_idx, const mx::array& asst_tgts,
+      const std::vector<int>& offs, const std::vector<mx::array>& p, bool fast_nograd = false) {
+    const int K = xp_all.shape(0), L = xp_all.shape(1);
+    mx::array x = xp_all;
+    mx::array h = fast_nograd
+        ? mx::fast::rms_norm(x, eng.layers[LORA_START].in_norm, mrl::MiniCPM5Engine::RMS_EPS)
+        : mx::astype(mx::fast::rms_norm(x, eng.layers[LORA_START].in_norm, mrl::MiniCPM5Engine::RMS_EPS), mx::bfloat16);
+    for (int i = LORA_START; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+      const auto& LW = eng.layers[i];
+      int pi = i - LORA_START;
+      mx::array qkv = LW.w_qkv.forward(h);
+      mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {K, L, mrl::MiniCPM5Engine::Q_DIM}), {K, L, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {K, L, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {K, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {K, L, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {K, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+      k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+      mx::array o = mrl::MiniCPM5Engine::sdpa_compat(q, k, v, mrl::MiniCPM5Engine::ATTN_SCALE, std::string("causal"));
+      o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {K, L, mrl::MiniCPM5Engine::Q_DIM});
+      mx::array attn_o = mx::matmul(o, mx::transpose(base_wo_bf16[pi]));
+      if (!fast_nograd) {
+        attn_o = mx::add(attn_o, mx::matmul(mx::matmul(o, p[2 * pi]), p[2 * pi + 1]) * LORA_SCALE);
+      }
+      auto [x1, h2] = fast_nograd
+          ? eng.fused_res_rmsnorm(x, attn_o, LW.post_norm)
+          : mrl::train_res_rmsnorm_bf16(x, attn_o, LW.post_norm);
+      if (i + 1 == mrl::MiniCPM5Engine::N_LAYERS) {
+        // Gather ONLY scored assistant rows (N_asst, D) before L41 MLP + lm_head!
+        mx::array x1_a = mx::take(mx::reshape(x1, {K * L, mrl::MiniCPM5Engine::D_MODEL}), asst_idx, 0);
+        mx::array h2_a = mx::take(mx::reshape(h2, {K * L, mrl::MiniCPM5Engine::D_MODEL}), asst_idx, 0);
+        mx::array h2_3d = mx::reshape(h2_a, {1, asst_idx.shape(0), mrl::MiniCPM5Engine::D_MODEL});
+        mx::array mlp_d = fast_nograd
+            ? mx::squeeze(LW.w_down.forward(eng.fused_swiglu(LW.w_gate_up.forward(h2_3d))), 0)
+            : mx::squeeze(LW.w_down.forward(mrl::train_swiglu(LW.w_gate_up.forward(h2_3d))), 0);
+        x = mx::add(x1_a, mlp_d);
+      } else {
+        x = x1;
+        mx::array mlp_d = fast_nograd
+            ? LW.w_down.forward(eng.fused_swiglu(LW.w_gate_up.forward(h2)))
+            : LW.w_down.forward(mrl::train_swiglu(LW.w_gate_up.forward(h2)));
+        auto [x2, hn] = fast_nograd
+            ? eng.fused_res_rmsnorm(x, mlp_d, eng.layers[i + 1].in_norm)
+            : mrl::train_res_rmsnorm_bf16(x, mlp_d, eng.layers[i + 1].in_norm);
+        x = x2;
+        h = hn;
+      }
+    }
+    mx::array h_asst = fast_nograd
+        ? mx::fast::rms_norm(x, eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS)
+        : mx::astype(mx::fast::rms_norm(x, eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS), mx::bfloat16);
+    mx::array logits = eng.lm_head.forward(h_asst);  // (N_asst, V)
+    mx::array ce_all = mx::fast::cross_entropy(logits, asst_tgts);  // (N_asst,)
+    std::vector<mx::array> lps;
+    lps.reserve(K);
+    for (int k = 0; k < K; ++k) {
+      lps.push_back(mx::negative(mx::mean(mx::slice(ce_all, {offs[k]}, {offs[k + 1]}))));
+    }
+    return lps;
+  }
+
+  // Fast un-padded RLOO with batched (K, max_L) frozen prefix + zero-pad L30..41 compact-tail!
   float step_rloo_batch(
       const std::vector<std::vector<int>>& seqs,
       const std::vector<int>& plens,
@@ -1440,7 +1503,6 @@ struct RLWorker {
       std::copy(seqs[k].begin(), seqs[k].begin() + sl, flat_inp.begin() + k * max_L);
       tgts.push_back(mx::array(seqs[k].data() + pl + 1, {sl - pl}, mx::int32));
     }
-    // 1 single batched prefix pass for all K sequences (reads L00..23 weights ONCE instead of K times!)
     mx::array xp_all = run_prefix_batched(mx::array(flat_inp.data(), {K, max_L}, mx::int32));
     mx::eval(xp_all);
     std::vector<mx::array> xps, ref_lps;
