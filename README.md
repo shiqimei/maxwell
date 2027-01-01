@@ -49,7 +49,8 @@ Measured on real 6-turn procedural black-box agentic rollouts (`48` parallel epi
 | **`e2e-v2`** | Persistent Multi-Turn Delta-KV (`SESS_INIT/STEP/END`) + BF16 | `36.7s` | `94.9s` | `100.7s` | `4.92x` |
 | **`e2e-v3`** | LCP Shared-Prefix KV Fork + 2-Bucket Prefill + Fused QKV-RoPE + GQA-MMA | `37.7s` | `82.9s` | `88.6s` | `5.63x` |
 | **`e2e-v4`** | True Lossless Hybrid (`BF16 B>=12` + `Q4` tail) + `STOP_FENCE` + 2-Node `36+12` | `9.1s` | `46.3s` | `52.0s` | `10.09x` |
-| **`e2e-v5`** | **Left-Dense KV Column Compaction + `dense_min=20` + `SYNC_EVERY=12` + 2-Node `36+12`** | **`5.5s` (`24.1x`)** | **`35.4s` (`R2: 28.2s`)** | **`38.8s` (`12.6x`)** | **`13.19x` (`R2: 16.56x`)** |
+| **`e2e-v5`** | Left-Dense KV Column Compaction + `dense_min=20` + `SYNC_EVERY=12` + 2-Node `36+12` | `5.5s` (`24.1x`) | `35.4s` (`R2: 28.2s`) | `38.8s` (`12.6x`) | `13.19x` (`R2: 16.56x`) |
+| **`e2e-v6`** | **Zero-Concat Prefill + `async_eval` Pipeline + Threshold Compaction + `32+16` (`dm=24`)** | **`5.6s` (`23.8x`, `dec=2.74s`)** | **`27.4s` (`17.04x`)** | **`30.9s` (`RLOO: 44.1s`)** | **`17.04x` (Round `15.8x`)** |
 
 - **Zero quality loss**: `CT25` stays lossless at **`15/25 (60.0%)`** across all 3 rounds (`2.35s`), with `SAVE_LORA` → `scp` → `LOAD_LORA` + hot merge syncing `L16..41` LoRA across Jarvis + Mac Mini in **`227–238 ms`**.
 - **Breakdown (`e2e-v5`, R1 / R2)**: `prefill = 9.4s / 9.3s` (~86% of sustained M4 Pro BF16 ceiling), `decode = 22.6s / 15.8s`, `bash = 2.8s / 2.9s`, `train = 3.5s (ORPO) / 16.4s (16 RLOO)`.

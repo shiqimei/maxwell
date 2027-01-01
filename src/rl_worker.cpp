@@ -12,10 +12,11 @@
 //   LOAD_LORA <path>                        (load L16..41 LoRA A/B weights + hot-merge into inference W_o)
 //   ORPO <lr> <beta> <c_prompt> <r_prompt>  + 2 lines (chosen_ids, rejected_ids)
 //   RLOO <lr> <adv> <prompt_len>            + 1 line (seq_ids)
+//   RLOO_BATCH <K> <lr> <a0> <p0> ...       + K lines (micro-batched RLOO with 1 fused grad + AdamW step!)
 //   MERGE                                   (hot-merges current LoRA into inference w_o weights)
 //   QUIT
 //
-// CLI: metal_rl_worker [model_path] [--bf16 | --q8 | --q4 | --true-hybrid-q4 | --true-hybrid-q8]
+// CLI: metal_rl_worker [model_path] [--bf16 | --q8 | --q4 | --true-hybrid-q4 | --true-hybrid-q3 | --true-hybrid-q8]
 
 #include <algorithm>
 #include <cmath>
@@ -451,13 +452,17 @@ struct RLWorker {
         out_v.push_back(v);
 
         mx::array k_att = k, v_att = v;
-        if (turn_start > 0) {
-          mx::array kh = mx::slice(sess.k_cache[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, turn_start, mrl::MiniCPM5Engine::HEAD_DIM});
-          mx::array vh = mx::slice(sess.v_cache[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, turn_start, mrl::MiniCPM5Engine::HEAD_DIM});
-          if (!all_rows) {
-            kh = mx::take(kh, row_idx, 0);
-            vh = mx::take(vh, row_idx, 0);
+        if (all_rows) {
+          // Zero-concat in-place path: update sess.k_cache/v_cache directly & slice [0..turn_start+sub_max_d)!
+          sess.k_cache[i] = mx::slice_update(sess.k_cache[i], k, {0, 0, turn_start, 0}, {nb, mrl::MiniCPM5Engine::N_KV, turn_start + sub_max_d, mrl::MiniCPM5Engine::HEAD_DIM});
+          sess.v_cache[i] = mx::slice_update(sess.v_cache[i], v, {0, 0, turn_start, 0}, {nb, mrl::MiniCPM5Engine::N_KV, turn_start + sub_max_d, mrl::MiniCPM5Engine::HEAD_DIM});
+          if (turn_start > 0) {
+            k_att = mx::slice(sess.k_cache[i], {0, 0, 0, 0}, {nb, mrl::MiniCPM5Engine::N_KV, turn_start + sub_max_d, mrl::MiniCPM5Engine::HEAD_DIM});
+            v_att = mx::slice(sess.v_cache[i], {0, 0, 0, 0}, {nb, mrl::MiniCPM5Engine::N_KV, turn_start + sub_max_d, mrl::MiniCPM5Engine::HEAD_DIM});
           }
+        } else if (turn_start > 0) {
+          mx::array kh = mx::take(mx::slice(sess.k_cache[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, turn_start, mrl::MiniCPM5Engine::HEAD_DIM}), row_idx, 0);
+          mx::array vh = mx::take(mx::slice(sess.v_cache[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, turn_start, mrl::MiniCPM5Engine::HEAD_DIM}), row_idx, 0);
           k_att = mx::concatenate({kh, k}, 2);
           v_att = mx::concatenate({vh, v}, 2);
         }
@@ -517,10 +522,6 @@ struct RLWorker {
         auto [lg, ka, va, vma] = run_delta_bucket(all_r, max_d);
         logits0 = lg;
         sess.valid_mask = mx::slice_update(sess.valid_mask, vma, {0, 0, 0, turn_start}, {n_act, 1, 1, prefill_end});
-        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-          sess.k_cache[i] = mx::slice_update(sess.k_cache[i], ka[i], {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
-          sess.v_cache[i] = mx::slice_update(sess.v_cache[i], va[i], {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
-        }
       }
     } else {
       std::vector<int> all_r(n_act);
@@ -528,10 +529,6 @@ struct RLWorker {
       auto [lg, ka, va, vma] = run_delta_bucket(all_r, max_d);
       logits0 = lg;
       sess.valid_mask = mx::slice_update(sess.valid_mask, vma, {0, 0, 0, turn_start}, {n_act, 1, 1, prefill_end});
-      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-        sess.k_cache[i] = mx::slice_update(sess.k_cache[i], ka[i], {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
-        sess.v_cache[i] = mx::slice_update(sess.v_cache[i], va[i], {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
-      }
     }
 
     for (int b = 0; b < n_act; ++b) sess.rope_pos[b] += static_cast<int>(work_deltas[b].size());
@@ -655,6 +652,10 @@ struct RLWorker {
       }
       cur_tok = sample_tok(mx::squeeze(eng.lm_head.forward(hd), 1), cur_B);
       pending.push_back(cur_tok);
+      // Async GPU pipelining: kick off Metal command buffer every 4 steps so CPU graph build overlaps GPU!
+      if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < SYNC_EVERY) {
+        mx::async_eval(cur_tok);
+      }
 
       if (static_cast<int>(pending.size()) >= SYNC_EVERY || step == max_new - 1) {
         mx::eval(pending);
@@ -690,7 +691,9 @@ struct RLWorker {
         }
         int n_alive = static_cast<int>(keep_local.size());
         if (n_alive == 0) break;
-        if (n_alive < cur_B && (cur_B - n_alive >= std::max(2, cur_B / 4))) {
+        const int dm = eng.layers[0].w_qkv.dense_min_rows;
+        const bool crosses_hybrid = eng.is_q4 && (cur_B >= dm) && (n_alive < dm);
+        if (n_alive < cur_B && (crosses_hybrid || (cur_B - n_alive >= std::max(2, cur_B / 4)))) {
           int dec_len_so_far = next_pos - prefill_end;
           mx::array ev_idx = mx::array(evict_local.data(), {static_cast<int>(evict_local.size())}, mx::int32);
           EvictedChunk chk;
@@ -931,6 +934,10 @@ struct RLWorker {
       }
       cur_tok = sample_tok(mx::squeeze(eng.lm_head.forward(hd), 1), cur_B);
       pending.push_back(cur_tok);
+      // Async GPU pipelining: kick off Metal command buffer every 4 steps so CPU graph build overlaps GPU!
+      if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < SYNC_EVERY) {
+        mx::async_eval(cur_tok);
+      }
 
       if (static_cast<int>(pending.size()) >= SYNC_EVERY || step == max_new - 1) {
         mx::eval(pending);
@@ -958,7 +965,9 @@ struct RLWorker {
         }
         int n_alive = static_cast<int>(keep_local.size());
         if (n_alive == 0) break;
-        if (n_alive < cur_B && (cur_B - n_alive >= std::max(2, cur_B / 4))) {
+        const int dm = eng.layers[0].w_qkv.dense_min_rows;
+        const bool crosses_hybrid = eng.is_q4 && (cur_B >= dm) && (n_alive < dm);
+        if (n_alive < cur_B && (crosses_hybrid || (cur_B - n_alive >= std::max(2, cur_B / 4)))) {
           mx::array keep_idx = mx::array(keep_local.data(), {n_alive}, mx::int32);
           cur_tok = mx::take(cur_tok, keep_idx, 0);
           pad_1d = mx::take(pad_1d, keep_idx, 0);
@@ -1026,18 +1035,21 @@ struct RLWorker {
       mx::array base_o = mx::matmul(o, mx::transpose(base_wo_bf16[pi]));
       mx::array lora_d = mx::matmul(mx::matmul(o, p[2 * pi]), p[2 * pi + 1]) * LORA_SCALE;
       auto [x1, h2] = mrl::train_res_rmsnorm_bf16(x, mx::add(base_o, lora_d), LW.post_norm);
-      x = x1;
-      mx::array mlp_d = LW.w_down.forward(mrl::train_swiglu(LW.w_gate_up.forward(h2)));
-      if (i + 1 < mrl::MiniCPM5Engine::N_LAYERS) {
+      if (i + 1 == mrl::MiniCPM5Engine::N_LAYERS) {
+        // Compact tail: skip unscored prompt rows on the final layer's MLP!
+        mx::array x1_a = mx::slice(x1, {0, prompt_len, 0}, {1, L, mrl::MiniCPM5Engine::D_MODEL});
+        mx::array h2_a = mx::slice(h2, {0, prompt_len, 0}, {1, L, mrl::MiniCPM5Engine::D_MODEL});
+        mx::array mlp_d = LW.w_down.forward(mrl::train_swiglu(LW.w_gate_up.forward(h2_a)));
+        x = mx::add(x1_a, mlp_d);
+      } else {
+        x = x1;
+        mx::array mlp_d = LW.w_down.forward(mrl::train_swiglu(LW.w_gate_up.forward(h2)));
         auto [x2, hn] = mrl::train_res_rmsnorm_bf16(x, mlp_d, eng.layers[i + 1].in_norm);
         x = x2;
         h = hn;
-      } else {
-        x = mx::add(x, mlp_d);
       }
     }
-    mx::array x_asst = mx::slice(x, {0, prompt_len, 0}, {1, L, mrl::MiniCPM5Engine::D_MODEL});
-    mx::array h_asst = mx::astype(mx::fast::rms_norm(x_asst, eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS), mx::bfloat16);
+    mx::array h_asst = mx::astype(mx::fast::rms_norm(x, eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS), mx::bfloat16);
     mx::array logits = mx::squeeze(eng.lm_head.forward(h_asst), 0);
     return mx::negative(mx::mean(mx::fast::cross_entropy(logits, tgt_asst)));
   }
@@ -1117,6 +1129,84 @@ struct RLWorker {
     mx::eval(vals);
     return vals[0].item<float>();
   }
+  // Fast no-grad reference logp under frozen base (uses fused decode kernels, zero autograd overhead!)
+  mx::array tail_ref_logp_fast(const mx::array& xp, const mx::array& tgt_asst, int prompt_len) {
+    int L = xp.shape(1);
+    mx::array x = xp;
+    mx::array h = mx::fast::rms_norm(x, eng.layers[LORA_START].in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+    for (int i = LORA_START; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+      const auto& LW = eng.layers[i];
+      int pi = i - LORA_START;
+      mx::array qkv = LW.w_qkv.forward(h);
+      mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {1, L, mrl::MiniCPM5Engine::Q_DIM}), {1, L, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {1, L, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {1, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {1, L, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {1, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+      k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+      mx::array o = mrl::MiniCPM5Engine::sdpa_compat(q, k, v, mrl::MiniCPM5Engine::ATTN_SCALE, std::string("causal"));
+      o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, L, mrl::MiniCPM5Engine::Q_DIM});
+      mx::array base_o = mx::matmul(o, mx::transpose(base_wo_bf16[pi]));
+      auto [x1, h2] = eng.fused_res_rmsnorm(x, base_o, LW.post_norm);
+      if (i + 1 == mrl::MiniCPM5Engine::N_LAYERS) {
+        mx::array x1_a = mx::slice(x1, {0, prompt_len, 0}, {1, L, mrl::MiniCPM5Engine::D_MODEL});
+        mx::array h2_a = mx::slice(h2, {0, prompt_len, 0}, {1, L, mrl::MiniCPM5Engine::D_MODEL});
+        x = mx::add(x1_a, LW.w_down.forward(eng.fused_swiglu(LW.w_gate_up.forward(h2_a))));
+      } else {
+        x = x1;
+        mx::array mlp_d = LW.w_down.forward(eng.fused_swiglu(LW.w_gate_up.forward(h2)));
+        auto [x2, hn] = eng.fused_res_rmsnorm(x, mlp_d, eng.layers[i + 1].in_norm);
+        x = x2;
+        h = hn;
+      }
+    }
+    mx::array h_asst = mx::fast::rms_norm(x, eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS);
+    mx::array logits = mx::squeeze(eng.lm_head.forward(h_asst), 0);
+    return mx::negative(mx::mean(mx::fast::cross_entropy(logits, tgt_asst)));
+  }
+
+  // Micro-batched Online RLOO: zero pad waste, compact-tail L41 MLP, fast fused no-grad ref_lp, 1 fused AdamW step!
+  float step_rloo_batch(
+      const std::vector<std::vector<int>>& seqs,
+      const std::vector<int>& plens,
+      const std::vector<float>& advs,
+      float lr,
+      float kl_beta = 0.02f) {
+    const int K = static_cast<int>(seqs.size());
+    std::vector<mx::array> xps, tgts, ref_lps;
+    std::vector<int> eff_plens(K);
+    xps.reserve(K);
+    tgts.reserve(K);
+    ref_lps.reserve(K);
+    for (int k = 0; k < K; ++k) {
+      int sl = static_cast<int>(seqs[k].size()) - 1;
+      int pl = std::min(plens[k], sl - 1);
+      eff_plens[k] = pl;
+      mx::array s_inp = mx::array(seqs[k].data(), {sl}, mx::int32);
+      tgts.push_back(mx::array(seqs[k].data() + pl + 1, {sl - pl}, mx::int32));
+      xps.push_back(run_prefix(s_inp));
+    }
+    mx::eval(xps);
+
+    for (int k = 0; k < K; ++k) {
+      ref_lps.push_back(mx::stop_gradient(tail_ref_logp_fast(xps[k], tgts[k], eff_plens[k])));
+    }
+    mx::eval(ref_lps);
+
+    auto vg = mx::value_and_grad([&](const std::vector<mx::array>& p) -> std::vector<mx::array> {
+      mx::array total_loss = mx::array(0.0f, mx::float32);
+      for (int k = 0; k < K; ++k) {
+        mx::array lp = tail_mean_logp(xps[k], tgts[k], eff_plens[k], p);
+        mx::array diff = lp - ref_lps[k];
+        total_loss = total_loss + (mx::negative(mx::array(advs[k]) * lp) + kl_beta * mx::multiply(diff, diff));
+      }
+      return {total_loss / static_cast<float>(K)};
+    }, argnums);
+
+    auto [vals, grads] = vg(params);
+    adamw_step(grads, lr);
+    mx::eval(vals);
+    return vals[0].item<float>();
+  }
 };
 
 int main(int argc, char** argv) {
@@ -1134,6 +1224,8 @@ int main(int argc, char** argv) {
     else if (a == "--q4") { quantize_q = true; true_hybrid = false; q_bits = 4; q_group = 128; dense_min = 64; }
     else if (a == "--true-hybrid-q8") { quantize_q = true; true_hybrid = true; q_bits = 8; q_group = 64; dense_min = 20; }
     else if (a == "--true-hybrid-q4") { quantize_q = true; true_hybrid = true; q_bits = 4; q_group = 128; dense_min = 20; }
+    else if (a == "--true-hybrid-q3") { quantize_q = true; true_hybrid = true; q_bits = 3; q_group = 128; dense_min = 20; }
+    else if (a == "--dense-min" && i + 1 < argc) { dense_min = std::stoi(argv[++i]); }
     else { model_path = a; }
   }
 
@@ -1222,6 +1314,19 @@ int main(int argc, char** argv) {
       std::getline(std::cin, dummy);
       auto s_ids = read_int_line();
       float loss = worker.step_rloo(s_ids, plen, adv, lr, 0.02f);
+      std::cout << "OK " << std::fixed << std::setprecision(4) << loss << "\n" << std::flush;
+    } else if (cmd == "RLOO_BATCH") {
+      int K;
+      float lr;
+      std::cin >> K >> lr;
+      std::vector<float> advs(K);
+      std::vector<int> plens(K);
+      for (int k = 0; k < K; ++k) std::cin >> advs[k] >> plens[k];
+      std::string dummy;
+      std::getline(std::cin, dummy);
+      std::vector<std::vector<int>> seqs(K);
+      for (int k = 0; k < K; ++k) seqs[k] = read_int_line();
+      float loss = worker.step_rloo_batch(seqs, plens, advs, lr, 0.02f);
       std::cout << "OK " << std::fixed << std::setprecision(4) << loss << "\n" << std::flush;
     } else if (cmd == "MERGE") {
       worker.sync_lora_to_inference();
