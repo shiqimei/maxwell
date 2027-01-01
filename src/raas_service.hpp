@@ -731,7 +731,7 @@ class RolloutNode {
       if (sl.saw_err && is_new_cmd && cmd != sl.prev_cmd) sl.pivoted = true;
       sl.prev_cmd = cmd;
       // Context safety ceiling (MiniCPM5-2B supports 131K context; cap per-slot KV for unified memory safety)
-      const size_t ctx_cap = rpc.ssh_host.empty() ? 16384 : 8192;
+      const size_t ctx_cap = rpc.ssh_host.empty() ? 32768 : 16384;
       if (sl.full_ids.size() >= ctx_cap) {
         sl.state = State::DONE;
         return;
