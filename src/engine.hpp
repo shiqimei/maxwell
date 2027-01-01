@@ -41,6 +41,21 @@ struct LinearWeight {
       dense_batch = mx::dequantize(w, scales, biases, group_size, bits);
   }
 
+  // Keep 100% original lossless BF16 in dense_batch (for rows >= min_dense) and attach a quantized
+  // fast-path ONLY for small-batch memory-bandwidth-bound tail decode (rows < min_dense)!
+  void attach_q_tail(int gsize = 128, int qbits = 4, int min_dense = 12) {
+    if (is_q) return;
+    dense_batch = w;
+    auto q = mx::quantize(w, gsize, qbits);
+    w = q[0];
+    scales = q[1];
+    biases = q[2];
+    is_q = true;
+    bits = qbits;
+    group_size = gsize;
+    dense_min_rows = min_dense;
+  }
+
   static LinearWeight from_bf16(const mx::array& weight, bool quantize_q, int gsize = 64, int qbits = 4) {
     LinearWeight lw;
     lw.is_q = quantize_q;

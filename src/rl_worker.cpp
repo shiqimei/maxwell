@@ -7,12 +7,15 @@
 //   SESS_INIT <B> <max_len>                 (allocate persistent multi-turn KV cache for B slots)
 //   SESS_STEP <n_act> <max_new> <s0> <t0>.. + n_act lines of ONLY new delta token IDs!
 //   SESS_END                                (free persistent KV cache)
+//   STOP_FENCE <k> <id_0> ... <id_{k-1}>    (optional: stop slot on 2nd fence token, e.g. closing ```)
+//   SAVE_LORA <path>                        (save L16..41 LoRA A/B weights in BF16 safetensors for LAN sync)
+//   LOAD_LORA <path>                        (load L16..41 LoRA A/B weights + hot-merge into inference W_o)
 //   ORPO <lr> <beta> <c_prompt> <r_prompt>  + 2 lines (chosen_ids, rejected_ids)
 //   RLOO <lr> <adv> <prompt_len>            + 1 line (seq_ids)
 //   MERGE                                   (hot-merges current LoRA into inference w_o weights)
 //   QUIT
 //
-// CLI: metal_rl_worker [model_path] [--bf16 | --q8 | --q4 | --hybrid-q8 | --hybrid-q4]
+// CLI: metal_rl_worker [model_path] [--bf16 | --q8 | --q4 | --true-hybrid-q4 | --true-hybrid-q8]
 
 #include <algorithm>
 #include <cmath>
@@ -59,6 +62,31 @@ struct RLWorker {
   // Cached clean BF16 base W_o for L16..41 so we can hot-merge LoRA in <1-10 ms before batched rollouts!
   std::vector<mx::array> base_wo_bf16;
 
+  // Optional tool-fence stop token IDs (stop slot on 2nd occurrence, i.e. closing ``` of bash block)
+  std::vector<int> stop_fence_ids;
+
+  bool is_fence_tok(int tid) const {
+    for (int f : stop_fence_ids) if (f == tid) return true;
+    return false;
+  }
+
+  void save_lora(const std::string& path) {
+    std::unordered_map<std::string, mx::array> m;
+    for (size_t i = 0; i < params.size(); ++i) {
+      m.emplace("p" + std::to_string(i), mx::astype(params[i], mx::bfloat16));
+    }
+    mx::save_safetensors(path, m, {});
+  }
+
+  void load_lora(const std::string& path) {
+    auto [m, meta] = mx::load_safetensors(path);
+    for (size_t i = 0; i < params.size(); ++i) {
+      params[i] = mx::astype(m.at("p" + std::to_string(i)), mx::float32);
+    }
+    mx::eval(params);
+    sync_lora_to_inference();
+  }
+
   // Persistent Multi-Turn Delta-KV Cache Session (eliminates 7x multi-turn re-prefill!)
   struct Session {
     bool active = false;
@@ -72,9 +100,29 @@ struct RLWorker {
     std::vector<mx::array> v_cache;
   } sess;
 
-  explicit RLWorker(const std::string& model_path, bool quantize_q = true, int q_bits = 4, int q_group = 128, int dense_min = 64)
-      : eng(model_path, /*quantize_q4=*/quantize_q, /*rank=*/0, /*group_size=*/q_group, /*bits=*/q_bits) {
-    if (quantize_q) {
+  explicit RLWorker(const std::string& model_path, bool quantize_q = true, int q_bits = 4, int q_group = 128, int dense_min = 64, bool true_hybrid = false)
+      : eng(model_path, /*quantize_q4=*/(quantize_q && !true_hybrid), /*rank=*/0, /*group_size=*/q_group, /*bits=*/q_bits) {
+    if (true_hybrid) {
+      // Keep 100% original lossless BF16 for rows >= dense_min, and quantized fast-path ONLY for rows < dense_min!
+      eng.is_q4 = true;
+      eng.q_bits = q_bits;
+      eng.q4_group = q_group;
+      std::vector<mx::array> q_eval;
+      eng.lm_head.attach_q_tail(q_group, q_bits, dense_min);
+      q_eval.insert(q_eval.end(), {eng.lm_head.w, eng.lm_head.scales, eng.lm_head.biases});
+      for (auto& L : eng.layers) {
+        L.w_qkv.attach_q_tail(q_group, q_bits, dense_min);
+        L.w_o.attach_q_tail(q_group, q_bits, dense_min);
+        L.w_gate_up.attach_q_tail(q_group, q_bits, dense_min);
+        L.w_down.attach_q_tail(q_group, q_bits, dense_min);
+        q_eval.insert(q_eval.end(), {
+            L.w_qkv.w, L.w_qkv.scales, L.w_qkv.biases,
+            L.w_o.w, L.w_o.scales, L.w_o.biases,
+            L.w_gate_up.w, L.w_gate_up.scales, L.w_gate_up.biases,
+            L.w_down.w, L.w_down.scales, L.w_down.biases});
+      }
+      mx::eval(q_eval);
+    } else if (quantize_q) {
       // Cache BF16 weights for fast batched prefill + fast ORPO/RLOO training!
       eng.cache_batch_weights(/*full=*/true, /*include_head=*/true);
       eng.lm_head.dense_min_rows = dense_min;
@@ -103,7 +151,7 @@ struct RLWorker {
       adam_v.push_back(mx::zeros_like(B));
       argnums.push_back(2 * i);
       argnums.push_back(2 * i + 1);
-      if (quantize_q) {
+      if (eng.is_q4) {
         base_wo_bf16.push_back(*eng.layers[LORA_START + i].w_o.dense_batch);
       } else {
         base_wo_bf16.push_back(eng.layers[LORA_START + i].w_o.w);
@@ -469,14 +517,19 @@ struct RLWorker {
     mx::eval(sess.v_cache);
     res.prefill_ms = mrl::elapsed_s(t0) * 1000.0;
 
-    // 3. Batched Decode with 8-step async pipelining + Active-Slot Compaction + exact KV preservation!
+    // 3. Batched Decode with 8-step async pipelining + Active-Slot Compaction + Tool-Fence Stop + exact KV preservation!
     auto t1 = mrl::Clock::now();
     std::vector<bool> done(n_act, false);
+    std::vector<int> fence_cnt(n_act, 0);
     {
       const int* ptr = cur_tok.data<int>();
       for (int b = 0; b < n_act; ++b) {
-        if (ptr[b] == EOS1 || ptr[b] == EOS2) done[b] = true;
-        else res.outs[b].push_back(ptr[b]);
+        if (ptr[b] == EOS1 || ptr[b] == EOS2) {
+          done[b] = true;
+        } else {
+          res.outs[b].push_back(ptr[b]);
+          if (is_fence_tok(ptr[b]) && ++fence_cnt[b] >= 2) done[b] = true;
+        }
       }
     }
 
@@ -539,12 +592,12 @@ struct RLWorker {
         work_k[i] = mx::slice_update(work_k[i], k, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
         work_v[i] = mx::slice_update(work_v[i], v, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
 
-        // GQA-MMA folding: fold 8 query heads per KV head into 9 rows -> dispatches steel MMA SDPA!
+        // GQA-MMA folding: profitable at cur_B >= 24 (vector SDPA is 20% faster for small cur_B < 24!)
         constexpr int G = mrl::MiniCPM5Engine::N_HEADS / mrl::MiniCPM5Engine::N_KV;
         mx::array k_sl = mx::slice(work_k[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
         mx::array v_sl = mx::slice(work_v[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
         mx::array o{0};
-        if (cur_B >= 2 && next_pos > G) {
+        if (cur_B >= 24 && next_pos > G) {
           mx::array qf = mx::concatenate(
               {mx::reshape(q, {cur_B, mrl::MiniCPM5Engine::N_KV, G, mrl::MiniCPM5Engine::HEAD_DIM}),
                mx::zeros({cur_B, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM}, q.dtype())}, 2);
@@ -573,8 +626,12 @@ struct RLWorker {
             int orig = active_orig[b];
             if (!done[orig]) {
               res.fed_counts[orig]++;  // token fed at this decode step was valid!
-              if (ptr[b] == EOS1 || ptr[b] == EOS2) done[orig] = true;
-              else res.outs[orig].push_back(ptr[b]);
+              if (ptr[b] == EOS1 || ptr[b] == EOS2) {
+                done[orig] = true;
+              } else {
+                res.outs[orig].push_back(ptr[b]);
+                if (is_fence_tok(ptr[b]) && ++fence_cnt[orig] >= 2) done[orig] = true;
+              }
             }
           }
         }
@@ -1028,20 +1085,21 @@ int main(int argc, char** argv) {
   mx::set_default_device(mx::Device::gpu);
   std::string model_path = "/Users/shiqi/models/MiniCPM5-2B/model-00000-of-00001.safetensors";
   bool quantize_q = true;
+  bool true_hybrid = false;
   int q_bits = 4;
   int q_group = 128;
   int dense_min = 64;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
-    if (a == "--bf16") { quantize_q = false; }
-    else if (a == "--q8") { quantize_q = true; q_bits = 8; q_group = 64; dense_min = 64; }
-    else if (a == "--q4") { quantize_q = true; q_bits = 4; q_group = 128; dense_min = 64; }
-    else if (a == "--hybrid-q8") { quantize_q = true; q_bits = 8; q_group = 64; dense_min = 16; }
-    else if (a == "--hybrid-q4") { quantize_q = true; q_bits = 4; q_group = 128; dense_min = 16; }
+    if (a == "--bf16") { quantize_q = false; true_hybrid = false; }
+    else if (a == "--q8") { quantize_q = true; true_hybrid = false; q_bits = 8; q_group = 64; dense_min = 64; }
+    else if (a == "--q4") { quantize_q = true; true_hybrid = false; q_bits = 4; q_group = 128; dense_min = 64; }
+    else if (a == "--true-hybrid-q8") { quantize_q = true; true_hybrid = true; q_bits = 8; q_group = 64; dense_min = 12; }
+    else if (a == "--true-hybrid-q4") { quantize_q = true; true_hybrid = true; q_bits = 4; q_group = 128; dense_min = 12; }
     else { model_path = a; }
   }
 
-  RLWorker worker(model_path, quantize_q, q_bits, q_group, dense_min);
+  RLWorker worker(model_path, quantize_q, q_bits, q_group, dense_min, true_hybrid);
   std::cout << "READY\n" << std::flush;
 
   std::string cmd;
@@ -1091,6 +1149,22 @@ int main(int argc, char** argv) {
       std::cout << std::flush;
     } else if (cmd == "SESS_END") {
       worker.sess_end();
+      std::cout << "OK\n" << std::flush;
+    } else if (cmd == "STOP_FENCE") {
+      int k;
+      std::cin >> k;
+      worker.stop_fence_ids.resize(k);
+      for (int i = 0; i < k; ++i) std::cin >> worker.stop_fence_ids[i];
+      std::cout << "OK\n" << std::flush;
+    } else if (cmd == "SAVE_LORA") {
+      std::string p;
+      std::cin >> p;
+      worker.save_lora(p);
+      std::cout << "OK\n" << std::flush;
+    } else if (cmd == "LOAD_LORA") {
+      std::string p;
+      std::cin >> p;
+      worker.load_lora(p);
       std::cout << "OK\n" << std::flush;
     } else if (cmd == "ORPO") {
       float lr, beta;
