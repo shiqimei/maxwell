@@ -2,11 +2,11 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v9`)
+## Performance Progression (`v0` Baseline → `v10`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
-| Version | Milestone | `B=1` Decode (M4 Pro) | `B=1` SpecDecode | Cluster Decode | Synchronized ORPO Train |
+| Version | Milestone | `B=1` Decode (M4 Pro) | `B=1` Spec estimate | Cluster Decode | Synchronized ORPO Train |
 |---|---|---:|---:|---:|---:|
 | **`v0`** | Baseline Python `mlx_lm.generate()` | `46.6 tok/s` | `46.6 tok/s` | `46.6 tok/s` | `74.7 tok/s` |
 | **`v1`** | Python `FastMLXEngine` (`B=64`, Prefix Fork) | `78.5 tok/s` | `78.5 tok/s` | `963.3 tok/s` | `513.0 tok/s` |
@@ -18,6 +18,15 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v7`** | 4th `.metal` Kernel `fused_qkv_rope_metal` (`-462` ops/tok) | `156.3 tok/s` | `550.9 tok/s` | **`1,778.1 tok/s` (38.2x!)** | `697.9 tok/s` |
 | **`v8`** | `K=7` GEMV SpecDecode + `L16..41` Selective ORPO + `--test-kernels` | `156.3 tok/s` (`95.0` M4 Q3) | **`824.2 tok/s`** | **`1,778.1 tok/s` (38.2x!)** | **`891.7 tok/s` Q3 / `783.6` Q4** |
 | **`v9`** | **Pre-Tape Frozen `L00..15` + 3:1 `B=6/2` ORPO + Q3 `g128`** | **`177.1 tok/s` (94% M4 Pro BW!)** | **`824.2 tok/s` Q3 / `789.3` Q4 (8L: `387.7`!)** | **`1,778.1 tok/s` (`B=128/64` sweet spot)** | **`891.7 tok/s` Q3 / `862.6` Q4 (11.9x!)** |
+| **`v10`** | Q4 `g128` + cached gate/up | `155.9 tok/s` | `816.8 tok/s` | **`1,807.4 tok/s`** | **`923.7 tok/s` Q4** |
+
+### Reproduce the gate/up cache run
+
+Use `--q4 --g128 --test-kernels --batch 128 --cache-gate-up --lora-start 16` on both ranks. The optional cache expands the frozen gate/up weights once from the quantized tensors. It costs 2,016 MiB per rank and takes 30–50 ms to prepare in this run. Matrix products with at least 64 rows reuse it. Single-token and short verification calls retain packed weights.
+
+The v10 run used the same Q4 groups, batch sizes and trainable layers as v9. Aggregate short-context decode rose from 1,778.1 to 1,807.4 tok/s (1,197.4 + 610.0), and four synchronized ORPO steps rose from the published Q4 862.6 to 923.7 input tok/s. The v9 chart point of 891.7 used Q3. These are synthetic throughput tests. Speculative rates assume an acceptance rate and do not measure delivered tokens.
+
+Run `make test-cache MODEL=/path/to/model.safetensors` on each rank to compare all 42 gate/up projections and eight successive greedy steps for 1, 64 and 128 distinct starting IDs. Across two devices and Q4 g64, Q4 g128 and Q3 g128, all 9,264 tokens matched.
 
 *(Update chart after any new benchmark run: append to `benchmarks/history.jsonl` and run `python3 scripts/plot_history.py`.)*
 

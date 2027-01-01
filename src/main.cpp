@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
   std::string backend = "any";
   bool run_orpo = true;
   bool test_kernels = false;
+  bool cache_gate_up = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -31,6 +32,7 @@ int main(int argc, char** argv) {
     else if (a == "--lora-start" && i + 1 < argc) lora_start = std::stoi(argv[++i]);
     else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
     else if (a == "--no-orpo") run_orpo = false;
+    else if (a == "--cache-gate-up") cache_gate_up = true;
     else if (a == "--test-kernels") test_kernels = true;
   }
 
@@ -39,6 +41,7 @@ int main(int argc, char** argv) {
 
   mrl::MiniCPM5Engine eng(model_path, use_q4, cluster.rank, q4_group, q_bits);
 
+  if (cache_gate_up) eng.cache_gate_up();
   if (test_kernels && cluster.rank == 0) {
     if (!eng.verify_custom_kernels()) return 1;
   }
@@ -71,7 +74,7 @@ int main(int argc, char** argv) {
   if (run_orpo) {
     double train_tok_s = eng.bench_distributed_orpo(cluster, /*seq_len=*/512, /*n_steps=*/4, lora_start);
     if (cluster.rank == 0) {
-      std::cout << "==> CLUSTER 2:1 HETEROGENEOUS ORPO TRAINING (" << cluster.world_size
+      std::cout << "==> CLUSTER HETEROGENEOUS ORPO TRAINING (" << cluster.world_size
                 << " nodes, L" << lora_start << "..41, all_sum): "
                 << std::fixed << std::setprecision(1) << train_tok_s << " train tok/s\n"
                 << std::flush;

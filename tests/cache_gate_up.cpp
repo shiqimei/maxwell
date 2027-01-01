@@ -1,0 +1,57 @@
+// Exercise the actual checkpoint, affine quantizer and Metal kernels.
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include "engine.hpp"
+
+namespace mx = mlx::core;
+using Engine = mrl::MiniCPM5Engine;
+
+static mx::array generate(const Engine& model, int batch) {
+  constexpr int steps = 8;
+  std::vector<mx::array> k, v, generated;
+  for (int i = 0; i < Engine::N_LAYERS; ++i) {
+    mx::Shape shape{batch, Engine::N_KV, steps, Engine::HEAD_DIM};
+    k.push_back(mx::zeros(shape, mx::bfloat16));
+    v.push_back(mx::zeros(shape, mx::bfloat16));
+  }
+  auto ids = mx::arange(100, 100 + batch, mx::int32);
+  for (int pos = 0; pos < steps; ++pos) {
+    ids = model.decode_step(ids, k, v, pos);
+    generated.push_back(ids);
+  }
+  auto tokens = mx::stack(generated, 0);
+  mx::eval(tokens);
+  return tokens;
+}
+
+int main(int argc, char** argv) {
+  if (argc != 4) throw std::invalid_argument("expected CHECKPOINT GROUP_SIZE BITS");
+  mx::set_default_device(mx::Device::gpu);
+  mx::random::seed(42);
+  Engine reference(argv[1], true, 0, std::stoi(argv[2]), std::stoi(argv[3]));
+  auto cached = reference;
+  cached.cache_gate_up();
+  double worst = 0;
+  for (const int rows : {1, 63, 64, 128, 512}) {
+    auto x = mx::random::normal({rows, Engine::D_MODEL}, mx::bfloat16);
+    for (int layer = 0; layer < Engine::N_LAYERS; ++layer) {
+      auto a = reference.layers[layer].w_gate_up.forward(x);
+      auto b = cached.layers[layer].w_gate_up.forward(x);
+      auto ref = mx::astype(a, mx::float32);
+      auto diff = ref - mx::astype(b, mx::float32);
+      float error = mx::sqrt(mx::sum(mx::square(diff)) / mx::sum(mx::square(ref))).item<float>();
+      if (!(error >= 0 && error <= (rows < 64 ? 0.f : 0.005f)))
+        throw std::runtime_error("gate/up projection mismatch at layer " + std::to_string(layer));
+      worst = std::max(worst, double(error));
+    }
+  }
+  std::cout << "Worst relative L2: " << std::scientific << std::setprecision(6) << worst << std::endl;
+  for (int batch : {1, 64, 128}) {
+    auto a = generate(reference, batch);
+    auto b = generate(cached, batch);
+    int matches = mx::sum(mx::astype(mx::equal(a, b), mx::int32)).item<int>();
+    std::cout << "B=" << batch << " greedy token agreement " << matches << "/" << a.size() << std::endl;
+    if (matches != a.size()) throw std::runtime_error("greedy output changed");
+  }
+}

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,13 @@ struct LinearWeight {
   mx::array w{0};
   mx::array scales{0};
   mx::array biases{0};
+  // Optional for frozen projections. Keep the packed weights for bandwidth-bound GEMV.
+  std::optional<mx::array> dense_batch;
+
+  void cache_for_batches() {
+    if (is_q && !dense_batch)
+      dense_batch = mx::dequantize(w, scales, biases, group_size, bits);
+  }
 
   static LinearWeight from_bf16(const mx::array& weight, bool quantize_q, int gsize = 64, int qbits = 4) {
     LinearWeight lw;
@@ -48,6 +56,8 @@ struct LinearWeight {
 
   mx::array forward(const mx::array& x) const {
     if (is_q) {
+      if (dense_batch && x.size() / x.shape(-1) >= 64)
+        return mx::matmul(x, mx::transpose(*dense_batch));
       return mx::quantized_matmul(x, w, scales, biases, /*transpose=*/true, group_size, bits);
     }
     return mx::matmul(x, mx::transpose(w));
@@ -156,6 +166,23 @@ struct MiniCPM5Engine {
               << std::fixed << std::setprecision(2) << active_weight_gb << " GB) in "
               << elapsed_s(t0) << "s\n"
               << std::flush;
+  }
+
+  // Frozen gate/up projections occupy 2016 MiB as BF16. Materialize them once
+  // from the actual quantized data, never from the unquantized checkpoint.
+  void cache_gate_up() {
+    if (!is_q4) return;
+    auto t0 = Clock::now();
+    std::vector<mx::array> cached;
+    size_t bytes = 0;
+    for (auto& layer : layers) {
+      layer.w_gate_up.cache_for_batches();
+      cached.push_back(*layer.w_gate_up.dense_batch);
+      bytes += cached.back().nbytes();
+    }
+    mx::eval(cached);
+    std::cout << "BF16 gate/up cache from Q" << q_bits << ": " << bytes / (1024 * 1024)
+              << " MiB in " << elapsed_s(t0) << "s\n" << std::flush;
   }
 
   mx::array fused_swiglu(const mx::array& gu) const {

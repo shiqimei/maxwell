@@ -11,5 +11,16 @@ $(TARGET): src/main.cpp src/engine.hpp src/kernels.hpp src/distributed.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) src/main.cpp $(LDFLAGS) -o $(TARGET)
 
+build/test_cache_gate_up: tests/cache_gate_up.cpp src/engine.hpp src/kernels.hpp src/distributed.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+
+.PHONY: test-cache
+test-cache: build/test_cache_gate_up
+	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
+	./$< "$(MODEL)" 64 4
+	./$< "$(MODEL)" 128 4
+	./$< "$(MODEL)" 128 3
+
 clean:
 	rm -rf build
