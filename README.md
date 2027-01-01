@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v22-G`)
+## Performance Progression (`v0` Baseline → `v22-T`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -34,6 +34,21 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v21`** | Overlap gradient reduction | — | — | — | **`1,732.4 tok/s` Q4** |
 | **`v22-M`** | [Mac Mini batch tuning](#decode-batch-size-and-rounding), 658.3 → 677.1 tok/s | — | — | — | — |
 | **`v22-G`** | [Mini greedy generation](#greedy-rollouts-with-prefill), 219.9 → 227.3 tok/s | — | — | — | — |
+| **`v22-T`** | [Mini compact ORPO tail](#compact-tail-on-the-mac-mini), 584.4 → 593.0 input tok/s | — | — | — | — |
+
+### Compact tail on the Mac Mini
+
+The standalone M4 Mini went from **584.4 to 593.0 input tok/s** (+1.5%) over 12 timed ORPO updates of one pair each. Peak active memory fell from 7,895 to 7,817 MiB. Counting the prompt once gives 444.8 tok/s. The run reached 3.24 effective TFLOPS.
+
+`--compact-tail` enables shared attention. Splitting Q, K and V lets the backward pass concatenate disjoint gradients and add only the contributions to prompt keys and values. The last attention and adapter retain all 766 rows per pair. Only the 510 scored rows enter the final MLP. The work estimate subtracts the skipped forward and backward products, giving 5.457 GFLOPs per logical input token.
+
+Two four-step comparisons with reversed order measured 583.7 → 593.6 and 585.1 → 592.4 input tok/s. Both gave identical local losses, gradients and updated parameters. The test also checks attention outputs, their input gradients and a single update. The chart keeps standalone training separate from synchronized training.
+
+```sh
+make build/test_orpo_overlap
+./build/test_orpo_overlap --model "$MODEL" --backend any --compact-tail
+./build/metal_rl_engine --model "$MODEL" --q4 --g128 --test-kernels --batch 64 --lora-start 16 --cache-decode-all --cache-train-all --cache-head --orpo-steps 12 --share-prompts --bf16-blocks --bf16-head --rank0-pairs 2 --share-attention --overlap-reduce --compact-tail
+```
 
 ### Greedy rollouts with prefill
 

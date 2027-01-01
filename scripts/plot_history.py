@@ -29,6 +29,7 @@ def main():
         ("lookup_b1", "B=1 prompt lookup (measured, Pro)", "#fbbf24"),
         ("mini_decode", "Mac Mini batched decode (tok/s)", "#c4b5fd"),
         ("mini_rollout", "Mini greedy rollout incl. prefill", "#fb923c"),
+        ("mini_train", "Mini ORPO train (standalone)", "#2dd4bf"),
     ]
     series = [s for s in series if any(r.get(s[0]) is not None for r in rows)]
     max_y = max(r[k] for r in rows for k, _, _ in series if r.get(k) is not None)

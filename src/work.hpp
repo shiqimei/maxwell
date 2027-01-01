@@ -20,7 +20,8 @@ struct ModelWork {
   // Input tok/s includes the final token, even though it is only a target.
   // For a frozen linear layer the backward pass needs only the input gradient.
   constexpr double orpo_flops(int seq_len, int head_rows, int first_lora, int rank,
-                              int shared_prompt_rows = 0, bool share_attention = false) const {
+                              int shared_prompt_rows = 0, bool share_attention = false,
+                              bool compact_tail = false) const {
     int active = layers - first_lora;
     double body = 2.0 * layers * block_weights();
     // The first adapter sits on W_o. Its attention inputs are constants.
@@ -37,7 +38,10 @@ struct ModelWork {
     double attention = 4.0 * query * causal_pairs * (layers + 2 * (active - 1));
     // Both branches still score their own answers.
     double linear_rows = seq_len - 1 - shared_prompt_rows / 2.0;
-    return (body * linear_rows + attention
+    // Skip both forward and input gradients of the final frozen MLP for
+    // unscored rows. The last attention and its adapter still run in full.
+    double saved = compact_tail ? 4.0 * mlp_weights() * (linear_rows - head_rows) : 0.0;
+    return (body * linear_rows + attention - saved
             + 4.0 * head_weights() * head_rows) / seq_len;
   }
 };

@@ -14,5 +14,8 @@ static_assert(model.orpo_flops(512, 255, 16, 16, 256) == 5519155840);
 static_assert(model.orpo_flops(512, 255, 16, 16, 256, true) ==
               5519155840.0 - 4.0 * 2048 * 92 * 256 * 257 / (4 * 512));
 static_assert(model.orpo_flops(512, 255, 16, 16, 0, true) == 7121298048);
+static_assert(model.orpo_flops(512, 255, 16, 16, 256, true, true) == 5457195648);
+static_assert(model.orpo_flops(512, 383, 16, 16, 256, true, true) ==
+              model.orpo_flops(512, 383, 16, 16, 256, true));
 
 int main() {}

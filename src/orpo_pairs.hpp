@@ -19,6 +19,7 @@ struct OrpoOptions {
   bool share_attention = false;
   bool use_rloo = false;
   bool overlap_reduce = false;
+  bool compact_tail = false;
 };
 
 struct OrpoStep {

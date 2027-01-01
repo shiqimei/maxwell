@@ -75,9 +75,10 @@ int main(int argc, char** argv) {
     else if (a == "--no-orpo") run_orpo = false;
     else if (a == "--paired-prompts") orpo.prompts = mrl::PromptMode::paired;
     else if (a == "--share-prompts") orpo.prompts = mrl::PromptMode::shared;
-    else if (a == "--share-attention") {
+    else if (a == "--share-attention" || a == "--compact-tail") {
       orpo.prompts = mrl::PromptMode::shared;
       orpo.share_attention = true;
+      if (a == "--compact-tail") orpo.compact_tail = true;
     }
     else if (a == "--overlap-reduce") orpo.overlap_reduce = true;
     else if (a == "--bf16-blocks") orpo.bf16_blocks = true;
@@ -215,7 +216,7 @@ int main(int argc, char** argv) {
     double train_tok_s = eng.bench_distributed_orpo(cluster, seq_len, orpo_steps, lora_start, orpo);
     double flops = eng.work().orpo_flops(seq_len, seq_len - 1 - prompt_len, lora_start,
                                          eng.LORA_RANK, prompts == mrl::PromptMode::shared ? prompt_len : 0,
-                                         orpo.share_attention);
+                                         orpo.share_attention, orpo.compact_tail);
     std::cout << "[Rank " << cluster.rank << "] ORPO peak active memory: " << std::fixed
               << std::setprecision(1) << mlx::core::get_peak_memory() / 1048576.0 << " MiB\n" << std::flush;
     if (cluster.rank == 0) {
