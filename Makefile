@@ -22,5 +22,16 @@ test-cache: build/test_cache_gate_up
 	./$< "$(MODEL)" 128 4
 	./$< "$(MODEL)" 128 3
 
+build/test_cache_train: tests/cache_train.cpp src/engine.hpp src/kernels.hpp src/distributed.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+
+.PHONY: test-train-cache
+test-train-cache: build/test_cache_train
+	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
+	./$< "$(MODEL)" 64 4
+	./$< "$(MODEL)" 128 4
+	./$< "$(MODEL)" 128 3
+
 clean:
 	rm -rf build

@@ -168,22 +168,36 @@ struct MiniCPM5Engine {
               << std::flush;
   }
 
-  // Frozen gate/up projections occupy 2016 MiB as BF16. Materialize them once
-  // from the actual quantized data, never from the unquantized checkpoint.
-  void cache_gate_up() {
+  // Materialize from the packed data only once. Keep the adapter trainable,
+  // and reuse only frozen base matrices. These caches live with this model.
+  void cache_batch_weights(bool full = false) {
     if (!is_q4) return;
     auto t0 = Clock::now();
     std::vector<mx::array> cached;
     size_t bytes = 0;
-    for (auto& layer : layers) {
-      layer.w_gate_up.cache_for_batches();
-      cached.push_back(*layer.w_gate_up.dense_batch);
+    auto prepare = [&](LinearWeight& projection) {
+      if (projection.dense_batch) return;
+      projection.cache_for_batches();
+      cached.push_back(*projection.dense_batch);
       bytes += cached.back().nbytes();
+    };
+    for (auto& layer : layers) {
+      prepare(layer.w_gate_up);
+      if (full) {
+        prepare(layer.w_qkv);
+        prepare(layer.w_o);
+        prepare(layer.w_down);
+      }
     }
+    if (full) prepare(lm_head);
+    if (cached.empty()) return;
     mx::eval(cached);
-    std::cout << "BF16 gate/up cache from Q" << q_bits << ": " << bytes / (1024 * 1024)
-              << " MiB in " << elapsed_s(t0) << "s\n" << std::flush;
+    std::cout << "BF16 " << (full ? "training" : "gate/up") << " cache from Q"
+              << q_bits << ": +" << bytes / (1024 * 1024)
+              << " MiB in " << std::setprecision(3) << elapsed_s(t0) << "s\n" << std::flush;
   }
+
+  void cache_gate_up() { cache_batch_weights(); }
 
   mx::array fused_swiglu(const mx::array& gu) const {
     int B = gu.shape(0), L = gu.shape(1);

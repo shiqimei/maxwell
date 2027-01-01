@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v10`)
+## Performance Progression (`v0` Baseline → `v11`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -19,6 +19,13 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v8`** | `K=7` GEMV SpecDecode + `L16..41` Selective ORPO + `--test-kernels` | `156.3 tok/s` (`95.0` M4 Q3) | **`824.2 tok/s`** | **`1,778.1 tok/s` (38.2x!)** | **`891.7 tok/s` Q3 / `783.6` Q4** |
 | **`v9`** | **Pre-Tape Frozen `L00..15` + 3:1 `B=6/2` ORPO + Q3 `g128`** | **`177.1 tok/s` (94% M4 Pro BW!)** | **`824.2 tok/s` Q3 / `789.3` Q4 (8L: `387.7`!)** | **`1,778.1 tok/s` (`B=128/64` sweet spot)** | **`891.7 tok/s` Q3 / `862.6` Q4 (11.9x!)** |
 | **`v10`** | Q4 `g128` + cached gate/up | `155.9 tok/s` | `816.8 tok/s` | **`1,807.4 tok/s`** | **`923.7 tok/s` Q4** |
+| **`v11`** | Q4 `g128` + rank 0 training cache | `156.3 tok/s` | `710.1 tok/s` | `1,807.9 tok/s` | **`972.9 tok/s` Q4** |
+
+### Rank 0 training cache
+
+Add `--cache-train` to the v10 command below. Before the ORPO warmup, the 64 GB rank expands the remaining packed matrices for an extra 2,274 MiB (4,290 MiB total), while the 16 GB rank retains only the 2,016 MiB gate/up cache. Without `--cache-gate-up`, decode stays fully packed. LoRA parameters and the 3:1 pair split are unchanged. Rebuild caches if replacing frozen base tensors.
+
+In a three-step comparison on the same machines, gate/up alone reached 930.8 train tok/s, adding the remaining matrices on rank 0 reached 989.8 and expanding them on both ranks dropped to 690.3. The chart uses the separate four-step run. On the larger machine, `make test-train-cache MODEL=/path/to/model.safetensors` checks forward and input-gradient agreement on sampled layers and the vocabulary projection.
 
 ### Reproduce the gate/up cache run
 
