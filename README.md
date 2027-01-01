@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v22-M`)
+## Performance Progression (`v0` Baseline → `v22-G`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -33,6 +33,15 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v20`** | GQA query fold onto MMA attention | `156.0 tok/s` | `714.9 tok/s` | **`1,949.3 tok/s`** (`657.8` Mini) | `1,695.9 tok/s` Q4 |
 | **`v21`** | Overlap gradient reduction | — | — | — | **`1,732.4 tok/s` Q4** |
 | **`v22-M`** | [Mac Mini batch tuning](#decode-batch-size-and-rounding), 658.3 → 677.1 tok/s | — | — | — | — |
+| **`v22-G`** | [Mini greedy generation](#greedy-rollouts-with-prefill), 219.9 → 227.3 tok/s | — | — | — | — |
+
+### Greedy rollouts with prefill
+
+The native worker on the M4 Mini delivered **227.3 generated tok/s** (+3.3%) including padded prompt processing and collection of the output IDs. The reference runs delivered 219.3 and 220.6 tok/s. The two optimized runs between them delivered 227.2 and 227.3 tok/s. The orange point measures the complete generation call with a resident model. The violet decode series starts from a zero-filled KV prefix.
+
+Each call cycled through the `explain`, `planning` and `count` prompts in [lookup.ids](benchmarks/lookup.ids) for 64 requests and returned 16 tokens per slot. The comparison reset the MLX seed to 2027 for each call. When every slot is greedy, the worker still constructs the lazy random draw to advance the key. Returning only the argmax lets MLX skip the vocabulary-wide sampling computation on the GPU.
+
+All output IDs and the next 64 random integers matched the old path for greedy, sampled and mixed-temperature batches. The two non-greedy controls changed by less than 0.1%. Run `make test-worker MODEL="$MODEL"` to check greedy slots and subsequent random outputs on your device.
 
 ### Decode batch size and rounding
 

@@ -167,12 +167,16 @@ struct RLWorker {
 
     std::vector<float> inv_t(B);
     for (int b = 0; b < B; ++b) inv_t[b] = (temps[b] <= 1e-5f) ? 0.0f : (1.0f / temps[b]);
+    const bool all_greedy = std::all_of(inv_t.begin(), inv_t.end(), [](float t) { return t == 0; });
     mx::array inv_temps = mx::array(inv_t.data(), {B}, mx::float32);
 
     auto sample_tok = [&](const mx::array& lg) -> mx::array {
       mx::array greedy = mx::astype(mx::argmax(lg, -1), mx::int32);
       mx::array scaled = mx::multiply(mx::astype(lg, mx::float32), mx::reshape(inv_temps, {B, 1}));
       mx::array samp = mx::astype(mx::random::categorical(scaled), mx::int32);
+      // Construct the lazy draw to advance MLX's random key as before. With
+      // no sampled rows, returning the argmax drops its entire GPU graph.
+      if (all_greedy) return greedy;
       return mx::where(mx::greater(inv_temps, mx::array(0.0f)), samp, greedy);
     };
 
