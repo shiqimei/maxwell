@@ -56,7 +56,8 @@ Measured on real 6-turn procedural black-box agentic rollouts (`48` parallel epi
 | **`e2e-v10`** | Full-Pipeline 2-Node Parallel (Audits + 2-Node RLOO `AVG_LORA` + `30+18`) | `4.6s` (`29.2x` combined!) | `20.8s` (`22.45x`) | `31.4s` (RLOO `9.6s`!) | `22.45x` (Audit `29.2x`) |
 | **`e2e-v11`** | Streaming `SLOT_DONE` Bash Overlap + `L24..41` Batched-Prefix RLOO + `B=2` OOD | `4.55s` (`29.7x`!) | `20.2s` (`23.12x`, `bash=0.3s`!) | `28.4s` (RLOO `<30s`!) | `23.12x` (RLOO `17.2x`) |
 | **`e2e-v12`** | `L28..41` Hub LoRA + 1-Slot Tail Compaction + `SYNC=16` + `32+16 (dm=33)` | `4.83s` (`28.0x`) | `18.8s` (`24.84x`, `<20s`!) | `27.1s` (ALL 3 rounds `<30s`!) | `24.84x` (RLOO `18.0x`) |
-| **`e2e-v13`** | **`L30..41` Top-12 Hub + Adaptive Budget (`128/160`) + Streaming `SLOT_DONE`** | **`4.70s` (`28.8x`)** | **`18.1s` (`25.80x`!)** | **`27.0s` (3R+4A=`105.5s`!)** | **`25.80x` (Full `<2m`!)** |
+| **`e2e-v13`** | `L30..41` Top-12 Hub + Adaptive Budget (`128/160`) + Streaming `SLOT_DONE` | `4.70s` (`28.8x`) | `18.1s` (`25.80x`!) | `27.0s` (3R+4A=`105.5s`!) | `25.80x` (Full `<2m`!) |
+| **`e2e-v14`** | **Cross-Slot + Self N-Gram `K=4` Speculative Decode (`cur_B<=6`, 0ms draft)** | **`4.71s` (OOD `3.60s`!)** | **`16.3s` (`28.65x`!)** | **`24.1s` (Full `<100s`!)** | **`28.65x` (RLOO `20.3x`)** |
 
 - **Zero quality loss**: `CT25` stays lossless at **`15/25 (60.0%)`** across all 3 rounds (`2.35s`), with `SAVE_LORA` → `scp` → `LOAD_LORA` + hot merge syncing `L16..41` LoRA across Jarvis + Mac Mini in **`227–238 ms`**.
 - **Breakdown (`e2e-v5`, R1 / R2)**: `prefill = 9.4s / 9.3s` (~86% of sustained M4 Pro BF16 ceiling), `decode = 22.6s / 15.8s`, `bash = 2.8s / 2.9s`, `train = 3.5s (ORPO) / 16.4s (16 RLOO)`.

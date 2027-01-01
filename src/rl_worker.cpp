@@ -19,11 +19,13 @@
 // CLI: metal_rl_worker [model_path] [--bf16 | --q8 | --q4 | --true-hybrid-q4 | --true-hybrid-q3 | --true-hybrid-q8]
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "engine.hpp"
@@ -62,6 +64,55 @@ struct RLWorker {
 
   // Cached clean BF16 base W_o for L16..41 so we can hot-merge LoRA in <1-10 ms before batched rollouts!
   std::vector<mx::array> base_wo_bf16;
+
+  // Cross-slot + self 2-gram / 3-gram speculative draft table (0.00 ms GPU draft cost!)
+  // Populated live from all prompts and generated bash/python code across the session.
+  std::unordered_map<uint64_t, std::array<int, 3>> ngram3_table;
+  std::unordered_map<uint64_t, std::array<int, 3>> ngram2_table;
+
+  static uint64_t key2(int a, int b) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
+  }
+  static uint64_t key3(int a, int b, int c) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(a)) * 1000003ULL + static_cast<uint32_t>(b)) * 1000003ULL + static_cast<uint32_t>(c);
+  }
+
+  void index_ngrams(const std::vector<int>& seq) {
+    const int n = static_cast<int>(seq.size());
+    for (int i = 0; i + 5 <= n; ++i) {
+      ngram2_table[key2(seq[i], seq[i + 1])] = {seq[i + 2], seq[i + 3], seq[i + 4]};
+      if (i + 6 <= n) {
+        ngram3_table[key3(seq[i], seq[i + 1], seq[i + 2])] = {seq[i + 3], seq[i + 4], seq[i + 5]};
+      }
+    }
+    // Keep memory bounded (<2 MB)
+    if (ngram2_table.size() > 65536) ngram2_table.clear();
+    if (ngram3_table.size() > 65536) ngram3_table.clear();
+  }
+
+  std::array<int, 3> draft_3(const std::vector<int>& hist, int cur_t) const {
+    const int n = static_cast<int>(hist.size());
+    // 1. Check self-history exact 3-gram/2-gram match first (most recent match wins!)
+    if (n >= 4) {
+      int p1 = hist[n - 2], p2 = cur_t;
+      for (int i = n - 4; i >= std::max(0, n - 512); --i) {
+        if (hist[i] == p1 && hist[i + 1] == p2 && i + 4 < n) {
+          return {hist[i + 2], hist[i + 3], hist[i + 4]};
+        }
+      }
+    }
+    // 2. Check cross-slot 3-gram table (captures shared bash/python idioms across all 48 rollouts!)
+    if (n >= 3) {
+      auto it3 = ngram3_table.find(key3(hist[n - 3], hist[n - 2], cur_t));
+      if (it3 != ngram3_table.end()) return it3->second;
+    }
+    // 3. Fallback to cross-slot 2-gram table
+    if (n >= 2) {
+      auto it2 = ngram2_table.find(key2(hist[n - 2], cur_t));
+      if (it2 != ngram2_table.end()) return it2->second;
+    }
+    return {cur_t, cur_t, cur_t};
+  }
 
   // Optional tool-fence stop token IDs (stop slot on 2nd occurrence, i.e. closing ``` of bash block)
   std::vector<int> stop_fence_ids;
@@ -316,6 +367,9 @@ struct RLWorker {
       mx::eval(sess.k_cache);
       mx::eval(sess.v_cache);
     }
+
+    // Index incoming deltas into cross-slot n-gram table for zero-cost speculative drafting!
+    for (const auto& d : deltas) index_ngrams(d);
 
     // 1.4 Left-Dense KV Column Compaction: whenever dead pad/post-EOS columns exceed 256,
     // pack every row's valid KV strictly to [0 .. max_rp) -> cuts SDPA KV traffic by ~2x on T4-T6!
@@ -756,14 +810,31 @@ struct RLWorker {
       mx::array samp = mx::astype(mx::random::categorical(scaled), mx::int32);
       return mx::where(mx::greater(inv_temps, mx::array(0.0f)), samp, greedy);
     };
-    // 3. Batched Decode with async_eval pipelining + Active-Slot Compaction + Streaming SLOT_DONE!
+    // 3. Batched Decode with async_eval pipelining + Active-Slot Compaction + Streaming SLOT_DONE
+    //    + Automatic K=4 Cross-Slot N-Gram Speculative Decoding when cur_B <= 6 (compute-for-bandwidth!)
     auto t1 = mrl::Clock::now();
     std::vector<bool> done(n_act, false);
     std::vector<bool> streamed(n_act, false);
     std::vector<int> fence_cnt(n_act, 0);
+    std::vector<int> cur_tok_cpu(n_act, PAD_ID);
+    std::vector<int> slot_rope_cpu = sess.rope_pos;
+    // Exact per-slot valid KV flags for decoded columns [prefill_end .. last_pos)
+    const int max_dec_cols = max_new * 2 + 16;  // ample headroom for speculative verify columns
+    if (prefill_end + max_dec_cols > sess.max_len) {
+      int extra = (prefill_end + max_dec_cols + 128) - sess.max_len;
+      sess.valid_mask = mx::concatenate({sess.valid_mask, mx::zeros({n_act, 1, 1, extra}, mx::bool_)}, 3);
+      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        sess.k_cache[i] = mx::concatenate({sess.k_cache[i], mx::zeros({n_act, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+        sess.v_cache[i] = mx::concatenate({sess.v_cache[i], mx::zeros({n_act, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+      }
+      sess.max_len += extra;
+    }
+    std::vector<uint8_t> dec_valid_cpu(n_act * max_dec_cols, 0);
+
     auto emit_slot_if_stream = [&](int orig) {
       if (stream_done && !streamed[orig]) {
         streamed[orig] = true;
+        index_ngrams(res.outs[orig]);
         std::cout << "SLOT_DONE " << orig << ' ' << res.fed_counts[orig];
         for (int tid : res.outs[orig]) std::cout << ' ' << tid;
         std::cout << "\n" << std::flush;
@@ -772,6 +843,7 @@ struct RLWorker {
     {
       const int* ptr = cur_tok.data<int>();
       for (int b = 0; b < n_act; ++b) {
+        cur_tok_cpu[b] = ptr[b];
         if (ptr[b] == EOS1 || ptr[b] == EOS2) {
           done[b] = true;
           emit_slot_if_stream(b);
@@ -785,11 +857,11 @@ struct RLWorker {
       }
     }
 
-    // Pre-mark decode positions [prefill_end, prefill_end + max_new) as valid during decode;
-    // post-EOS positions are cleared back to false at the end of SESS_STEP.
+    // Pre-mark decode positions [prefill_end, prefill_end + max_dec_cols) as valid during K=1 decode;
+    // exact per-slot dec_valid_cpu is committed back to sess.valid_mask at end of run_sess_decode.
     sess.valid_mask = mx::slice_update(
-        sess.valid_mask, mx::ones({n_act, 1, 1, max_new}, mx::bool_),
-        {0, 0, 0, prefill_end}, {n_act, 1, 1, prefill_end + max_new});
+        sess.valid_mask, mx::ones({n_act, 1, 1, max_dec_cols}, mx::bool_),
+        {0, 0, 0, prefill_end}, {n_act, 1, 1, prefill_end + max_dec_cols});
     mx::eval(sess.valid_mask);
 
     // Working handles (O(1) shallow copy in MLX) so mid-turn compaction never destroys finished slots' history!
@@ -802,7 +874,6 @@ struct RLWorker {
     for (int b = 0; b < n_act; ++b) active_orig[b] = b;
     int cur_B = n_act;
 
-    // Saved decode-only KV chunks [prefill_end .. evict_pos) for slots evicted mid-turn
     struct EvictedChunk {
       std::vector<int> orig_rows;
       int len = 0;
@@ -812,17 +883,192 @@ struct RLWorker {
     std::vector<EvictedChunk> evicted_chunks;
 
     constexpr int SYNC_EVERY = 16;
+    constexpr int SPEC_K = 4;
     std::vector<mx::array> pending;
     pending.reserve(SYNC_EVERY);
+    std::vector<int> pending_cols;
+    pending_cols.reserve(SYNC_EVERY);
+    int pos = prefill_end;
     int last_pos = prefill_end;
+    int logical_step = 1;
+    int rope_step_off = 0;
 
-    for (int step = 1; step < max_new; ++step) {
+    auto compact_active = [&](int next_pos_cur) {
+      std::vector<int> keep_local, next_orig, evict_local, evict_orig;
+      keep_local.reserve(cur_B);
+      next_orig.reserve(cur_B);
+      for (int b = 0; b < cur_B; ++b) {
+        if (!done[active_orig[b]]) {
+          keep_local.push_back(b);
+          next_orig.push_back(active_orig[b]);
+        } else {
+          evict_local.push_back(b);
+          evict_orig.push_back(active_orig[b]);
+        }
+      }
+      int n_alive = static_cast<int>(keep_local.size());
+      if (n_alive == 0) { cur_B = 0; return; }
+      const int dm = eng.layers[0].w_qkv.dense_min_rows;
+      const bool crosses_hybrid = eng.is_q4 && (cur_B >= dm) && (n_alive < dm);
+      const bool crosses_spec = (cur_B > 6) && (n_alive <= 6);
+      const int min_drop = (cur_B <= 4) ? 1 : std::max(2, cur_B / 4);
+      if (n_alive < cur_B && (crosses_hybrid || crosses_spec || (cur_B - n_alive >= min_drop))) {
+        int dec_len_so_far = next_pos_cur - prefill_end;
+        mx::array ev_idx = mx::array(evict_local.data(), {static_cast<int>(evict_local.size())}, mx::int32);
+        EvictedChunk chk;
+        chk.orig_rows = std::move(evict_orig);
+        chk.len = dec_len_so_far;
+        chk.k.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+        chk.v.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          chk.k.push_back(mx::take(mx::slice(work_k[i], {0, 0, prefill_end, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos_cur, mrl::MiniCPM5Engine::HEAD_DIM}), ev_idx, 0));
+          chk.v.push_back(mx::take(mx::slice(work_v[i], {0, 0, prefill_end, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos_cur, mrl::MiniCPM5Engine::HEAD_DIM}), ev_idx, 0));
+        }
+        mx::eval(chk.k);
+        mx::eval(chk.v);
+        evicted_chunks.push_back(std::move(chk));
+
+        mx::array keep_idx = mx::array(keep_local.data(), {n_alive}, mx::int32);
+        cur_tok = mx::take(cur_tok, keep_idx, 0);
+        dec_base_rope = mx::take(dec_base_rope, keep_idx, 0);
+        work_vm = mx::take(work_vm, keep_idx, 0);
+        inv_temps = mx::take(inv_temps, keep_idx, 0);
+        int turn_cap = prefill_end + max_dec_cols;
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          mx::array k_sub = mx::slice(work_k[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, turn_cap, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array v_sub = mx::slice(work_v[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, turn_cap, mrl::MiniCPM5Engine::HEAD_DIM});
+          work_k[i] = mx::take(k_sub, keep_idx, 0);
+          work_v[i] = mx::take(v_sub, keep_idx, 0);
+        }
+        mx::eval({cur_tok, dec_base_rope, work_vm, inv_temps});
+        mx::eval(work_k);
+        mx::eval(work_v);
+        cur_B = n_alive;
+        active_orig = std::move(next_orig);
+      }
+    };
+
+    // Pre-build static KxK lower-triangular bool mask for K=4 speculative verification
+    mx::array spec_q_i = mx::reshape(mx::arange(0, SPEC_K, mx::int32), {1, 1, SPEC_K, 1});
+    mx::array spec_k_i = mx::reshape(mx::arange(0, SPEC_K, mx::int32), {1, 1, 1, SPEC_K});
+    mx::array spec_causal = mx::less_equal(spec_k_i, spec_q_i);  // (1, 1, K, K) bool
+
+    while (logical_step < max_new && cur_B > 0 && pos < (prefill_end + max_dec_cols)) {
       if (std::all_of(done.begin(), done.end(), [](bool d) { return d; })) break;
-      int pos = prefill_end + step - 1;
+
+      // ---- FAST PATH A: K=4 Cross-Slot N-Gram Speculative Verify when cur_B <= 6 (compute-for-bandwidth!) ----
+      if (cur_B <= 6 && pending.empty() && (pos + SPEC_K) <= (prefill_end + max_dec_cols) && (logical_step + SPEC_K) <= max_new) {
+        std::vector<int> block_ids(cur_B * SPEC_K, PAD_ID);
+        std::vector<int> rope_vec(cur_B, 0);
+        for (int b = 0; b < cur_B; ++b) {
+          int orig = active_orig[b];
+          int ct = cur_tok_cpu[orig];
+          auto d3 = draft_3(res.outs[orig], ct);
+          block_ids[b * SPEC_K + 0] = ct;
+          block_ids[b * SPEC_K + 1] = d3[0];
+          block_ids[b * SPEC_K + 2] = d3[1];
+          block_ids[b * SPEC_K + 3] = d3[2];
+          rope_vec[b] = slot_rope_cpu[orig];
+        }
+        mx::array inp_blk = mx::array(block_ids.data(), {cur_B, SPEC_K}, mx::int32);
+        mx::array spec_rope_off = mx::array(rope_vec.data(), {cur_B}, mx::int32);
+        int next_pos = pos + SPEC_K;
+        last_pos = next_pos;
+
+        mx::array hist_vm = mx::broadcast_to(mx::slice(work_vm, {0, 0, 0, 0}, {cur_B, 1, 1, pos}), {cur_B, 1, SPEC_K, pos});
+        mx::array blk_vm = mx::broadcast_to(spec_causal, {cur_B, 1, SPEC_K, SPEC_K});
+        std::optional<mx::array> sp_mask = mx::concatenate({hist_vm, blk_vm}, 3);
+
+        mx::array xd = mx::take(eng.embed_w, inp_blk, 0);
+        mx::array hd = mx::fast::rms_norm(xd, eng.layers[0].in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          const auto& L = eng.layers[i];
+          mx::array qkv = L.w_qkv.forward(hd);
+          mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {cur_B, SPEC_K, mrl::MiniCPM5Engine::Q_DIM}), {cur_B, SPEC_K, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {cur_B, SPEC_K, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {cur_B, SPEC_K, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {cur_B, SPEC_K, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {cur_B, SPEC_K, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, spec_rope_off);
+          k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, spec_rope_off);
+          work_k[i] = mx::slice_update(work_k[i], k, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+          work_v[i] = mx::slice_update(work_v[i], v, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array o = eng.sdpa_compat(
+              q,
+              mx::slice(work_k[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
+              mx::slice(work_v[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
+              eng.ATTN_SCALE, "", true, sp_mask);
+          mx::array attn_out = L.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {cur_B, SPEC_K, mrl::MiniCPM5Engine::Q_DIM}));
+          auto [x1, h_mlp] = eng.fused_res_rmsnorm(xd, attn_out, L.post_norm);
+          xd = x1;
+          mx::array mlp_out = L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h_mlp)));
+          const mx::array& nw = (i + 1 < mrl::MiniCPM5Engine::N_LAYERS) ? eng.layers[i + 1].in_norm : eng.final_norm;
+          auto [x2, h_next] = eng.fused_res_rmsnorm(xd, mlp_out, nw);
+          xd = x2;
+          hd = h_next;
+        }
+        mx::array lg_blk = eng.lm_head.forward(hd);  // (cur_B, K, V)
+        mx::array pred_blk = all_greedy
+            ? mx::astype(mx::argmax(lg_blk, -1), mx::int32)
+            : mx::where(
+                mx::reshape(mx::greater(inv_temps, mx::array(0.0f)), {cur_B, 1}),
+                mx::astype(mx::random::categorical(mx::multiply(mx::astype(lg_blk, mx::float32), mx::reshape(inv_temps, {cur_B, 1, 1}))), mx::int32),
+                mx::astype(mx::argmax(lg_blk, -1), mx::int32));
+        mx::eval(pred_blk);
+
+        // Exact verification on CPU + update work_vm for rejected draft columns!
+        const int* pptr = pred_blk.data<int>();
+        std::vector<uint8_t> blk_valid_u8(cur_B * SPEC_K, 0);
+        std::vector<int> next_tok_v(cur_B, PAD_ID);
+        int min_adv = SPEC_K;
+        for (int b = 0; b < cur_B; ++b) {
+          int orig = active_orig[b];
+          if (done[orig]) { min_adv = std::min(min_adv, 1); continue; }
+          int n_acc = 0;
+          for (int j = 0; j < SPEC_K; ++j) {
+            // Token block_ids[b*K + j] was fed at column pos + j and is valid!
+            blk_valid_u8[b * SPEC_K + j] = 1;
+            dec_valid_cpu[orig * max_dec_cols + (pos - prefill_end) + j] = 1;
+            res.fed_counts[orig]++;
+            slot_rope_cpu[orig]++;
+            n_acc++;
+            int pt = pptr[b * SPEC_K + j];
+            if (pt == EOS1 || pt == EOS2) {
+              done[orig] = true;
+              emit_slot_if_stream(orig);
+              break;
+            }
+            res.outs[orig].push_back(pt);
+            cur_tok_cpu[orig] = pt;
+            bool no_fence_ramble = !stop_fence_ids.empty() && fence_cnt[orig] == 0 && res.outs[orig].size() >= 128;
+            if ((is_fence_tok(pt) && ++fence_cnt[orig] >= 2) || no_fence_ramble || is_repeat_loop(res.outs[orig]) || static_cast<int>(res.outs[orig].size()) >= max_new) {
+              done[orig] = true;
+              emit_slot_if_stream(orig);
+              break;
+            }
+            // If j + 1 < K, continue accepting ONLY if sampled/argmax pt == drafted block_ids[b*K + j + 1]!
+            if (j + 1 < SPEC_K && pt != block_ids[b * SPEC_K + j + 1]) break;
+          }
+          next_tok_v[b] = cur_tok_cpu[orig];
+          min_adv = std::min(min_adv, n_acc);
+        }
+        // Commit exact block validity [pos .. next_pos) into work_vm
+        std::vector<bool> bvb(cur_B * SPEC_K);
+        for (size_t idx = 0; idx < blk_valid_u8.size(); ++idx) bvb[idx] = (blk_valid_u8[idx] != 0);
+        // Build bool array via uint8 -> bool cast
+        mx::array bv_arr = mx::astype(mx::reshape(mx::array(blk_valid_u8.data(), {cur_B, SPEC_K}, mx::uint8), {cur_B, 1, 1, SPEC_K}), mx::bool_);
+        work_vm = mx::slice_update(work_vm, bv_arr, {0, 0, 0, pos}, {cur_B, 1, 1, next_pos});
+        cur_tok = mx::array(next_tok_v.data(), {cur_B}, mx::int32);
+        pos = next_pos;
+        logical_step += std::max(1, min_adv);
+        compact_active(pos);
+        continue;
+      }
+
+      // ---- FAST PATH B: Large-Batch K=1 async_eval Pipelined Decode (cur_B > 6) ----
       int next_pos = pos + 1;
       last_pos = next_pos;
-
-      mx::array dec_rope_off = mx::add(dec_base_rope, mx::full({cur_B}, step - 1, mx::int32));
+      std::vector<int> r_cur(cur_B);
+      for (int b = 0; b < cur_B; ++b) r_cur[b] = slot_rope_cpu[active_orig[b]] + rope_step_off;
+      mx::array dec_rope_off = mx::array(r_cur.data(), {cur_B}, mx::int32);
       mx::array xd = mx::reshape(mx::take(eng.embed_w, cur_tok, 0), {cur_B, 1, mrl::MiniCPM5Engine::D_MODEL});
       mx::array hd = mx::fast::rms_norm(xd, eng.layers[0].in_norm, mrl::MiniCPM5Engine::RMS_EPS);
 
@@ -831,7 +1077,6 @@ struct RLWorker {
       for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
         const auto& L = eng.layers[i];
         mx::array qkv = L.w_qkv.forward(hd);
-        // 1-pass custom .metal fused QKV split + transpose + per-slot NeoX RoPE (-462 ops/step!)
         auto qkv_outs = eng.qkv_rope_kernel(
             {qkv, dec_rope_off},
             {{cur_B, mrl::MiniCPM5Engine::N_HEADS, 1, mrl::MiniCPM5Engine::HEAD_DIM},
@@ -844,7 +1089,6 @@ struct RLWorker {
         work_k[i] = mx::slice_update(work_k[i], k, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
         work_v[i] = mx::slice_update(work_v[i], v, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
 
-        // GQA-MMA folding: profitable at cur_B >= 24 (vector SDPA is 20% faster for small cur_B < 24!)
         constexpr int G = mrl::MiniCPM5Engine::N_HEADS / mrl::MiniCPM5Engine::N_KV;
         mx::array k_sl = mx::slice(work_k[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
         mx::array v_sl = mx::slice(work_v[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
@@ -869,19 +1113,27 @@ struct RLWorker {
       }
       cur_tok = sample_tok(mx::squeeze(eng.lm_head.forward(hd), 1), cur_B);
       pending.push_back(cur_tok);
-      // Async GPU pipelining: kick off Metal command buffer every 4 steps so CPU graph build overlaps GPU!
+      pending_cols.push_back(pos - prefill_end);
+      pos = next_pos;
+      logical_step++;
+      rope_step_off++;
+
       if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < SYNC_EVERY) {
         mx::async_eval(cur_tok);
       }
 
-      if (static_cast<int>(pending.size()) >= SYNC_EVERY || step == max_new - 1) {
+      if (static_cast<int>(pending.size()) >= SYNC_EVERY || logical_step >= max_new) {
         mx::eval(pending);
-        for (const auto& pt : pending) {
-          const int* ptr = pt.data<int>();
+        for (size_t pi = 0; pi < pending.size(); ++pi) {
+          const int* ptr = pending[pi].data<int>();
+          int dcol = pending_cols[pi];
           for (int b = 0; b < cur_B; ++b) {
             int orig = active_orig[b];
             if (!done[orig]) {
-              res.fed_counts[orig]++;  // token fed at this decode step was valid!
+              dec_valid_cpu[orig * max_dec_cols + dcol] = 1;
+              res.fed_counts[orig]++;
+              slot_rope_cpu[orig]++;
+              cur_tok_cpu[orig] = ptr[b];
               if (ptr[b] == EOS1 || ptr[b] == EOS2) {
                 done[orig] = true;
                 emit_slot_if_stream(orig);
@@ -897,60 +1149,9 @@ struct RLWorker {
           }
         }
         pending.clear();
-
-        // Active-Slot Compaction: save newly decoded KV slice for finished slots and shrink work_k/work_v!
-        std::vector<int> keep_local, next_orig, evict_local, evict_orig;
-        keep_local.reserve(cur_B);
-        next_orig.reserve(cur_B);
-        for (int b = 0; b < cur_B; ++b) {
-          if (!done[active_orig[b]]) {
-            keep_local.push_back(b);
-            next_orig.push_back(active_orig[b]);
-          } else {
-            evict_local.push_back(b);
-            evict_orig.push_back(active_orig[b]);
-          }
-        }
-        int n_alive = static_cast<int>(keep_local.size());
-        if (n_alive == 0) break;
-        const int dm = eng.layers[0].w_qkv.dense_min_rows;
-        const bool crosses_hybrid = eng.is_q4 && (cur_B >= dm) && (n_alive < dm);
-        const int min_drop = (cur_B <= 4) ? 1 : std::max(2, cur_B / 4);
-        if (n_alive < cur_B && (crosses_hybrid || (cur_B - n_alive >= min_drop))) {
-          int dec_len_so_far = next_pos - prefill_end;
-          mx::array ev_idx = mx::array(evict_local.data(), {static_cast<int>(evict_local.size())}, mx::int32);
-          EvictedChunk chk;
-          chk.orig_rows = std::move(evict_orig);
-          chk.len = dec_len_so_far;
-          chk.k.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-          chk.v.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-            chk.k.push_back(mx::take(mx::slice(work_k[i], {0, 0, prefill_end, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}), ev_idx, 0));
-            chk.v.push_back(mx::take(mx::slice(work_v[i], {0, 0, prefill_end, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}), ev_idx, 0));
-          }
-          mx::eval(chk.k);
-          mx::eval(chk.v);
-          evicted_chunks.push_back(std::move(chk));
-
-          mx::array keep_idx = mx::array(keep_local.data(), {n_alive}, mx::int32);
-          cur_tok = mx::take(cur_tok, keep_idx, 0);
-          dec_base_rope = mx::take(dec_base_rope, keep_idx, 0);
-          work_vm = mx::take(work_vm, keep_idx, 0);
-          inv_temps = mx::take(inv_temps, keep_idx, 0);
-          // Trim work_k/work_v to ONLY [0 .. turn_cap) so compaction never copies unused future KV!
-          int turn_cap = prefill_end + max_new;
-          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-            mx::array k_sub = mx::slice(work_k[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, turn_cap, mrl::MiniCPM5Engine::HEAD_DIM});
-            mx::array v_sub = mx::slice(work_v[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, turn_cap, mrl::MiniCPM5Engine::HEAD_DIM});
-            work_k[i] = mx::take(k_sub, keep_idx, 0);
-            work_v[i] = mx::take(v_sub, keep_idx, 0);
-          }
-          mx::eval({cur_tok, dec_base_rope, work_vm, inv_temps});
-          mx::eval(work_k);
-          mx::eval(work_v);
-          cur_B = n_alive;
-          active_orig = std::move(next_orig);
-        }
+        pending_cols.clear();
+        rope_step_off = 0;
+        compact_active(pos);
       }
     }
 
@@ -958,17 +1159,17 @@ struct RLWorker {
     const int dec_span = last_pos - prefill_end;
     if (dec_span > 0) {
       if (evicted_chunks.empty()) {
-        // No mid-turn compaction occurred: work_k/work_v already hold all n_act rows in exact order!
         sess.k_cache = std::move(work_k);
         sess.v_cache = std::move(work_v);
       } else {
-        // Reassemble evicted chunks + remaining active rows in original 0..n_act-1 order (only dec_span cols!)
         std::vector<int> perm_inv(n_act, 0);
         int cursor = 0;
         for (const auto& chk : evicted_chunks) {
           for (int r : chk.orig_rows) perm_inv[r] = cursor++;
         }
-        for (int r : active_orig) perm_inv[r] = cursor++;
+        if (cur_B > 0) {
+          for (int r : active_orig) perm_inv[r] = cursor++;
+        }
         mx::array inv_idx = mx::array(perm_inv.data(), {n_act}, mx::int32);
 
         for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
@@ -986,8 +1187,10 @@ struct RLWorker {
               vs.push_back(chk.v[i]);
             }
           }
-          ks.push_back(mx::slice(work_k[i], {0, 0, prefill_end, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, last_pos, mrl::MiniCPM5Engine::HEAD_DIM}));
-          vs.push_back(mx::slice(work_v[i], {0, 0, prefill_end, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, last_pos, mrl::MiniCPM5Engine::HEAD_DIM}));
+          if (cur_B > 0) {
+            ks.push_back(mx::slice(work_k[i], {0, 0, prefill_end, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, last_pos, mrl::MiniCPM5Engine::HEAD_DIM}));
+            vs.push_back(mx::slice(work_v[i], {0, 0, prefill_end, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, last_pos, mrl::MiniCPM5Engine::HEAD_DIM}));
+          }
           mx::array k_all = mx::take(mx::concatenate(ks, 0), inv_idx, 0);
           mx::array v_all = mx::take(mx::concatenate(vs, 0), inv_idx, 0);
           sess.k_cache[i] = mx::slice_update(sess.k_cache[i], k_all, {0, 0, prefill_end, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, last_pos, mrl::MiniCPM5Engine::HEAD_DIM});
@@ -995,19 +1198,22 @@ struct RLWorker {
         }
       }
 
-      // Exact valid_mask on [prefill_end .. prefill_end + max_new): true ONLY for j < fed_counts[b]
-      mx::array fed_arr = mx::reshape(mx::array(res.fed_counts.data(), {n_act}, mx::int32), {n_act, 1, 1, 1});
-      mx::array dec_j = mx::reshape(mx::arange(0, max_new, mx::int32), {1, 1, 1, max_new});
-      mx::array exact_dec_vm = mx::less(dec_j, fed_arr);
+      // Commit exact per-slot dec_valid_cpu on [prefill_end .. prefill_end + max_dec_cols)
+      mx::array exact_dec_vm = mx::astype(
+          mx::reshape(mx::array(dec_valid_cpu.data(), {n_act, max_dec_cols}, mx::uint8), {n_act, 1, 1, max_dec_cols}),
+          mx::bool_);
       sess.valid_mask = mx::slice_update(
-          sess.valid_mask, exact_dec_vm, {0, 0, 0, prefill_end}, {n_act, 1, 1, prefill_end + max_new});
+          sess.valid_mask, exact_dec_vm, {0, 0, 0, prefill_end}, {n_act, 1, 1, prefill_end + max_dec_cols});
     } else {
       sess.valid_mask = mx::slice_update(
-          sess.valid_mask, mx::zeros({n_act, 1, 1, max_new}, mx::bool_),
-          {0, 0, 0, prefill_end}, {n_act, 1, 1, prefill_end + max_new});
+          sess.valid_mask, mx::zeros({n_act, 1, 1, max_dec_cols}, mx::bool_),
+          {0, 0, 0, prefill_end}, {n_act, 1, 1, prefill_end + max_dec_cols});
     }
 
-    for (int b = 0; b < n_act; ++b) sess.rope_pos[b] += res.fed_counts[b];
+    for (int b = 0; b < n_act; ++b) {
+      sess.rope_pos[b] = slot_rope_cpu[b];
+      if (!stream_done) index_ngrams(res.outs[b]);
+    }
     sess.write_ptr = last_pos;
     mx::eval(sess.valid_mask);
     mx::eval(sess.k_cache);
