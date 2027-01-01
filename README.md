@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v22-T`)
+## Performance Progression (`v0` Baseline → `v22`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -35,6 +35,19 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v22-M`** | [Mac Mini batch tuning](#decode-batch-size-and-rounding), 658.3 → 677.1 tok/s | — | — | — | — |
 | **`v22-G`** | [Mini greedy generation](#greedy-rollouts-with-prefill), 219.9 → 227.3 tok/s | — | — | — | — |
 | **`v22-T`** | [Mini compact ORPO tail](#compact-tail-on-the-mac-mini), 584.4 → 593.0 input tok/s | — | — | — | — |
+| **`v22`** | [Compact ORPO tail](#compact-orpo-tail) | `156.1 tok/s` | `711.9 tok/s` | `1,948.4 tok/s` | **`1,775.7 tok/s` Q4** |
+
+### Compact ORPO tail
+
+The 12-step cluster run sustained **1,775.7 input tok/s** (1.734 pairs/s, 9.69 effective TFLOPS). Counting each prompt once gives 1,331.8 tok/s. Peak active memory was 9,445 MiB on the Pro and 7,816 MiB on the Mini.
+
+```sh
+bash scripts/launch_cluster.sh --q4 --g128 --test-kernels --batch 128 --lora-start 16 --cache-decode-all --cache-train-all --cache-head --orpo-steps 12 --share-prompts --bf16-blocks --bf16-head --rank0-pairs 2 --share-attention --overlap-reduce --compact-tail
+```
+
+The [same change tested on the Mini](#compact-tail-on-the-mac-mini) reduced peak active memory by 269 MiB on the Pro and 78 MiB on the Mini compared with v21. The default decode batches remain 128/64. The speculative column assumes an 80% yield.
+
+Two paired four-step runs reversed the order and used different seeds. Throughput went from 1,747.4 to 1,761.5 tok/s (+0.8%) and from 1,746.5 to 1,761.4 tok/s (+0.9%). The packed attention outputs and input gradients, per-step losses, synchronized gradients and updated adapters matched exactly on both ranks. Build `make build/test_orpo_overlap` on each Mac and run `build/test_orpo_overlap --model CHECKPOINT --backend ring --compact-tail` with rank and hostfile variables. The test includes a one-step comparison.
 
 ### Compact tail on the Mac Mini
 

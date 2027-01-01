@@ -96,7 +96,7 @@ def main():
         for i, x, y, val in pts:
             svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="{color}" stroke="#0f172a" stroke-width="1.5"><title>{escape(rows[i]["notes"])}</title></circle>')
             # The speculative estimate can sit close to the Mini rate.
-            below = key == "mini_decode" or (key == "spec_b1" and not rows[i].get("mini_decode"))
+            below = key in ("mini_decode", "mini_train") or (key == "spec_b1" and not rows[i].get("mini_decode"))
             dy = 15 if below else -9
             if key == "cluster_decode" and i + 1 < len(rows) and rows[i + 1].get(key) is not None and y - sy(rows[i + 1][key]) > 48:
                 x -= 16
