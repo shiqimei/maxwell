@@ -22,9 +22,11 @@
 #include <thread>
 #include <vector>
 
+#include "raas_audit.hpp"
 #include "raas_queue.hpp"
 #include "raas_sandbox.hpp"
 #include "raas_service.hpp"
+#include "tokenizer.hpp"
 
 using namespace mrl::raas;
 
@@ -71,6 +73,7 @@ static std::string make_stats_json(const TaskQueue& tq, const ReplayQueue& rq, c
 
 static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxService& sb,
                            std::vector<RolloutNode*>& nodes, TrainerService& trainer,
+                           const mrl::BpeTokenizer& tok, const std::string& sys_prompt,
                            std::chrono::steady_clock::time_point t0) {
   int srv = socket(AF_INET, SOCK_STREAM, 0);
   int opt = 1;
@@ -84,7 +87,7 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
   }
   listen(srv, 64);
   std::cout << "[RaaS-C++20] TCP TaskQueue Server listening on :" << port
-            << " (commands: PUSH | STATS | CLOSE)\n" << std::flush;
+            << " (commands: PUSH | PUSH_TEXT | STATS | CLOSE)\n" << std::flush;
 
   while (!tq.is_closed()) {
     int cfd = accept(srv, nullptr, nullptr);
@@ -92,7 +95,9 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
     FILE* fp = fdopen(cfd, "r+");
     char line[65536];
     while (fp && std::fgets(line, sizeof(line), fp)) {
-      std::istringstream iss(line);
+      std::string sline(line);
+      while (!sline.empty() && (sline.back() == '\n' || sline.back() == '\r')) sline.pop_back();
+      std::istringstream iss(sline);
       std::string cmd;
       iss >> cmd;
       if (cmd == "PUSH") {
@@ -101,6 +106,17 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
         iss >> t.task_id >> t.group_id >> t.priority >> t.temp >> t.max_turns >> n_toks;
         t.prompt_ids.resize(n_toks);
         for (int i = 0; i < n_toks; ++i) iss >> t.prompt_ids[i];
+        tq.push(std::move(t));
+        std::fputs("OK\n", fp);
+        std::fflush(fp);
+      } else if (cmd == "PUSH_TEXT") {
+        // PUSH_TEXT <task_id> <group_id> <priority> <temp> <max_turns> | <plain text user prompt>
+        RolloutTask t;
+        iss >> t.task_id >> t.group_id >> t.priority >> t.temp >> t.max_turns;
+        size_t bar = sline.find('|');
+        std::string user_txt = (bar != std::string::npos && bar + 1 < sline.size()) ? sline.substr(bar + 1) : "";
+        if (!user_txt.empty() && user_txt[0] == ' ') user_txt.erase(0, 1);
+        t.prompt_ids = tok.apply_chat_template(sys_prompt, user_txt);
         tq.push(std::move(t));
         std::fputs("OK\n", fp);
         std::fflush(fp);
@@ -126,9 +142,11 @@ int main(int argc, char** argv) {
   std::string model_jarvis = "/Users/shiqi/models/MiniCPM5-2B/model-00000-of-00001.safetensors";
   std::string model_mini = "/tmp/metal_rl_cluster/model-00000-of-00001.safetensors";
   std::string medusa_jarvis = "/Users/shiqi/models/MiniCPM5-2B/medusa3_heads.safetensors";
+  std::string tokenizer_path = "/Users/shiqi/models/MiniCPM5-2B/tokenizer.json";
   std::string peer_host = "shiqi@192.168.1.132";
   std::string prompt_file = "/tmp/metal_rl_cluster/benchmarks/lookup.ids";
   bool bench_144 = false;
+  bool test_tok = false;
   int port = 0;
   int jarvis_slots = 32;
   int mini_slots = 12;
@@ -137,22 +155,42 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--bench-144") bench_144 = true;
+    else if (a == "--test-tokenizer") test_tok = true;
     else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
     else if (a == "--peer" && i + 1 < argc) peer_host = argv[++i];
     else if (a == "--no-peer") peer_host.clear();
     else if (a == "--worker" && i + 1 < argc) worker_bin = argv[++i];
     else if (a == "--model" && i + 1 < argc) model_jarvis = argv[++i];
+    else if (a == "--tokenizer" && i + 1 < argc) tokenizer_path = argv[++i];
     else if (a == "--prompts" && i + 1 < argc) prompt_file = argv[++i];
     else if (a == "--jarvis-slots" && i + 1 < argc) jarvis_slots = std::stoi(argv[++i]);
     else if (a == "--mini-slots" && i + 1 < argc) mini_slots = std::stoi(argv[++i]);
     else if (a == "--tick" && i + 1 < argc) tick_steps = std::stoi(argv[++i]);
   }
-  if (!bench_144 && port == 0) bench_144 = true;
 
   auto t_all = std::chrono::steady_clock::now();
+  mrl::BpeTokenizer tok;
+  tok.load(tokenizer_path);
+  double tok_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
+  std::cout << "[BpeTokenizer-C++20] Loaded " << tok.vocab_size() << " vocab from " << tokenizer_path
+            << " in " << std::fixed << std::setprecision(2) << tok_s << "s\n" << std::flush;
+
+  if (test_tok) {
+    auto ids = tok.apply_chat_template("You are a scientist.", "Hello 12345!");
+    std::cout << "IDS:";
+    for (int x : ids) std::cout << ' ' << x;
+    std::cout << "\nDECODE: " << tok.decode(ids, true) << "\n";
+    return 0;
+  }
+  if (!bench_144 && port == 0) bench_144 = true;
+
+  const std::string SYS_PROMPT =
+      "You are a scientific discovery agent.\n"
+      "ACTION FORMAT: On EVERY turn, emit ONE ```bash ... ``` block to run in the working directory.\n"
+      "RULE: Never guess blindly! First probe `./mystery` with diverse test inputs, write `solve.py`, "
+      "test `solve.py` against `./mystery`, fix any mismatch, and ONLY reply `DONE` when verified.";
   const std::vector<int> FENCE_IDS = {1746, 2755, 35941, 51216, 60883, 73476, 93595};
-  // Generic chat turn suffix token IDs for MiniCPM5-2B
-  const std::vector<int> TURN_SUFFIX = {73441, 198, 73440, 872, 198, 13447, 2612, 510, 198, 13830, 62, 1899, 25, 220, 15, 73441, 198, 73440, 77091, 198};
+  const std::vector<int> TURN_SUFFIX = tok.encode_user_turn_suffix("Command output:\nexit_code: 0\nstdout:\n42");
 
   // 1. Boot Jarvis + Mac Mini workers in parallel (pure C++20 std::async!)
   auto fj = std::async(std::launch::async, [&] {
@@ -196,40 +234,43 @@ int main(int argc, char** argv) {
     nodes.push_back(node_owners.back().get());
   }
   TrainerService trainer(*jarvis, mini.get(), nodes, peer_host);
+  AuditService auditor(mini ? *mini : *jarvis, *jarvis, mini.get(), nodes, tok, peer_host, /*allowed_drop=*/0);
+
+  // Baseline OOD Cognitive Audit before any LoRA update (saves anchor for automatic <10ms rollback!)
+  auditor.evaluate_and_gate("r0_base", "");
 
   for (auto* n : nodes) n->start();
 
   if (port > 0) {
-    // Live daemon mode + background TrainerService thread triggering every 12 completed K=4 groups!
+    // Live daemon mode + background TrainerService + AuditService auto-rollback gate!
     std::thread train_th([&] {
       while (!tq.is_closed() || rq.ready_count() >= 12) {
         auto groups = rq.pop_groups(12, 2000);
         if (groups.size() == 12) {
           auto st = trainer.train_rloo_round(groups);
           std::cout << "  [Trainer-C++20] policy v" << st.policy_ver << " updated in " << st.train_s
-                    << "s (updates=" << st.updates << ", loss=" << st.avg_loss << ")\n" << std::flush;
+                    << "s (fresh=" << st.fresh_samples << ", stale_drop=" << st.stale_dropped
+                    << ", updates=" << st.updates << ", loss=" << st.avg_loss << ")\n" << std::flush;
+          auditor.evaluate_and_gate("v" + std::to_string(st.policy_ver), st.lora_path);
         }
       }
     });
-    run_tcp_server(port, tq, rq, sb, nodes, trainer, t_all);
+    run_tcp_server(port, tq, rq, sb, nodes, trainer, tok, SYS_PROMPT, t_all);
     rq.close();
     train_th.join();
   }
 
   if (bench_144) {
-    auto base_prompt = load_prompt_ids(prompt_file);
-    if (base_prompt.size() > 160) base_prompt.resize(160);
-
     auto t_stream = std::chrono::steady_clock::now();
-    // Push 3 rounds x 12 groups x K=4 = 144 multi-turn tasks into TaskQueue continuously!
+    // Push 3 rounds x 12 groups x K=4 = 144 multi-turn tasks tokenized natively by pure C++20 BpeTokenizer!
     const float temps[4] = {0.30f, 0.55f, 0.75f, 0.90f};
     std::vector<RolloutTask> all_tasks;
     all_tasks.reserve(144);
     for (int r = 1; r <= 3; ++r) {
       for (int g = 0; g < 12; ++g) {
-        // Distinct per-group prompt token perturbation -> realistic U=12 groups with K=4 Tree-Prefix Fork!
-        auto gp = base_prompt;
-        gp[gp.size() - 2] = 100 + r * 31 + g;
+        std::string user_p = "Working directory: `.`\nTask #" + std::to_string(r * 100 + g) +
+                             ": Probe `./mystery <int>` with diverse integers, deduce the law, and write `solve.py`.";
+        auto gp = tok.apply_chat_template(SYS_PROMPT, user_p);
         for (int k = 0; k < 4; ++k) {
           RolloutTask t;
           t.task_id = "r" + std::to_string(r) + "_g" + std::to_string(g) + "_k" + std::to_string(k);
@@ -257,7 +298,9 @@ int main(int argc, char** argv) {
       auto st = trainer.train_rloo_round(groups);
       std::cout << "  [RaaS-C++20 R" << r << "] collect=" << wait_s << "s | train(KL-RLOO L34..41)="
                 << st.train_s << "s | policy->v" << st.policy_ver
-                << " | updates=" << st.updates << " loss=" << st.avg_loss << "\n" << std::flush;
+                << " | fresh=" << st.fresh_samples << " stale_drop=" << st.stale_dropped
+                << " updates=" << st.updates << " loss=" << st.avg_loss << "\n" << std::flush;
+      auditor.evaluate_and_gate("r" + std::to_string(r) + "_v" + std::to_string(st.policy_ver), st.lora_path);
     }
     tq.close();
     for (auto* n : nodes) n->stop();

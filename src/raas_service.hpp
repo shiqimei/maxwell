@@ -229,6 +229,33 @@ class WorkerRPC {
     expect_ok("MERGE");
   }
 
+  std::vector<std::vector<int>> gen_cached(
+      const std::string& cache_key, const std::vector<std::vector<int>>& prompts,
+      int max_new, const std::vector<float>& temps) {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    if (cache_key.empty()) {
+      std::fprintf(to_child_, "GEN %zu %d", prompts.size(), max_new);
+    } else {
+      std::fprintf(to_child_, "GEN_CACHED %s %zu %d", cache_key.c_str(), prompts.size(), max_new);
+    }
+    for (float t : temps) std::fprintf(to_child_, " %.3f", t);
+    std::fputc('\n', to_child_);
+    for (const auto& p : prompts) write_int_line(p);
+    std::fflush(to_child_);
+    std::string line;
+    if (!read_line(line) || line.rfind("OUT ", 0) != 0) {
+      throw std::runtime_error("GEN_CACHED failed: " + line);
+    }
+    std::vector<std::vector<int>> outs(prompts.size());
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      read_line(line);
+      std::istringstream iss(line);
+      int x;
+      while (iss >> x) outs[i].push_back(x);
+    }
+    return outs;
+  }
+
   float step_rloo_batch(const std::vector<std::vector<int>>& seqs, const std::vector<int>& plens,
                         const std::vector<float>& advs, float lr = 1.2e-5f) {
     std::lock_guard<std::mutex> lk(gpu_mu);
@@ -559,7 +586,12 @@ class TrainerService {
     double train_s = 0.0;
     int updates = 0;
     float avg_loss = 0.0f;
+    int fresh_samples = 0;
+    int stale_dropped = 0;
+    std::string lora_path;
   };
+
+  int max_staleness = 1;  // Drop trajectories older than (policy_ver - max_staleness)
 
   TrainStats train_rloo_round(const std::vector<ReplayQueue::Group>& groups) {
     auto t0 = std::chrono::steady_clock::now();
@@ -571,6 +603,7 @@ class TrainerService {
       float adv = 0.0f;
     };
     std::vector<Sample> samples;
+    int stale_dropped = 0;
     for (const auto& [_, grp] : groups) {
       float sum_r = 0.0f;
       for (const auto& e : grp) sum_r += e.reward;
@@ -580,8 +613,16 @@ class TrainerService {
       float sd = std::sqrt(var / std::max<size_t>(1, grp.size()));
       for (size_t j = 0; j < grp.size(); ++j) {
         if (grp[j].full_token_ids.size() < 16) continue;
+        // Staleness Gate: drop trajectories too far off-policy, damp 1-step stale trajectories!
+        int staleness = std::max(0, policy_ver - grp[j].policy_ver);
+        if (staleness > max_staleness) {
+          stale_dropped++;
+          continue;
+        }
+        float off_policy_damp = (staleness == 0) ? 1.0f : 0.75f;
         float loo = grp.size() > 1 ? (sum_r - grp[j].reward) / static_cast<float>(grp.size() - 1) : mean_r;
-        float adv = sd > 1e-4f ? std::clamp((grp[j].reward - loo) / (sd + 1e-4f), -1.2f, 1.2f) : 0.25f;
+        float raw_adv = sd > 1e-4f ? (grp[j].reward - loo) / (sd + 1e-4f) : 0.25f;
+        float adv = std::clamp(raw_adv * off_policy_damp, -1.2f, 1.2f);
         Sample sp;
         size_t lim = std::min<size_t>(grp[j].full_token_ids.size(), 512);
         sp.ids.assign(grp[j].full_token_ids.begin(), grp[j].full_token_ids.begin() + lim);
@@ -590,6 +631,7 @@ class TrainerService {
         samples.push_back(std::move(sp));
       }
     }
+    int fresh_samples = static_cast<int>(samples.size());
     std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) { return std::abs(a.adv) > std::abs(b.adv); });
     if (samples.size() > 12) samples.resize(12);
     std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) { return a.ids.size() < b.ids.size(); });
@@ -634,8 +676,8 @@ class TrainerService {
     policy_ver++;
     jarvis.merge();
     std::string lpath = "/tmp/lora_raas_cpp_v" + std::to_string(policy_ver) + ".safetensors";
+    jarvis.save_lora(lpath);
     if (mini && !peer_host.empty()) {
-      jarvis.save_lora(lpath);
       std::string scpc = "scp -q " + lpath + " " + peer_host + ":" + lpath;
       (void)std::system(scpc.c_str());
     }
@@ -647,6 +689,9 @@ class TrainerService {
     TrainStats st;
     st.policy_ver = policy_ver;
     st.updates = static_cast<int>(losses.size());
+    st.fresh_samples = fresh_samples;
+    st.stale_dropped = stale_dropped;
+    st.lora_path = lpath;
     if (!losses.empty()) {
       float s = 0.0f;
       for (float x : losses) s += x;
