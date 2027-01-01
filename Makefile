@@ -80,3 +80,8 @@ build/test_lookup_gpu: tests/lookup_gpu.cpp src/lookup.hpp src/lookup_policy.hpp
 test-lookup-gpu: build/test_lookup_gpu
 	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
 	./$< --model "$(MODEL)"
+
+.PHONY: test-orpo-attention
+test-orpo-attention: build/test_orpo_pairs
+	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
+	./$< --model "$(MODEL)" --share-attention

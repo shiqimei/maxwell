@@ -31,7 +31,8 @@ static mx::array flatten(const OrpoStep& step) {
 }
 
 static bool compare(MiniCPM5Engine& engine, const ClusterContext& cluster,
-                    bool mixed, std::uint64_t seed, bool reverse, bool cache = false) {
+                    bool mixed, std::uint64_t seed, bool reverse, bool cache = false,
+                    bool attention = false) {
   constexpr int steps = 4;
   auto run = [&](OrpoOptions options) {
     std::vector<OrpoStep> saved;
@@ -41,12 +42,18 @@ static bool compare(MiniCPM5Engine& engine, const ClusterContext& cluster,
               << (options.prompts == PromptMode::shared ? " shared" : " paired")
               << (options.bf16_blocks ? " BF16 blocks " : " standard ")
               << (cache ? (engine.train_head_fp32 ? "full cache " : "packed head ") : "")
+              << (attention ? (options.share_attention ? "shared attention " : "full attention ") : "")
               << speed << " input tok/s, peak " << mx::get_peak_memory()/1048576.0 << " MiB\n" << std::flush;
     return saved;
   };
   OrpoOptions reference{mixed ? PromptMode::shared : PromptMode::paired, false, seed};
   OrpoOptions candidate{PromptMode::shared, mixed, seed};
   if (cache) reference = candidate = OrpoOptions{PromptMode::shared, true, seed, 2};
+  if (attention) {
+    reference = OrpoOptions{PromptMode::shared, true, seed, 2, true};
+    candidate = reference;
+    candidate.share_attention = true;
+  }
   auto ref = run(reverse ? candidate : reference);
   if (cache) engine.cache_all_for_training();
   auto trial = run(reverse ? reference : candidate);
@@ -63,7 +70,7 @@ static bool compare(MiniCPM5Engine& engine, const ClusterContext& cluster,
     ok = (mx::isfinite(rel) && mx::isfinite(loss_error) && mx::isfinite(cosine) &&
           (rel < (mixed ? 0.01f : 2e-5f)) && (loss_error < (mixed ? 0.02f : 5e-5f)) &&
           (cosine > 0.99995f)).item<bool>();
-    if (cache) ok &= (mx::array_equal(a, b) && mx::array_equal(ref[i].loss, trial[i].loss)).item<bool>();
+    if (cache || attention) ok &= (mx::array_equal(a, b) && mx::array_equal(ref[i].loss, trial[i].loss)).item<bool>();
     if (mixed || cache) {
       for (const auto& grad : trial[i].gradients) ok &= grad.dtype() == mx::float32;
       ok &= trial[i].loss.dtype() == mx::float32;
@@ -77,23 +84,39 @@ static bool compare(MiniCPM5Engine& engine, const ClusterContext& cluster,
 
 int main(int argc, char** argv) {
   if (argc < 3 || std::string(argv[1]) != "--model")
-    throw std::invalid_argument("expected --model CHECKPOINT [--backend ring] [--bf16-blocks | --cache-train-all]");
+    throw std::invalid_argument("expected --model CHECKPOINT [--backend ring] [--bf16-blocks | --cache-train-all | --share-attention]");
   std::string backend = "any";
   bool mixed = false;
   bool cache = false;
+  bool attention = false;
   for (int i = 3; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--backend" && i+1 < argc) backend = argv[++i];
     else if (arg == "--bf16-blocks") mixed = true;
     else if (arg == "--cache-train-all") cache = true;
+    else if (arg == "--share-attention") attention = true;
     else throw std::invalid_argument("unexpected argument " + arg);
   }
   mx::set_default_device(mx::Device::gpu);
   check_layout();
   auto cluster = ClusterContext::init(backend);
   MiniCPM5Engine engine(argv[2], true, cluster.rank, 128, 4);
-  engine.cache_batch_weights(cluster.rank == 0, /*include_head=*/!cache);
+  engine.cache_batch_weights(attention || cluster.rank == 0, /*include_head=*/!cache);
   if (cluster.all_sum_scalar(engine.verify_custom_kernels()) != cluster.world_size) return 1;
+  if (attention) {
+    // Compare the packed output directly, including both answer boundaries.
+    OrpoPairs layout{2, 511, 256, true};
+    auto input = mx::random::normal({2, 766, engine.Q_DIM + 2 * engine.KV_DIM}, mx::bfloat16);
+    auto full = engine.orpo_attention(input, layout, false);
+    auto shared = engine.orpo_attention(input, layout, true);
+    if (cluster.all_sum_scalar(mx::array_equal(full, shared).item<bool>()) != cluster.world_size) {
+      std::cerr << "Shared attention output mismatch\n";
+      return 1;
+    }
+    if (!compare(engine, cluster, false, 20270170, false, false, true)) return 1;
+    if (!compare(engine, cluster, false, 7319, true, false, true)) return 1;
+    return 0;
+  }
   if (cache) return compare(engine, cluster, false, 20270170, false, true) ? 0 : 1;
   if (!compare(engine, cluster, mixed, 20270170, false)) return 1;
   if (mixed && !compare(engine, cluster, true, 7319, true)) return 1;

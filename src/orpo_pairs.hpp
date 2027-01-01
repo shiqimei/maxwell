@@ -16,6 +16,7 @@ struct OrpoOptions {
   std::uint64_t seed = 20270170;
   int rank0_pairs = 3;
   bool bf16_head = false;
+  bool share_attention = false;
 };
 
 struct OrpoStep {
@@ -24,8 +25,8 @@ struct OrpoStep {
 };
 
 // Chosen rows precede rejected rows. A shared pair stores [prompt, chosen,
-// rejected] between attention calls. Each attention call still sees two
-// ordinary causal sequences, with independent positions for the answers.
+// rejected] between attention calls. Each answer attends to the full prompt
+// and its own causal prefix, with positions starting at the prompt length.
 struct OrpoPairs {
   int pairs;
   int length;  // Input rows per sequence, excluding the final target.

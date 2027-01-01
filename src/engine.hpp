@@ -700,6 +700,44 @@ struct MiniCPM5Engine {
     return ok;
   }
 
+  // Both branches see their own full K/V sequence. With shared attention
+  // only one branch issues queries for the common causal prefix. MLX aligns
+  // a shorter query with the end of the key sequence for the causal mask.
+  static mx::array orpo_attention(const mx::array& packed, const OrpoPairs& layout,
+                                  bool share_attention) {
+    int b = layout.pairs, p = layout.prompt, l = layout.length;
+    auto heads = [](const mx::array& x, int first, int count) {
+      int batch = x.shape(0), rows = x.shape(1);
+      auto part = mx::slice(x, {0, 0, first}, {batch, rows, first + count * HEAD_DIM});
+      return mx::transpose(mx::reshape(part, {batch, rows, count, HEAD_DIM}), {0, 2, 1, 3});
+    };
+    auto attend = [&](const mx::array& queries, const mx::array& kv, int kv_start) {
+      int rows = queries.shape(1);
+      auto q = mx::fast::rope(heads(queries, 0, N_HEADS), HEAD_DIM, false, ROPE_BASE, 1.0f, l - rows);
+      auto k = mx::fast::rope(heads(kv, kv_start, N_KV), HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
+      auto v = heads(kv, kv_start + KV_DIM, N_KV);
+      auto y = sdpa_compat(q, k, v, ATTN_SCALE, std::string("causal"));
+      return mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {queries.shape(0), rows, Q_DIM});
+    };
+    if (!share_attention) {
+      auto full = layout.expand_qkv(packed);
+      return layout.compact_attention(attend(full, full, Q_DIM));
+    }
+    if (!layout.shared || packed.shape(1) != 2 * l - p)
+      throw std::invalid_argument("Shared attention requires packed prompt pairs");
+    constexpr int width = Q_DIM + 2 * KV_DIM;
+    auto chosen = mx::slice(packed, {0, 0, 0}, {b, l, width});
+    auto rejected = mx::slice(packed, {0, l, 0}, {b, 2 * l - p, width});
+    // Slice off the wide Q columns once. Backprop can sum the two K/V
+    // contributions without padding each one to the full QKV width.
+    auto kv = mx::slice(packed, {0, 0, Q_DIM}, {b, 2 * l - p, width});
+    auto chosen_kv = mx::slice(kv, {0, 0, 0}, {b, l, 2 * KV_DIM});
+    auto rejected_kv = mx::concatenate(
+        {mx::slice(kv, {0, 0, 0}, {b, p, 2 * KV_DIM}),
+         mx::slice(kv, {0, l, 0}, {b, 2 * l - p, 2 * KV_DIM})}, 1);
+    return mx::concatenate({attend(chosen, chosen_kv, 0), attend(rejected, rejected_kv, 0)}, 1);
+  }
+
   double bench_distributed_orpo(
       const ClusterContext& cluster, int seq_len = 512, int n_steps = 4, int lora_start = 16,
       PromptMode mode = PromptMode::independent, std::vector<OrpoStep>* audit = nullptr) const {
@@ -714,6 +752,8 @@ struct MiniCPM5Engine {
         opts.rank0_pairs > std::numeric_limits<int>::max() / (2LL * (seq_len - 1) * D_FF))
       throw std::invalid_argument("invalid sequence length or pair count for the Metal grid");
     const auto mode = opts.prompts;
+    if (opts.share_attention && mode != PromptMode::shared)
+      throw std::invalid_argument("Shared attention requires matching prompts");
     const int R = LORA_RANK;
     const float LORA_SCALE = 2.0f / static_cast<float>(R);
     const float LR = 1.5e-5f;
@@ -758,15 +798,8 @@ struct MiniCPM5Engine {
       mx::array h = mx::fast::rms_norm(x, layers[0].in_norm, RMS_EPS);
       for (int i = 0; i < lora_start; ++i) {
         const auto& LW = layers[i];
-        mx::array qkv = layout.expand_qkv(LW.w_qkv.forward(h));
-        mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B_train, L, Q_DIM}), {B_train, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
-        mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {B_train, L, Q_DIM + KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
-        mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {B_train, L, Q_DIM + 2 * KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
-        q = mx::fast::rope(q, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
-        k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
-        mx::array o = sdpa_compat(q, k, v, ATTN_SCALE, std::string("causal"));
-        o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B_train, L, Q_DIM});
-        mx::array attn_out = LW.w_o.forward(layout.compact_attention(o));
+        auto o = orpo_attention(LW.w_qkv.forward(h), layout, opts.share_attention);
+        mx::array attn_out = LW.w_o.forward(o);
         auto [x1, h_mlp] = fused_res_rmsnorm(x, attn_out, LW.post_norm);
         x = x1;
         mx::array mlp_out = LW.w_down.forward(fused_swiglu(LW.w_gate_up.forward(h_mlp)));
@@ -790,15 +823,7 @@ struct MiniCPM5Engine {
       for (int i = lora_start; i < N_LAYERS; ++i) {
         const auto& LW = layers[i];
         int pi = i - lora_start;
-        mx::array qkv = layout.expand_qkv(LW.w_qkv.forward(h));
-        mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B_train, L, Q_DIM}), {B_train, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
-        mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {B_train, L, Q_DIM + KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
-        mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {B_train, L, Q_DIM + 2 * KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
-        q = mx::fast::rope(q, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
-        k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
-        mx::array o = sdpa_compat(q, k, v, ATTN_SCALE, std::string("causal"));
-        o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B_train, L, Q_DIM});
-        o = layout.compact_attention(o);
+        auto o = orpo_attention(LW.w_qkv.forward(h), layout, opts.share_attention);
         mx::array lora_delta = mx::matmul(mx::matmul(o, p[2 * pi]), p[2 * pi + 1]) * LORA_SCALE;
         mx::array attn_delta = mx::add(LW.w_o.forward(o), lora_delta);
 

@@ -10,4 +10,9 @@ static_assert(model.orpo_flops(512, 511, 0, 16) == 9236329088);
 static_assert(model.orpo_flops(512, 255, 16, 16) == 7121298048);
 static_assert(model.orpo_flops(512, 255, 16, 16, 256) == 5519155840);
 
+// One of two 256-row prompt triangles is computed once per pair.
+static_assert(model.orpo_flops(512, 255, 16, 16, 256, true) ==
+              5519155840.0 - 4.0 * 2048 * 92 * 256 * 257 / (4 * 512));
+static_assert(model.orpo_flops(512, 255, 16, 16, 0, true) == 7121298048);
+
 int main() {}

@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v18`)
+## Performance Progression (`v0` Baseline → `v19`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -29,6 +29,19 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v17`** | **`--bf16-head` + `--cache-decode-all` + `L=1` zero-copy reshape** | `156.3 tok/s` | `714.9 tok/s` | **`1,818.8 tok/s`** (`620.6` Mini!) | **`1,642.5 tok/s` Q4 (`9.07` TFLOPS, `-1 GiB` RAM!)** |
 | **`v17-L`** | Measured prompt lookup, eight prompts | [See paired results](#measured-prompt-lookup) | — | — | — |
 | **`v18`** | **6th `.metal` kernel `train_res_rmsnorm_bf16` (`custom_vjp`, `-312` dispatches/step)** | `154.6 tok/s` (`77.0` Mini) | **`833.2 tok/s`** (`7.68 ms`) | **`1,825.9 tok/s` (`8.40` TFLOPS, Mini `625.8`!)** | **`1,653.1 tok/s` Q4 (`9.12` TFLOPS, `<10 GiB` RAM!)** |
+| **`v19`** | Shared causal attention for preference pairs | `156.2 tok/s` | `715.1 tok/s` | `1,822.2 tok/s` | **`1,701.7 tok/s` Q4** |
+
+### Shared prompt attention
+
+The 12-step run processed **1,701.7 input tok/s** (1.662 pairs/s, 1,276.3 tok/s counting each prompt once). Estimated work is 5.495 GFLOPs per logical token, or **9.35 effective TFLOPS**. Peak active memory was 9,714 MiB on the Pro and 7,894 MiB on the Mini.
+
+```sh
+bash scripts/launch_cluster.sh --q4 --g128 --test-kernels --batch 128 --lora-start 16 --cache-decode-all --cache-train-all --cache-head --orpo-steps 12 --share-prompts --bf16-blocks --bf16-head --rank0-pairs 2 --share-attention
+```
+
+`--share-attention` enables shared prompt projections and computes attention for the 256 common queries once per pair in each layer. The chosen branch issues 511 queries and the rejected branch issues 255. Both retain their full causal keys and values. The shorter query uses the original positional offset. The gradient includes both branches. The engine validates the common token IDs before sharing.
+
+Two four-step comparisons used identical synthetic pairs, alternating which mode ran first. Throughput changed from 1,661.9 to 1,704.7 tok/s (+2.6%) and from 1,659.0 to 1,702.4 tok/s (+2.6%). The packed attention outputs, per-step local losses and synchronized LoRA gradients matched exactly on both machines. Run `make test-orpo-attention MODEL=/path/to/model.safetensors` locally, or run `build/test_orpo_pairs --model CHECKPOINT --backend ring --share-attention` on each rank. The older `--share-prompts` mode remains available for the full-attention comparison.
 
 ### Measured prompt lookup
 

@@ -1,16 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="2390" height="500" viewBox="0 0 2390 500">
+<svg xmlns="http://www.w3.org/2000/svg" width="2502" height="500" viewBox="0 0 2502 500">
 <rect width="100%" height="100%" fill="#0f172a" rx="12"/>
 <text x="78" y="34" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="700">metal-rl-engine · Throughput progression</text>
-<text x="2318" y="33" text-anchor="end" font-family="sans-serif" font-size="13" fill="#cbd5e1">M4 Pro + M4  /  tokens per second</text>
-<line x1="78" y1="418.0" x2="2318" y2="418.0" stroke="#1e293b" stroke-width="1"/>
+<text x="2430" y="33" text-anchor="end" font-family="sans-serif" font-size="13" fill="#cbd5e1">M4 Pro + M4  /  tokens per second</text>
+<line x1="78" y1="418.0" x2="2430" y2="418.0" stroke="#1e293b" stroke-width="1"/>
 <text x="51" y="422.0" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">0</text>
-<line x1="78" y1="333.0" x2="2318" y2="333.0" stroke="#1e293b" stroke-width="1"/>
+<line x1="78" y1="333.0" x2="2430" y2="333.0" stroke="#1e293b" stroke-width="1"/>
 <text x="51" y="337.0" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">500</text>
-<line x1="78" y1="248.0" x2="2318" y2="248.0" stroke="#1e293b" stroke-width="1"/>
+<line x1="78" y1="248.0" x2="2430" y2="248.0" stroke="#1e293b" stroke-width="1"/>
 <text x="51" y="252.0" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">1000</text>
-<line x1="78" y1="163.0" x2="2318" y2="163.0" stroke="#1e293b" stroke-width="1"/>
+<line x1="78" y1="163.0" x2="2430" y2="163.0" stroke="#1e293b" stroke-width="1"/>
 <text x="51" y="167.0" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">1500</text>
-<line x1="78" y1="78.0" x2="2318" y2="78.0" stroke="#1e293b" stroke-width="1"/>
+<line x1="78" y1="78.0" x2="2430" y2="78.0" stroke="#1e293b" stroke-width="1"/>
 <text x="51" y="82.0" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">2000</text>
 <line x1="78.0" y1="78" x2="78.0" y2="418" stroke="#1e293b" stroke-dasharray="3,4" stroke-width="1"/>
 <text x="78.0" y="438" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="12" font-weight="600">v0</text>
@@ -87,6 +87,9 @@
 <text x="2318.0" y="438" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="12" font-weight="600">v18</text>
 <text x="2318.0" y="455" text-anchor="middle" fill="#b6c5db" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">Fused ResRMSNorm</text>
 <text x="2318.0" y="468" text-anchor="middle" fill="#b6c5db" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">VJP</text>
+<line x1="2430.0" y1="78" x2="2430.0" y2="418" stroke="#1e293b" stroke-dasharray="3,4" stroke-width="1"/>
+<text x="2430.0" y="438" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="12" font-weight="600">v19</text>
+<text x="2430.0" y="455" text-anchor="middle" fill="#b6c5db" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">Shared attention</text>
 <rect x="78" y="52" width="12" height="4" fill="#38bdf8" rx="2"/>
 <text x="96" y="58" fill="#cbd5e1" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12">Cluster Aggregate Decode (tok/s)</text>
 <rect x="343" y="52" width="12" height="4" fill="#f472b6" rx="2"/>
@@ -113,6 +116,7 @@
 <line x1="1870.0" y1="108.1" x2="1982.0" y2="111.7" stroke="#38bdf8" stroke-width="3"/>
 <line x1="1982.0" y1="111.7" x2="2094.0" y2="108.8" stroke="#38bdf8" stroke-width="3"/>
 <line x1="2094.0" y1="108.8" x2="2318.0" y2="107.6" stroke="#38bdf8" stroke-width="3" stroke-dasharray="5,6"/>
+<line x1="2318.0" y1="107.6" x2="2430.0" y2="108.2" stroke="#38bdf8" stroke-width="3"/>
 <circle cx="78.0" cy="410.1" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"><title>Baseline mlx_lm.generate() BF16 B=1; Exp 68 sequential ORPO (13.7s/pair)</title></circle>
 <text x="62.0" y="401.1" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">46.6</text>
 <circle cx="190.0" cy="254.2" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"><title>Exp 69 static KV + Prefix Fork + in-memory ORPO (single M4 Pro)</title></circle>
@@ -151,6 +155,8 @@
 <text x="2094.0" y="99.8" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1818.8</text>
 <circle cx="2318.0" cy="107.6" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"><title>6th custom .metal kernel train_res_rmsnorm_bf16 (custom_vjp, fuses add+rms_norm+bf16 cast &amp; skips frozen dw, -312 dispatches/step). All-time records: 1,653.1 train tok/s (9.12 TFLOPS, 9,977 MiB Jarvis RAM), 1,825.9 cluster decode (8.40 TFLOPS, Mini 625.8), 833.2 spec_b1 (verify 7.68ms). All 6 kernel parity tests PASS on both ranks.</title></circle>
 <text x="2318.0" y="98.6" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1825.9</text>
+<circle cx="2430.0" cy="108.2" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"><title>Q4 g128, BF16 blocks and head. One causal prompt attention per preference pair. 12 ORPO steps, 1.662 pairs/s, 9.35 effective TFLOPS. Two seeds, each with four timed steps per mode and identical synchronized gradients and local losses. Spec assumes 80% yield.</title></circle>
+<text x="2430.0" y="99.2" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1822.2</text>
 <line x1="78.0" y1="405.3" x2="190.0" y2="330.8" stroke="#f472b6" stroke-width="3"/>
 <line x1="190.0" y1="330.8" x2="302.0" y2="334.8" stroke="#f472b6" stroke-width="3"/>
 <line x1="302.0" y1="334.8" x2="414.0" y2="348.5" stroke="#f472b6" stroke-width="3"/>
@@ -170,6 +176,7 @@
 <line x1="1870.0" y1="164.5" x2="1982.0" y2="150.8" stroke="#f472b6" stroke-width="3"/>
 <line x1="1982.0" y1="150.8" x2="2094.0" y2="138.8" stroke="#f472b6" stroke-width="3"/>
 <line x1="2094.0" y1="138.8" x2="2318.0" y2="137.0" stroke="#f472b6" stroke-width="3" stroke-dasharray="5,6"/>
+<line x1="2318.0" y1="137.0" x2="2430.0" y2="128.7" stroke="#f472b6" stroke-width="3"/>
 <circle cx="78.0" cy="405.3" r="4.5" fill="#f472b6" stroke="#0f172a" stroke-width="1.5"><title>Baseline mlx_lm.generate() BF16 B=1; Exp 68 sequential ORPO (13.7s/pair)</title></circle>
 <text x="78.0" y="381.3" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="11" font-weight="700">74.7</text>
 <circle cx="190.0" cy="330.8" r="4.5" fill="#f472b6" stroke="#0f172a" stroke-width="1.5"><title>Exp 69 static KV + Prefix Fork + in-memory ORPO (single M4 Pro)</title></circle>
@@ -210,6 +217,8 @@
 <text x="2094.0" y="129.8" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1642.5</text>
 <circle cx="2318.0" cy="137.0" r="4.5" fill="#f472b6" stroke="#0f172a" stroke-width="1.5"><title>6th custom .metal kernel train_res_rmsnorm_bf16 (custom_vjp, fuses add+rms_norm+bf16 cast &amp; skips frozen dw, -312 dispatches/step). All-time records: 1,653.1 train tok/s (9.12 TFLOPS, 9,977 MiB Jarvis RAM), 1,825.9 cluster decode (8.40 TFLOPS, Mini 625.8), 833.2 spec_b1 (verify 7.68ms). All 6 kernel parity tests PASS on both ranks.</title></circle>
 <text x="2318.0" y="128.0" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1653.1</text>
+<circle cx="2430.0" cy="128.7" r="4.5" fill="#f472b6" stroke="#0f172a" stroke-width="1.5"><title>Q4 g128, BF16 blocks and head. One causal prompt attention per preference pair. 12 ORPO steps, 1.662 pairs/s, 9.35 effective TFLOPS. Two seeds, each with four timed steps per mode and identical synchronized gradients and local losses. Spec assumes 80% yield.</title></circle>
+<text x="2430.0" y="119.7" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1701.7</text>
 <line x1="78.0" y1="410.1" x2="190.0" y2="404.7" stroke="#4ade80" stroke-width="3"/>
 <line x1="190.0" y1="404.7" x2="302.0" y2="392.4" stroke="#4ade80" stroke-width="3"/>
 <line x1="302.0" y1="392.4" x2="414.0" y2="392.1" stroke="#4ade80" stroke-width="3"/>
@@ -228,6 +237,7 @@
 <line x1="1870.0" y1="276.6" x2="1982.0" y2="277.8" stroke="#4ade80" stroke-width="3"/>
 <line x1="1982.0" y1="277.8" x2="2094.0" y2="296.5" stroke="#4ade80" stroke-width="3"/>
 <line x1="2094.0" y1="296.5" x2="2318.0" y2="276.4" stroke="#4ade80" stroke-width="3" stroke-dasharray="5,6"/>
+<line x1="2318.0" y1="276.4" x2="2430.0" y2="296.4" stroke="#4ade80" stroke-width="3"/>
 <circle cx="78.0" cy="410.1" r="4.5" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"><title>Baseline mlx_lm.generate() BF16 B=1; Exp 68 sequential ORPO (13.7s/pair)</title></circle>
 <text x="78.0" y="425.1" text-anchor="middle" fill="#4ade80" font-family="ui-monospace,monospace" font-size="11" font-weight="700">46.6</text>
 <circle cx="190.0" cy="404.7" r="4.5" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"><title>Exp 69 static KV + Prefix Fork + in-memory ORPO (single M4 Pro)</title></circle>
@@ -266,6 +276,8 @@
 <text x="2094.0" y="311.5" text-anchor="middle" fill="#4ade80" font-family="ui-monospace,monospace" font-size="11" font-weight="700">714.9</text>
 <circle cx="2318.0" cy="276.4" r="4.5" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"><title>6th custom .metal kernel train_res_rmsnorm_bf16 (custom_vjp, fuses add+rms_norm+bf16 cast &amp; skips frozen dw, -312 dispatches/step). All-time records: 1,653.1 train tok/s (9.12 TFLOPS, 9,977 MiB Jarvis RAM), 1,825.9 cluster decode (8.40 TFLOPS, Mini 625.8), 833.2 spec_b1 (verify 7.68ms). All 6 kernel parity tests PASS on both ranks.</title></circle>
 <text x="2318.0" y="291.4" text-anchor="middle" fill="#4ade80" font-family="ui-monospace,monospace" font-size="11" font-weight="700">833.2</text>
+<circle cx="2430.0" cy="296.4" r="4.5" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"><title>Q4 g128, BF16 blocks and head. One causal prompt attention per preference pair. 12 ORPO steps, 1.662 pairs/s, 9.35 effective TFLOPS. Two seeds, each with four timed steps per mode and identical synchronized gradients and local losses. Spec assumes 80% yield.</title></circle>
+<text x="2430.0" y="311.4" text-anchor="middle" fill="#4ade80" font-family="ui-monospace,monospace" font-size="11" font-weight="700">715.1</text>
 <circle cx="2206.0" cy="395.9" r="4.5" fill="#fbbf24" stroke="#0f172a" stroke-width="1.5"><title>Q4 g128 B=1, eight prompts, K up to 3. Greedy to measured lookup on M4 Pro 108.9 to 130.0 tok/s, on M4 73.0 to 84.6. Four timed repetitions. Identical greedy outputs and stop conditions. Excludes prefill.</title></circle>
 <text x="2206.0" y="386.9" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace,monospace" font-size="11" font-weight="700">130.0</text>
 </svg>

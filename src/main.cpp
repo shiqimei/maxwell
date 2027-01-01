@@ -60,6 +60,10 @@ int main(int argc, char** argv) {
     else if (a == "--no-orpo") run_orpo = false;
     else if (a == "--paired-prompts") orpo.prompts = mrl::PromptMode::paired;
     else if (a == "--share-prompts") orpo.prompts = mrl::PromptMode::shared;
+    else if (a == "--share-attention") {
+      orpo.prompts = mrl::PromptMode::shared;
+      orpo.share_attention = true;
+    }
     else if (a == "--bf16-blocks") orpo.bf16_blocks = true;
     else if (a == "--bf16-head") orpo.bf16_head = true;
     else if (a == "--cache-train") cache_train = true;
@@ -70,6 +74,10 @@ int main(int argc, char** argv) {
     else if (a == "--test-kernels") test_kernels = true;
   }
 
+  if (orpo.share_attention && orpo.prompts != mrl::PromptMode::shared) {
+    std::cerr << "Shared attention requires shared prompts\n";
+    return 2;
+  }
   if (batch < 1 || orpo_steps < 1 || lora_start < 0 || lora_start >= mrl::MiniCPM5Engine::N_LAYERS) {
     std::cerr << "Expected positive --batch and --orpo-steps and --lora-start in [0, 41]\n";
     return 2;
@@ -145,14 +153,15 @@ int main(int argc, char** argv) {
                 << " vocabulary projection\n" << std::flush;
     double train_tok_s = eng.bench_distributed_orpo(cluster, seq_len, orpo_steps, lora_start, orpo);
     double flops = eng.work().orpo_flops(seq_len, seq_len - 1 - prompt_len, lora_start,
-                                         eng.LORA_RANK, prompts == mrl::PromptMode::shared ? prompt_len : 0);
+                                         eng.LORA_RANK, prompts == mrl::PromptMode::shared ? prompt_len : 0,
+                                         orpo.share_attention);
     std::cout << "[Rank " << cluster.rank << "] ORPO peak active memory: " << std::fixed
               << std::setprecision(1) << mlx::core::get_peak_memory() / 1048576.0 << " MiB\n" << std::flush;
     if (cluster.rank == 0) {
       if (prompts != mrl::PromptMode::independent) {
         double pairs_s = train_tok_s / (2 * seq_len);
         std::cout << "ORPO paired prompts (sharing "
-                  << (prompts == mrl::PromptMode::shared ? "on" : "off") << "): "
+                  << (orpo.share_attention ? "including attention" : prompts == mrl::PromptMode::shared ? "on" : "off") << "): "
                   << std::setprecision(3) << pairs_s << " pairs/s, "
                   << std::setprecision(1) << pairs_s * (2 * seq_len - prompt_len)
                   << " input tok/s counting each prompt once\n";
