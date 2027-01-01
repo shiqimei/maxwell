@@ -285,46 +285,86 @@
       background: #fff;
       z-index: 2;
     }
-    .drawer-body { padding: 18px 20px 40px; display: flex; flex-direction: column; gap: 14px; }
-    .step-card {
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      overflow: hidden;
+    .drawer-body { padding: 16px 20px 48px; display: flex; flex-direction: column; gap: 14px; }
+    .d-toolbar { display: flex; gap: 6px; align-items: center; }
+    .btn.sm { padding: 3px 9px; font-size: 11px; }
+    /* Summary stats */
+    .traj-stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+      border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
     }
-    .step-head {
-      background: var(--surface-muted);
-      padding: 7px 12px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      justify-content: space-between;
-      font-family: var(--mono);
-      font-size: 11px;
-      font-weight: 600;
+    .traj-stat { padding: 9px 12px; border-right: 1px solid var(--border); }
+    .traj-stat:last-child { border-right: none; }
+    .traj-stat .k { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-muted); font-weight: 600; }
+    .traj-stat .v { font-family: var(--mono); font-size: 15px; font-weight: 600; margin-top: 2px; }
+    .v.pos { color: var(--green); } .v.neg { color: var(--red); }
+    .traj-checks { display: flex; gap: 6px; flex-wrap: wrap; }
+    .chk { display: inline-flex; gap: 5px; align-items: center; font-size: 11px; font-family: var(--mono);
+      padding: 2px 8px; border-radius: 5px; border: 1px solid var(--border); color: var(--text-muted); }
+    .chk.on { color: var(--green); border-color: #bbf7d0; background: var(--green-bg); }
+    .chk.bad { color: var(--red); border-color: #fecaca; background: var(--red-bg); }
+    /* Step mini-map */
+    .traj-map { display: flex; gap: 3px; flex-wrap: wrap; }
+    .traj-map a { min-width: 22px; height: 20px; padding: 0 4px; border-radius: 4px; display: grid; place-items: center;
+      font-family: var(--mono); font-size: 10px; text-decoration: none; color: var(--text-muted);
+      border: 1px solid var(--border); background: var(--surface-muted); }
+    .traj-map a.ok { color: var(--green); border-color: #bbf7d0; background: var(--green-bg); }
+    .traj-map a.err { color: var(--red); border-color: #fecaca; background: var(--red-bg); }
+    .traj-map a.warn { color: var(--amber); border-color: #fde68a; background: var(--amber-bg); }
+    .traj-map a.final { color: var(--blue); border-color: #bfdbfe; background: var(--blue-bg); }
+    /* Cards & timeline */
+    .step-card { border: 1px solid var(--border); border-radius: 8px; }
+    .step-card > summary, .step-head {
+      list-style: none; cursor: pointer; user-select: none;
+      background: var(--surface-muted); padding: 7px 12px; border-radius: 8px;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      font-size: 12px; font-weight: 600;
     }
-    .step-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
-    pre.code {
-      background: #18181b;
-      color: #f4f4f5;
-      padding: 10px 12px;
-      border-radius: 6px;
-      font-family: var(--mono);
-      font-size: 11.5px;
-      overflow-x: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
+    .step-card > summary::-webkit-details-marker { display: none; }
+    .step-card[open] > summary { border-bottom: 1px solid var(--border); border-radius: 8px 8px 0 0; }
+    .step-card > summary .caret { display: inline-block; width: 10px; color: var(--text-muted); transition: transform .12s; }
+    .step-card[open] > summary .caret { transform: rotate(90deg); }
+    .step-head .left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .step-head .right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .step-head .preview { font-weight: 400; color: var(--text-muted); font-size: 11.5px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .step-card[open] .preview { display: none; }
+    .step-idx { font-family: var(--mono); font-size: 11px; color: var(--text-muted); }
+    .step-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
+    .timeline { display: flex; flex-direction: column; gap: 10px; position: relative; padding-left: 18px; }
+    .timeline::before { content: ''; position: absolute; left: 5px; top: 10px; bottom: 10px; width: 1px; background: var(--border); }
+    .timeline .step-card { position: relative; scroll-margin-top: 80px; }
+    .timeline .step-card::before { content: ''; position: absolute; left: -17px; top: 11px; width: 9px; height: 9px;
+      border-radius: 50%; background: #fff; border: 2px solid #a1a1aa; }
+    .timeline .step-card.ok::before { border-color: var(--green); }
+    .timeline .step-card.err::before { border-color: var(--red); }
+    .timeline .step-card.warn::before { border-color: var(--amber); }
+    .timeline .step-card.final::before { border-color: var(--blue); background: var(--blue); }
+    .role { font-size: 10px; font-weight: 600; letter-spacing: .06em; color: var(--text-muted); text-transform: uppercase;
+      display: flex; justify-content: space-between; align-items: center; }
+    .role.red { color: var(--red); }
+    .md-text { font-size: 13px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+    .md-text code { font-family: var(--mono); font-size: 12px; background: #f4f4f5; padding: 1px 4px; border-radius: 4px; }
+    .codeblock { position: relative; }
+    .codeblock .lang { position: absolute; top: 6px; right: 8px; font-family: var(--mono); font-size: 10px; color: #a1a1aa; }
+    .note { font-size: 11.5px; color: var(--amber); background: var(--amber-bg); border: 1px solid #fde68a;
+      border-radius: 6px; padding: 5px 9px; }
+    pre.code, pre.stdout {
+      padding: 10px 12px; border-radius: 6px; font-family: var(--mono); font-size: 12px; line-height: 1.55;
+      overflow-x: auto; white-space: pre-wrap; word-break: break-word; margin: 0;
     }
-    pre.stdout {
-      background: #f4f4f5;
-      color: #18181b;
-      padding: 9px 11px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      font-family: var(--mono);
-      font-size: 11.5px;
-      overflow-x: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
+    pre.code { background: #18181b; color: #f4f4f5; }
+    pre.stdout { background: #fafafa; color: #18181b; border: 1px solid var(--border); }
+    pre.stdout.err { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+    .clamp { max-height: 260px; overflow: hidden; position: relative; }
+    .clamp::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 48px; pointer-events: none;
+      background: linear-gradient(transparent, var(--fade, #fafafa)); }
+    pre.code.clamp { --fade: #18181b; }
+    pre.stdout.err.clamp { --fade: #fef2f2; }
+    .more { align-self: flex-start; font-size: 11px; color: var(--blue); background: none; border: none; cursor: pointer; padding: 0; font-family: var(--mono); }
+    .copy { font-size: 10px; color: var(--text-muted); background: none; border: 1px solid var(--border); border-radius: 4px;
+      padding: 0 6px; cursor: pointer; font-family: var(--mono); text-transform: none; letter-spacing: 0; }
+    .copy:hover { color: var(--text); }
     .empty { padding: 36px; text-align: center; color: var(--text-muted); font-family: var(--mono); }
   </style>
 </head>
@@ -644,7 +684,12 @@
           <div style="font-weight:600;font-size:14px;" id="d-title">Trial Trajectory</div>
           <div class="mono muted" style="font-size:11px;" id="d-sub"></div>
         </div>
-        <button class="btn" onclick="closeDrawer()">✕ Close</button>
+        <div class="d-toolbar">
+          <button class="btn sm" onclick="toggleAllSteps(true)" title="Expand all steps">Expand all</button>
+          <button class="btn sm" onclick="toggleAllSteps(false)" title="Collapse all steps">Collapse all</button>
+          <button class="btn sm" onclick="copyTrialJson()" title="Copy raw trial JSON">Copy JSON</button>
+          <button class="btn sm" onclick="closeDrawer()" title="Close (Esc)">✕</button>
+        </div>
       </div>
       <div class="drawer-body" id="d-body"></div>
     </div>
@@ -905,57 +950,196 @@
         </tr>`).join('') : '<tr><td colspan="11" class="empty">No matching trials</td></tr>';
     }
 
+    let currentTrial = null;
+    const CLAMP_LINES = 14;
+
+    // Render assistant text: fenced ``` blocks -> code blocks, rest -> prose with inline `code`.
+    function renderMd(text) {
+      const src = String(text ?? '');
+      const parts = [];
+      const re = /```([\w+-]*)[^\n]*\n?([\s\S]*?)(?:```|$)/g;
+      let last = 0, m;
+      while ((m = re.exec(src)) !== null) {
+        if (m.index > last) parts.push({ kind: 'text', body: src.slice(last, m.index) });
+        parts.push({ kind: 'code', lang: m[1], body: m[2].replace(/\n$/, '') });
+        last = re.lastIndex;
+        if (m[0].length === 0) break;
+      }
+      if (last < src.length) parts.push({ kind: 'text', body: src.slice(last) });
+      return parts.map(p => {
+        if (p.kind === 'code') {
+          return `<div class="codeblock">${p.lang ? `<span class="lang">${esc(p.lang)}</span>` : ''}${clampPre('code', p.body)}</div>`;
+        }
+        const t = p.body.replace(/^\n+|\s+$/g, '');
+        if (!t) return '';
+        return `<div class="md-text">${esc(t).replace(/`([^`\n]+)`/g, '<code>$1</code>')}</div>`;
+      }).join('');
+    }
+
+    function clampPre(cls, body) {
+      const lines = String(body ?? '').split('\n').length;
+      const long = lines > CLAMP_LINES;
+      return `<pre class="${cls}${long ? ' clamp' : ''}">${esc(body)}</pre>` +
+        (long ? `<button class="more" onclick="toggleClamp(this)" data-n="${lines}">▾ Show all ${lines} lines</button>` : '');
+    }
+
+    function toggleClamp(btn) {
+      const pre = btn.previousElementSibling;
+      const clamped = pre.classList.toggle('clamp');
+      btn.textContent = clamped ? `▾ Show all ${btn.dataset.n} lines` : '▴ Show less';
+    }
+
+    function copyText(btn, text) {
+      navigator.clipboard?.writeText(text).then(() => {
+        const o = btn.textContent; btn.textContent = 'copied'; setTimeout(() => btn.textContent = o, 1000);
+      });
+    }
+
+    function roleLabel(label, copyIdx, field, cls = '') {
+      return `<div class="role ${cls}"><span>${label}</span><button class="copy" onclick="event.stopPropagation();copyText(this, currentTrial.steps[${copyIdx}].${field})">copy</button></div>`;
+    }
+
+    function firstLine(s) {
+      const l = String(s ?? '').split('\n').map(x => x.trim()).find(x => x && !x.startsWith('```')) || '';
+      return l.length > 90 ? l.slice(0, 90) + '…' : l;
+    }
+
+    // Classify step for color + label.
+    function stepKind(s, idx, n) {
+      if (s.bash_cmd) return s.exit_code === 0 ? 'ok' : 'err';
+      if (idx === n - 1) return 'final';
+      return 'warn';
+    }
+
+    function stepStatus(s, kind) {
+      if (kind === 'ok' || kind === 'err') {
+        return `<span class="pill ${kind === 'ok' ? 'green' : 'red'}">bash · exit ${s.exit_code}</span>` +
+               `<span class="step-idx">${Number(s.exec_ms || 0).toFixed(1)}ms</span>`;
+      }
+      if (kind === 'final') return '<span class="pill blue">FINAL RESPONSE</span>';
+      return '<span class="pill amber">NO TOOL CALL</span>';
+    }
+
+    function statCell(k, v, cls = '') { return `<div class="traj-stat"><div class="k">${k}</div><div class="v ${cls}">${v}</div></div>`; }
+    function chk(label, on, badWhenOn = false) {
+      return `<span class="chk ${on ? (badWhenOn ? 'bad' : 'on') : ''}">${on ? '✓' : '·'} ${label}</span>`;
+    }
+
     async function openTrajectory(trialId) {
       document.getElementById('traj-drawer').classList.add('open');
       document.getElementById('d-title').textContent = trialId;
       document.getElementById('d-sub').textContent = 'Loading Harbor ATIF trajectory...';
       document.getElementById('d-body').innerHTML = '<div class="empty">Loading...</div>';
+      currentTrial = null;
       try {
         const t = await (await fetch('/api/trials/' + encodeURIComponent(trialId))).json();
-        document.getElementById('d-sub').textContent =
-          `${t.dataset} · ${t.node} · policy v${t.policy_ver} · ${t.turns} turns · ${Number(t.wall_s).toFixed(2)}s · MCS reward ${Number(t.reward).toFixed(2)}`;
-        let html = `
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            ${calibBadge(t)}
-            <span class="pill">holdout: ${(t.frac*100).toFixed(0)}%</span>
-            <span class="pill">unique_probes: ${t.unique_probes}</span>
-            <span class="pill">verified: ${t.verified ? 'YES' : 'NO'}</span>
-            <span class="pill">pivoted: ${t.pivoted ? 'YES' : 'NO'}</span>
-            <span class="pill">tokens: ${t.n_toks}</span>
-          </div>`;
-        if (t.prompt) {
-          html += `<div class="step-card">
-            <div class="step-head"><span>TASK PROMPT</span><span>${t.is_solvable ? 'SOLVABLE' : 'UNDERDETERMINED'}</span></div>
-            <div class="step-body"><pre class="stdout">${esc(t.prompt)}</pre></div>
-          </div>`;
-        }
+        currentTrial = t;
         const steps = t.steps || [];
-        html += steps.map((s, idx) => `
-          <div class="step-card">
-            <div class="step-head">
-              <span>TURN ${s.turn} · STEP ${idx + 1}</span>
-              <span>${s.bash_cmd ? `exit=${s.exit_code} · ${Number(s.exec_ms||0).toFixed(1)}ms` : 'FINAL RESPONSE'}</span>
-            </div>
+        const n = steps.length;
+        const reward = Number(t.reward);
+        document.getElementById('d-title').innerHTML = `${esc(trialId)} &nbsp;${calibBadge(t)}`;
+        document.getElementById('d-sub').textContent = `${t.dataset} · ${t.node} · policy v${t.policy_ver}`;
+
+        const nBash = steps.filter(s => s.bash_cmd).length;
+        const nErr = steps.filter(s => s.bash_cmd && s.exit_code !== 0).length;
+        let html = `
+          <div class="traj-stats">
+            ${statCell('MCS reward', (reward >= 0 ? '+' : '') + reward.toFixed(2), reward > 0 ? 'pos' : reward < 0 ? 'neg' : '')}
+            ${statCell('Holdout', (t.frac * 100).toFixed(0) + '%', t.frac >= 1 ? 'pos' : '')}
+            ${statCell('Turns', t.turns)}
+            ${statCell('Tool calls', `${nBash}${nErr ? ` <span style="font-size:11px;color:var(--red)">(${nErr} err)</span>` : ''}`)}
+            ${statCell('Tokens', Number(t.n_toks).toLocaleString())}
+            ${statCell('Wall', Number(t.wall_s).toFixed(2) + 's')}
+          </div>
+          <div class="traj-checks">
+            ${chk('verified', t.verified)}
+            ${chk('said DONE', t.said_done)}
+            ${chk('said UNKNOWN', t.said_unknown)}
+            ${chk('pivoted', t.pivoted)}
+            ${chk(`unique_probes: ${t.unique_probes}`, t.unique_probes > 0)}
+            ${t.overconf ? chk('overconfident', true, true) : ''}
+            ${t.underconf ? chk('underconfident', true, true) : ''}
+          </div>`;
+
+        if (n > 1) {
+          html += `<div class="traj-map">${steps.map((s, i) => {
+            const k = stepKind(s, i, n);
+            return `<a href="#" class="${k}" title="Step ${i + 1} · turn ${s.turn}" onclick="event.preventDefault();jumpStep(${i})">${i + 1}</a>`;
+          }).join('')}</div>`;
+        }
+
+        if (t.prompt) {
+          html += `<details class="step-card" open>
+            <summary class="step-head">
+              <span class="left"><span class="caret">▸</span>Task prompt<span class="preview">${esc(firstLine(t.prompt))}</span></span>
+              <span class="right"><span class="pill ${t.is_solvable ? '' : 'amber'}">${t.is_solvable ? 'SOLVABLE' : 'UNDERDETERMINED'}</span></span>
+            </summary>
+            <div class="step-body">${renderMd(t.prompt)}</div>
+          </details>`;
+        }
+
+        html += '<div class="timeline">' + steps.map((s, idx) => {
+          const kind = stepKind(s, idx, n);
+          const prev = idx > 0 ? steps[idx - 1].assistant : null;
+          const repeated = prev !== null && String(prev).trim() === String(s.assistant).trim();
+          const hadFence = !s.bash_cmd && /```(bash|sh|shell)?\s*\n/.test(s.assistant || '');
+          // Open tool-error steps and the final step by default; collapse the rest when long trajectories.
+          const open = n <= 4 || kind === 'err' || kind === 'final' || idx === 0;
+          return `
+          <details class="step-card ${kind}" id="step-${idx}" ${open ? 'open' : ''}>
+            <summary class="step-head">
+              <span class="left"><span class="caret">▸</span>
+                <span class="step-idx">#${idx + 1}</span>Turn ${s.turn}
+                ${repeated ? '<span class="pill amber">REPEAT</span>' : ''}
+                <span class="preview">${esc(firstLine(s.bash_cmd || s.assistant))}</span>
+              </span>
+              <span class="right">${stepStatus(s, kind)}</span>
+            </summary>
             <div class="step-body">
-              <div style="font-size:11px;font-weight:600;color:var(--text-muted);">ASSISTANT</div>
-              <pre class="stdout">${esc(s.assistant)}</pre>
+              ${roleLabel('Assistant', idx, 'assistant')}
+              ${repeated ? `<div class="note">Identical to step #${idx} — the policy repeated itself.</div>` : ''}
+              ${renderMd(s.assistant) || '<div class="muted mono" style="font-size:11px">(empty)</div>'}
+              ${hadFence && kind === 'warn' ? '<div class="note">Contains a fenced shell block, but no tool call was parsed/executed for this step.</div>' : ''}
               ${s.bash_cmd ? `
-                <div style="font-size:11px;font-weight:600;color:var(--text-muted);">TOOL CALL (sandbox-exec bash)</div>
-                <pre class="code">${esc(s.bash_cmd)}</pre>
-                ${s.stdout ? `<div style="font-size:11px;font-weight:600;color:var(--text-muted);">STDOUT</div><pre class="stdout">${esc(s.stdout)}</pre>` : ''}
-                ${s.stderr ? `<div style="font-size:11px;font-weight:600;color:var(--red);">STDERR</div><pre class="stdout" style="border-color:#fecaca;background:#fef2f2;">${esc(s.stderr)}</pre>` : ''}
+                ${roleLabel('Tool call · sandbox-exec bash', idx, 'bash_cmd')}
+                ${clampPre('code', s.bash_cmd)}
+                ${s.stdout ? `${roleLabel('stdout', idx, 'stdout')}${clampPre('stdout', s.stdout)}` : ''}
+                ${s.stderr ? `${roleLabel('stderr', idx, 'stderr', 'red')}${clampPre('stdout err', s.stderr)}` : ''}
+                ${!s.stdout && !s.stderr ? '<div class="muted mono" style="font-size:11px">(no output)</div>' : ''}
               ` : ''}
             </div>
-          </div>`).join('');
-        document.getElementById('d-body').innerHTML = html || '<div class="empty">No steps captured</div>';
+          </details>`;
+        }).join('') + '</div>';
+
+        document.getElementById('d-body').innerHTML = (t.prompt || n) ? html : '<div class="empty">No steps captured</div>';
+        document.querySelector('#traj-drawer .drawer').scrollTop = 0;
       } catch (e) {
         document.getElementById('d-body').innerHTML = '<div class="empty">Failed to load trajectory</div>';
       }
     }
 
+    function jumpStep(i) {
+      const el = document.getElementById('step-' + i);
+      if (!el) return;
+      el.open = true;
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    function toggleAllSteps(open) {
+      document.querySelectorAll('#d-body details.step-card').forEach(d => d.open = open);
+    }
+
+    function copyTrialJson() {
+      if (currentTrial) navigator.clipboard?.writeText(JSON.stringify(currentTrial, null, 2));
+    }
+
     function closeDrawer() {
       document.getElementById('traj-drawer').classList.remove('open');
     }
+
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && document.getElementById('traj-drawer').classList.contains('open')) closeDrawer();
+    });
 
     async function fetchEvals() {
       try {
