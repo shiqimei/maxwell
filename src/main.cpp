@@ -67,6 +67,7 @@ int main(int argc, char** argv) {
     }
     else if (a == "--bf16-blocks") orpo.bf16_blocks = true;
     else if (a == "--bf16-head") orpo.bf16_head = true;
+    else if (a == "--rloo") orpo.use_rloo = true;
     else if (a == "--cache-train") cache_train = true;
     else if (a == "--cache-train-all") cache_train_all = true;
     else if (a == "--cache-gate-up") cache_gate_up = true;

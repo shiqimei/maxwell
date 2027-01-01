@@ -17,6 +17,7 @@ struct OrpoOptions {
   int rank0_pairs = 3;
   bool bf16_head = false;
   bool share_attention = false;
+  bool use_rloo = false;
 };
 
 struct OrpoStep {
