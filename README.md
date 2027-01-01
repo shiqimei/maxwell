@@ -1,6 +1,8 @@
-# metal-rl-engine
+# Maxwell (`metal-rl-engine`)
 
-**100% Pure C++20 + `libmlx` + Custom `.metal` Kernels** Rollout-as-a-Service (RaaS) unified inference & online RL training engine for heterogeneous Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`). Zero Python in `src/` or any runtime binary.
+> *Sorting high-entropy rollouts into low-entropy cognition — at the Metal physical limit.*
+
+**Maxwell** is a **100% Pure C++20 + `libmlx` + Custom `.metal` Kernels** Rollout-as-a-Service (RaaS) unified inference & online RL training engine for heterogeneous Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`). Zero Python in `src/` or any runtime binary.
 
 ## Architecture (Decoupled Pure C++20 RaaS)
 
