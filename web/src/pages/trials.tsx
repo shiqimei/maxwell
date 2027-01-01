@@ -85,7 +85,7 @@ export function TrialsPage() {
             className="flex h-8 items-center gap-2 rounded-full bg-secondary px-3 text-xs text-secondary-foreground transition-colors hover:bg-secondary/80"
           >
             <span className={cn("relative h-3.5 w-6 rounded-full transition-colors", transcript ? "bg-foreground" : "bg-muted-foreground/40")}>
-              <span className={cn("absolute top-0.5 size-2.5 rounded-full bg-background transition-transform", transcript ? "translate-x-3" : "translate-x-0.5")} />
+              <span className={cn("absolute left-0 top-0.5 size-2.5 rounded-full bg-background transition-transform", transcript ? "translate-x-3" : "translate-x-0.5")} />
             </span>
             {t("tr.withTranscript")}
           </button>
