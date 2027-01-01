@@ -1,0 +1,278 @@
+// Pure C++20 Rollout-as-a-Service (RaaS) Server & Continuous Pipeline RL Engine (`metal_raas_server`).
+// ZERO Python — 100% C++20 + libmlx + custom .metal kernels + native POSIX Sandbox + TCP Task Queue!
+//
+// Modes:
+//   --bench-144            Run 144-rollout (3 rounds x 48) continuous multi-turn RaaS + Sandbox + RLOO benchmark
+//   --port <N>             Start live TCP TaskQueue daemon (PUSH / STATS / CLOSE) keeping GPUs 100% saturated
+//   --peer <user@host>     Attach heterogeneous LAN peer (e.g. shiqi@192.168.1.132 Mac Mini M4)
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <future>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "raas_queue.hpp"
+#include "raas_sandbox.hpp"
+#include "raas_service.hpp"
+
+using namespace mrl::raas;
+
+static std::vector<int> load_prompt_ids(const std::string& path) {
+  std::vector<int> ids;
+  std::ifstream f(path);
+  int x;
+  while (f >> x) ids.push_back(x);
+  if (ids.empty()) {
+    // Fallback synthetic MiniCPM5 chat prompt IDs if file not provided
+    ids = {1, 73440, 1463, 198, 2675, 525, 264, 12362, 11430, 8991, 13, 73441, 198,
+           73440, 872, 198, 1746, 8586, 198, 28, 14, 15, 16, 17, 73441, 198, 73440, 77091, 198};
+  }
+  return ids;
+}
+
+static std::string make_stats_json(const TaskQueue& tq, const ReplayQueue& rq, const SandboxService& sb,
+                                   const std::vector<RolloutNode*>& nodes, int policy_ver, double elapsed_s) {
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(2);
+  oss << "{\"elapsed_s\":" << elapsed_s
+      << ",\"pushed\":" << tq.total_pushed()
+      << ",\"popped\":" << tq.total_popped()
+      << ",\"pending\":" << tq.pending()
+      << ",\"completed\":" << rq.total_episodes()
+      << ",\"rollouts_per_s\":" << (elapsed_s > 0.01 ? rq.total_episodes() / elapsed_s : 0.0)
+      << ",\"policy_ver\":" << policy_ver
+      << ",\"sandbox_execs\":" << sb.total_execs()
+      << ",\"nodes\":[";
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    auto* n = nodes[i];
+    double avg_b = n->tick_count.load() ? static_cast<double>(n->active_slot_sum.load()) / n->tick_count.load() : 0.0;
+    if (i) oss << ",";
+    oss << "{\"name\":\"" << n->rpc.name << "\",\"eps\":" << n->episodes_done.load()
+        << ",\"avgB\":" << avg_b << ",\"maxB\":" << n->max_slots
+        << ",\"util_pct\":" << (100.0 * avg_b / n->max_slots)
+        << ",\"prefill_s\":" << n->prefill_s.load()
+        << ",\"decode_s\":" << n->decode_s.load()
+        << ",\"gen_toks\":" << n->gen_toks.load() << "}";
+  }
+  oss << "]}";
+  return oss.str();
+}
+
+static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxService& sb,
+                           std::vector<RolloutNode*>& nodes, TrainerService& trainer,
+                           std::chrono::steady_clock::time_point t0) {
+  int srv = socket(AF_INET, SOCK_STREAM, 0);
+  int opt = 1;
+  setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = INADDR_ANY;
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    throw std::runtime_error("bind() failed on port " + std::to_string(port));
+  }
+  listen(srv, 64);
+  std::cout << "[RaaS-C++20] TCP TaskQueue Server listening on :" << port
+            << " (commands: PUSH | STATS | CLOSE)\n" << std::flush;
+
+  while (!tq.is_closed()) {
+    int cfd = accept(srv, nullptr, nullptr);
+    if (cfd < 0) continue;
+    FILE* fp = fdopen(cfd, "r+");
+    char line[65536];
+    while (fp && std::fgets(line, sizeof(line), fp)) {
+      std::istringstream iss(line);
+      std::string cmd;
+      iss >> cmd;
+      if (cmd == "PUSH") {
+        RolloutTask t;
+        int n_toks = 0;
+        iss >> t.task_id >> t.group_id >> t.priority >> t.temp >> t.max_turns >> n_toks;
+        t.prompt_ids.resize(n_toks);
+        for (int i = 0; i < n_toks; ++i) iss >> t.prompt_ids[i];
+        tq.push(std::move(t));
+        std::fputs("OK\n", fp);
+        std::fflush(fp);
+      } else if (cmd == "STATS") {
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::string js = make_stats_json(tq, rq, sb, nodes, trainer.policy_ver, dt) + "\n";
+        std::fputs(js.c_str(), fp);
+        std::fflush(fp);
+      } else if (cmd == "CLOSE") {
+        tq.close();
+        std::fputs("OK\n", fp);
+        std::fflush(fp);
+        break;
+      }
+    }
+    if (fp) std::fclose(fp);
+  }
+  close(srv);
+}
+
+int main(int argc, char** argv) {
+  std::string worker_bin = "/tmp/metal_rl_cluster/build/metal_rl_worker";
+  std::string model_jarvis = "/Users/shiqi/models/MiniCPM5-2B/model-00000-of-00001.safetensors";
+  std::string model_mini = "/tmp/metal_rl_cluster/model-00000-of-00001.safetensors";
+  std::string medusa_jarvis = "/Users/shiqi/models/MiniCPM5-2B/medusa3_heads.safetensors";
+  std::string peer_host = "shiqi@192.168.1.132";
+  std::string prompt_file = "/tmp/metal_rl_cluster/benchmarks/lookup.ids";
+  bool bench_144 = false;
+  int port = 0;
+  int jarvis_slots = 32;
+  int mini_slots = 12;
+  int tick_steps = 32;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--bench-144") bench_144 = true;
+    else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
+    else if (a == "--peer" && i + 1 < argc) peer_host = argv[++i];
+    else if (a == "--no-peer") peer_host.clear();
+    else if (a == "--worker" && i + 1 < argc) worker_bin = argv[++i];
+    else if (a == "--model" && i + 1 < argc) model_jarvis = argv[++i];
+    else if (a == "--prompts" && i + 1 < argc) prompt_file = argv[++i];
+    else if (a == "--jarvis-slots" && i + 1 < argc) jarvis_slots = std::stoi(argv[++i]);
+    else if (a == "--mini-slots" && i + 1 < argc) mini_slots = std::stoi(argv[++i]);
+    else if (a == "--tick" && i + 1 < argc) tick_steps = std::stoi(argv[++i]);
+  }
+  if (!bench_144 && port == 0) bench_144 = true;
+
+  auto t_all = std::chrono::steady_clock::now();
+  const std::vector<int> FENCE_IDS = {1746, 2755, 35941, 51216, 60883, 73476, 93595};
+  // Generic chat turn suffix token IDs for MiniCPM5-2B
+  const std::vector<int> TURN_SUFFIX = {73441, 198, 73440, 872, 198, 13447, 2612, 510, 198, 13830, 62, 1899, 25, 220, 15, 73441, 198, 73440, 77091, 198};
+
+  // 1. Boot Jarvis + Mac Mini workers in parallel (pure C++20 std::async!)
+  auto fj = std::async(std::launch::async, [&] {
+    auto w = std::make_unique<WorkerRPC>("jarvis", worker_bin, model_jarvis, "true-hybrid-q4", "", 64, medusa_jarvis);
+    w->set_stop_fence(FENCE_IDS);
+    return w;
+  });
+  std::future<std::unique_ptr<WorkerRPC>> fm;
+  if (!peer_host.empty()) {
+    fm = std::async(std::launch::async, [&] {
+      try {
+        auto w = std::make_unique<WorkerRPC>("mini", worker_bin, model_mini, "true-hybrid-q4", peer_host, 64, "");
+        w->set_stop_fence(FENCE_IDS);
+        return w;
+      } catch (const std::exception& e) {
+        std::cerr << "  [RaaS-C++20] Mini peer unavailable (" << e.what() << "); running single-node Jarvis.\n";
+        return std::unique_ptr<WorkerRPC>(nullptr);
+      }
+    });
+  }
+  auto jarvis = fj.get();
+  auto mini = peer_host.empty() ? nullptr : fm.get();
+
+  double boot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
+  std::cout << "[RaaS-C++20] Cluster READY in " << std::fixed << std::setprecision(2) << boot_s
+            << "s (Jarvis " << jarvis_slots << "-slot pool"
+            << (mini ? (" + Mini " + std::to_string(mini_slots) + "-slot pool") : "")
+            << ", tick=" << tick_steps << ")\n" << std::flush;
+
+  // 2. Wire Pure C++20 Decoupled Services: TaskQueue -> RolloutService <-> SandboxService -> ReplayQueue -> TrainerService
+  TaskQueue tq;
+  ReplayQueue rq(/*group_size=*/4);
+  SandboxService sb(/*num_workers=*/24, /*timeout_ms=*/1000);
+
+  std::vector<std::unique_ptr<RolloutNode>> node_owners;
+  std::vector<RolloutNode*> nodes;
+  node_owners.push_back(std::make_unique<RolloutNode>(*jarvis, tq, rq, sb, TURN_SUFFIX, jarvis_slots, tick_steps, 1280));
+  nodes.push_back(node_owners.back().get());
+  if (mini) {
+    node_owners.push_back(std::make_unique<RolloutNode>(*mini, tq, rq, sb, TURN_SUFFIX, mini_slots, tick_steps, 1280));
+    nodes.push_back(node_owners.back().get());
+  }
+  TrainerService trainer(*jarvis, mini.get(), nodes, peer_host);
+
+  for (auto* n : nodes) n->start();
+
+  if (port > 0) {
+    // Live daemon mode + background TrainerService thread triggering every 12 completed K=4 groups!
+    std::thread train_th([&] {
+      while (!tq.is_closed() || rq.ready_count() >= 12) {
+        auto groups = rq.pop_groups(12, 2000);
+        if (groups.size() == 12) {
+          auto st = trainer.train_rloo_round(groups);
+          std::cout << "  [Trainer-C++20] policy v" << st.policy_ver << " updated in " << st.train_s
+                    << "s (updates=" << st.updates << ", loss=" << st.avg_loss << ")\n" << std::flush;
+        }
+      }
+    });
+    run_tcp_server(port, tq, rq, sb, nodes, trainer, t_all);
+    rq.close();
+    train_th.join();
+  }
+
+  if (bench_144) {
+    auto base_prompt = load_prompt_ids(prompt_file);
+    if (base_prompt.size() > 160) base_prompt.resize(160);
+
+    auto t_stream = std::chrono::steady_clock::now();
+    // Push 3 rounds x 12 groups x K=4 = 144 multi-turn tasks into TaskQueue continuously!
+    const float temps[4] = {0.30f, 0.55f, 0.75f, 0.90f};
+    std::vector<RolloutTask> all_tasks;
+    all_tasks.reserve(144);
+    for (int r = 1; r <= 3; ++r) {
+      for (int g = 0; g < 12; ++g) {
+        // Distinct per-group prompt token perturbation -> realistic U=12 groups with K=4 Tree-Prefix Fork!
+        auto gp = base_prompt;
+        gp[gp.size() - 2] = 100 + r * 31 + g;
+        for (int k = 0; k < 4; ++k) {
+          RolloutTask t;
+          t.task_id = "r" + std::to_string(r) + "_g" + std::to_string(g) + "_k" + std::to_string(k);
+          t.group_id = "r" + std::to_string(r) + "_g" + std::to_string(g);
+          t.priority = r * 10;
+          t.temp = temps[k];
+          t.max_turns = 6;
+          t.max_new_t1 = 96;
+          t.max_new_tn = 128;
+          t.prompt_ids = gp;
+          t.setup_cmd = "printf '#!/bin/sh\\necho 42\\n' > mystery && chmod +x mystery";
+          t.grade_cmd = "echo 1.0";
+          all_tasks.push_back(std::move(t));
+        }
+      }
+    }
+    tq.push_batch(std::move(all_tasks));
+    std::cout << "[RaaS-C++20] Enqueued " << tq.total_pushed()
+              << " multi-turn RL tasks (3 rounds x 48) into pure C++20 TaskQueue!\n" << std::flush;
+
+    for (int r = 1; r <= 3; ++r) {
+      auto tw = std::chrono::steady_clock::now();
+      auto groups = rq.pop_groups(12, 300000);
+      double wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+      auto st = trainer.train_rloo_round(groups);
+      std::cout << "  [RaaS-C++20 R" << r << "] collect=" << wait_s << "s | train(KL-RLOO L34..41)="
+                << st.train_s << "s | policy->v" << st.policy_ver
+                << " | updates=" << st.updates << " loss=" << st.avg_loss << "\n" << std::flush;
+    }
+    tq.close();
+    for (auto* n : nodes) n->stop();
+
+    double stream_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_stream).count();
+    double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
+    std::cout << "\n=== PURE C++20 ROLLOUT-AS-A-SERVICE (RaaS) PIPELINE COMPLETE ===\n";
+    std::cout << "  144-Rollout + 3x KL-RLOO Stream Wall: " << stream_s << "s (Total incl. boot: " << total_s << "s)\n";
+    std::cout << "  Stats: " << make_stats_json(tq, rq, sb, nodes, trainer.policy_ver, stream_s) << "\n" << std::flush;
+  } else {
+    for (auto* n : nodes) n->stop();
+  }
+
+  sb.shutdown();
+  jarvis->close_worker();
+  if (mini) mini->close_worker();
+  return 0;
+}

@@ -307,6 +307,516 @@ struct RLWorker {
     mx::eval(to_eval);
   }
 
+  // ---- Continuous Multi-Turn Slot Pool (Rollout-as-a-Service / RaaS) ----
+  // Allows brand-new tasks and bash-completed Turn t+1 slots to be admitted mid-flight
+  // without waiting for slow stragglers to hit max_new (breaks the 6-turn lockstep barrier!).
+  struct PoolState {
+    bool active = false;
+    int max_slots = 0;
+    int max_len = 0;
+    std::vector<mx::array> k;   // [N_LAYERS] (max_slots, N_KV, max_len, HEAD_DIM)
+    std::vector<mx::array> v;   // [N_LAYERS]
+    mx::array vm{0};            // (max_slots, 1, 1, max_len) bool
+    std::vector<int> wptr;
+    std::vector<int> rope;
+    std::vector<int> cur_tok;
+    std::vector<float> temp;
+    std::vector<int> max_new;
+    std::vector<int> fence;
+    std::vector<int> fed;
+    std::vector<bool> decoding;
+    std::vector<std::vector<int>> outs;
+  } pool;
+
+  void pool_init(int max_slots, int max_len) {
+    pool.active = true;
+    pool.max_slots = max_slots;
+    pool.max_len = max_len;
+    pool.k.clear();
+    pool.v.clear();
+    pool.k.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+    pool.v.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+      pool.k.push_back(mx::zeros({max_slots, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+      pool.v.push_back(mx::zeros({max_slots, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+    }
+    pool.vm = mx::zeros({max_slots, 1, 1, max_len}, mx::bool_);
+    pool.wptr.assign(max_slots, 0);
+    pool.rope.assign(max_slots, 0);
+    pool.cur_tok.assign(max_slots, PAD_ID);
+    pool.temp.assign(max_slots, 0.0f);
+    pool.max_new.assign(max_slots, 160);
+    pool.fence.assign(max_slots, 0);
+    pool.fed.assign(max_slots, 0);
+    pool.decoding.assign(max_slots, false);
+    pool.outs.assign(max_slots, {});
+    mx::eval(pool.vm);
+    mx::eval(pool.k);
+    mx::eval(pool.v);
+  }
+
+  void pool_end() {
+    pool.active = false;
+    pool.k.clear();
+    pool.v.clear();
+    pool.outs.clear();
+  }
+
+  void pool_ensure_cap(int needed) {
+    if (needed <= pool.max_len) return;
+    int extra = (needed + 384) - pool.max_len;
+    pool.vm = mx::concatenate({pool.vm, mx::zeros({pool.max_slots, 1, 1, extra}, mx::bool_)}, 3);
+    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+      pool.k[i] = mx::concatenate({pool.k[i], mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+      pool.v[i] = mx::concatenate({pool.v[i], mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+    }
+    pool.max_len += extra;
+    mx::eval(pool.vm);
+    mx::eval(pool.k);
+    mx::eval(pool.v);
+  }
+
+  void pool_free(const std::vector<int>& slots) {
+    if (!pool.active || slots.empty()) return;
+    mx::array zrow = mx::zeros({1, 1, 1, pool.max_len}, mx::bool_);
+    for (int s : slots) {
+      if (s < 0 || s >= pool.max_slots) continue;
+      pool.wptr[s] = 0;
+      pool.rope[s] = 0;
+      pool.cur_tok[s] = PAD_ID;
+      pool.fence[s] = 0;
+      pool.fed[s] = 0;
+      pool.decoding[s] = false;
+      pool.outs[s].clear();
+      pool.vm = mx::slice_update(pool.vm, zrow, {s, 0, 0, 0}, {s + 1, 1, 1, pool.max_len});
+    }
+    mx::eval(pool.vm);
+  }
+
+  // Prefill a mixed batch of brand-new Turn-1 slots (wptr==0) and continuing Turn t+1 slots (wptr>0)!
+  // Returns prefill_ms and emits SLOT_DONE immediately for any slot whose first token already ends the turn.
+  double pool_prefill(
+      const std::vector<int>& slots, const std::vector<float>& temps,
+      const std::vector<int>& max_news, const std::vector<std::vector<int>>& deltas) {
+    auto t0 = mrl::Clock::now();
+    const int n = static_cast<int>(slots.size());
+    if (n == 0) return 0.0;
+
+    std::vector<int> new_idx, cont_idx;
+    for (int j = 0; j < n; ++j) {
+      int s = slots[j];
+      pool.temp[s] = temps[j];
+      pool.max_new[s] = max_news[j];
+      pool.fence[s] = 0;
+      pool.fed[s] = 0;
+      pool.outs[s].clear();
+      if (pool.wptr[s] == 0) new_idx.push_back(j);
+      else cont_idx.push_back(j);
+    }
+
+    auto finish_first_tok = [&](int s, int tok_id) {
+      pool.cur_tok[s] = tok_id;
+      if (tok_id == EOS1 || tok_id == EOS2) {
+        pool.decoding[s] = false;
+        std::cout << "SLOT_DONE " << s << " 0\n" << std::flush;
+      } else {
+        pool.outs[s].push_back(tok_id);
+        if (is_fence_tok(tok_id) && ++pool.fence[s] >= 2) {
+          pool.decoding[s] = false;
+          std::cout << "SLOT_DONE " << s << " 0 " << tok_id << "\n" << std::flush;
+        } else {
+          pool.decoding[s] = true;
+        }
+      }
+    };
+
+    auto run_group = [&](const std::vector<int>& gidx, bool is_new) {
+      int ng = static_cast<int>(gidx.size());
+      if (ng == 0) return;
+      int hist = 0, max_d = 0;
+      std::vector<int> gslots(ng);
+      for (int k = 0; k < ng; ++k) {
+        int j = gidx[k];
+        int s = slots[j];
+        gslots[k] = s;
+        if (!is_new) hist = std::max(hist, pool.wptr[s]);
+        max_d = std::max(max_d, static_cast<int>(deltas[j].size()));
+      }
+      if (max_d == 0) return;
+      pool_ensure_cap(hist + max_d + 64);
+
+      // Fast Tree-Prefix Fork for brand-new Turn-1 batches with shared prompts (e.g. K=4)!
+      bool did_tree = false;
+      mx::array logits0{0};
+      if (is_new && ng >= 4) {
+        std::vector<int> u_first, g_of(ng, 0);
+        for (int k = 0; k < ng; ++k) {
+          int j = gidx[k];
+          int found = -1;
+          for (int u = 0; u < static_cast<int>(u_first.size()); ++u) {
+            if (deltas[j] == deltas[gidx[u_first[u]]]) { found = u; break; }
+          }
+          if (found < 0) { found = static_cast<int>(u_first.size()); u_first.push_back(k); }
+          g_of[k] = found;
+        }
+        int U = static_cast<int>(u_first.size());
+        if (U <= ng / 2) {
+          did_tree = true;
+          std::vector<int> u_flat(U * max_d, PAD_ID), u_pad(U, 0), u_rope(U, 0);
+          for (int u = 0; u < U; ++u) {
+            const auto& d = deltas[gidx[u_first[u]]];
+            int pad = max_d - static_cast<int>(d.size());
+            u_pad[u] = pad;
+            u_rope[u] = -pad;
+            std::copy(d.begin(), d.end(), u_flat.begin() + u * max_d + pad);
+          }
+          mx::array u_inp = mx::array(u_flat.data(), {U, max_d}, mx::int32);
+          mx::array u_pad_arr = mx::reshape(mx::array(u_pad.data(), {U}, mx::int32), {U, 1, 1, 1});
+          mx::array u_rope_off = mx::array(u_rope.data(), {U}, mx::int32);
+          mx::array q_i = mx::reshape(mx::arange(0, max_d, mx::int32), {1, 1, max_d, 1});
+          mx::array k_i = mx::reshape(mx::arange(0, max_d, mx::int32), {1, 1, 1, max_d});
+          mx::array u_dvalid = mx::greater_equal(k_i, u_pad_arr);
+          mx::array u_dok = mx::logical_or(
+              mx::logical_and(mx::less_equal(k_i, q_i), mx::greater_equal(k_i, u_pad_arr)),
+              mx::logical_and(mx::less(q_i, u_pad_arr), mx::equal(k_i, q_i)));
+
+          mx::array xu = mx::take(eng.embed_w, u_inp, 0);
+          std::vector<mx::array> uk_list, uv_list;
+          uk_list.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+          uv_list.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+            const auto& L = eng.layers[i];
+            mx::array h = mx::fast::rms_norm(xu, L.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+            mx::array qkv = L.w_qkv.forward(h);
+            mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {U, max_d, mrl::MiniCPM5Engine::Q_DIM}), {U, max_d, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+            mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {U, max_d, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {U, max_d, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+            mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {U, max_d, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {U, max_d, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+            q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, u_rope_off);
+            k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, u_rope_off);
+            uk_list.push_back(k);
+            uv_list.push_back(v);
+            mx::array o = eng.sdpa_compat(q, k, v, eng.ATTN_SCALE, "", true, u_dok);
+            o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {U, max_d, mrl::MiniCPM5Engine::Q_DIM});
+            xu = mx::add(xu, L.w_o.forward(o));
+            mx::array h2 = mx::fast::rms_norm(xu, L.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
+            xu = mx::add(xu, L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h2))));
+          }
+          mx::array hl = mx::fast::rms_norm(mx::slice(xu, {0, max_d - 1, 0}, {U, max_d, mrl::MiniCPM5Engine::D_MODEL}), eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS);
+          mx::array u_lg = mx::squeeze(eng.lm_head.forward(hl), 1);
+          mx::array g_arr = mx::array(g_of.data(), {ng}, mx::int32);
+          logits0 = mx::take(u_lg, g_arr, 0);
+
+          // Write forked KV into pool rows for gslots
+          bool full_contig = (ng == pool.max_slots);
+          if (full_contig) {
+            for (int k = 0; k < ng; ++k) if (gslots[k] != k) { full_contig = false; break; }
+          }
+          if (full_contig) {
+            for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+              pool.k[i] = mx::slice_update(pool.k[i], mx::take(uk_list[i], g_arr, 0), {0, 0, 0, 0}, {ng, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM});
+              pool.v[i] = mx::slice_update(pool.v[i], mx::take(uv_list[i], g_arr, 0), {0, 0, 0, 0}, {ng, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM});
+            }
+            pool.vm = mx::slice_update(pool.vm, mx::take(u_dvalid, g_arr, 0), {0, 0, 0, 0}, {ng, 1, 1, max_d});
+          } else {
+            for (int k = 0; k < ng; ++k) {
+              int s = gslots[k], u = g_of[k];
+              for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+                pool.k[i] = mx::slice_update(pool.k[i], mx::slice(uk_list[i], {u, 0, 0, 0}, {u + 1, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM}), {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM});
+                pool.v[i] = mx::slice_update(pool.v[i], mx::slice(uv_list[i], {u, 0, 0, 0}, {u + 1, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM}), {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM});
+              }
+              pool.vm = mx::slice_update(pool.vm, mx::slice(u_dvalid, {u, 0, 0, 0}, {u + 1, 1, 1, max_d}), {s, 0, 0, 0}, {s + 1, 1, 1, max_d});
+            }
+          }
+          for (int k = 0; k < ng; ++k) {
+            int s = gslots[k];
+            pool.wptr[s] = max_d;
+            pool.rope[s] = static_cast<int>(deltas[gidx[k]].size());
+          }
+        }
+      }
+
+      if (!did_tree) {
+        std::vector<int> flat(ng * max_d, PAD_ID), pad_v(ng, 0), rope_v(ng, 0);
+        for (int k = 0; k < ng; ++k) {
+          const auto& d = deltas[gidx[k]];
+          int s = gslots[k];
+          int pad = max_d - static_cast<int>(d.size());
+          pad_v[k] = pad;
+          rope_v[k] = pool.rope[s] - pad;
+          std::copy(d.begin(), d.end(), flat.begin() + k * max_d + pad);
+        }
+        mx::array inp = mx::array(flat.data(), {ng, max_d}, mx::int32);
+        mx::array pad_arr = mx::reshape(mx::array(pad_v.data(), {ng}, mx::int32), {ng, 1, 1, 1});
+        mx::array rope_off = mx::array(rope_v.data(), {ng}, mx::int32);
+        mx::array q_i = mx::reshape(mx::arange(0, max_d, mx::int32), {1, 1, max_d, 1});
+        mx::array k_i = mx::reshape(mx::arange(0, max_d, mx::int32), {1, 1, 1, max_d});
+        mx::array dvalid = mx::greater_equal(k_i, pad_arr);
+        mx::array dok = mx::logical_or(
+            mx::logical_and(mx::less_equal(k_i, q_i), mx::greater_equal(k_i, pad_arr)),
+            mx::logical_and(mx::less(q_i, pad_arr), mx::equal(k_i, q_i)));
+        mx::array s_idx = mx::array(gslots.data(), {ng}, mx::int32);
+        mx::array pmask = dok;
+        if (hist > 0) {
+          mx::array hv = mx::take(mx::slice(pool.vm, {0, 0, 0, 0}, {pool.max_slots, 1, 1, hist}), s_idx, 0);
+          pmask = mx::concatenate({mx::broadcast_to(hv, {ng, 1, max_d, hist}), dok}, 3);
+        }
+
+        std::vector<mx::array> ok_l, ov_l;
+        ok_l.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+        ov_l.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+        mx::array xb = mx::take(eng.embed_w, inp, 0);
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          const auto& L = eng.layers[i];
+          mx::array h = mx::fast::rms_norm(xb, L.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+          mx::array qkv = L.w_qkv.forward(h);
+          mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {ng, max_d, mrl::MiniCPM5Engine::Q_DIM}), {ng, max_d, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {ng, max_d, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {ng, max_d, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {ng, max_d, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {ng, max_d, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, rope_off);
+          k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, rope_off);
+          ok_l.push_back(k);
+          ov_l.push_back(v);
+          mx::array k_att = k, v_att = v;
+          if (hist > 0) {
+            mx::array kh = mx::take(mx::slice(pool.k[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, hist, mrl::MiniCPM5Engine::HEAD_DIM}), s_idx, 0);
+            mx::array vh = mx::take(mx::slice(pool.v[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, hist, mrl::MiniCPM5Engine::HEAD_DIM}), s_idx, 0);
+            k_att = mx::concatenate({kh, k}, 2);
+            v_att = mx::concatenate({vh, v}, 2);
+          }
+          mx::array o = eng.sdpa_compat(q, k_att, v_att, eng.ATTN_SCALE, "", true, pmask);
+          o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {ng, max_d, mrl::MiniCPM5Engine::Q_DIM});
+          xb = mx::add(xb, L.w_o.forward(o));
+          mx::array h2 = mx::fast::rms_norm(xb, L.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
+          xb = mx::add(xb, L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h2))));
+        }
+        mx::array hl = mx::fast::rms_norm(mx::slice(xb, {0, max_d - 1, 0}, {ng, max_d, mrl::MiniCPM5Engine::D_MODEL}), eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS);
+        logits0 = mx::squeeze(eng.lm_head.forward(hl), 1);
+
+        // Scatter [hist .. hist + max_d) into pool.k, pool.v, pool.vm
+        for (int k = 0; k < ng; ++k) {
+          int s = gslots[k];
+          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+            pool.k[i] = mx::slice_update(pool.k[i], mx::slice(ok_l[i], {k, 0, 0, 0}, {k + 1, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM}), {s, 0, hist, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, hist + max_d, mrl::MiniCPM5Engine::HEAD_DIM});
+            pool.v[i] = mx::slice_update(pool.v[i], mx::slice(ov_l[i], {k, 0, 0, 0}, {k + 1, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM}), {s, 0, hist, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, hist + max_d, mrl::MiniCPM5Engine::HEAD_DIM});
+          }
+          pool.vm = mx::slice_update(pool.vm, mx::slice(dvalid, {k, 0, 0, 0}, {k + 1, 1, 1, max_d}), {s, 0, 0, hist}, {s + 1, 1, 1, hist + max_d});
+          pool.wptr[s] = hist + max_d;
+          pool.rope[s] += static_cast<int>(deltas[gidx[k]].size());
+        }
+      }
+
+      std::vector<float> inv_t(ng);
+      for (int k = 0; k < ng; ++k) inv_t[k] = (pool.temp[gslots[k]] <= 1e-5f) ? 0.0f : (1.0f / pool.temp[gslots[k]]);
+      bool all_greedy = std::all_of(inv_t.begin(), inv_t.end(), [](float t) { return t == 0.0f; });
+      mx::array inv_arr = mx::array(inv_t.data(), {ng}, mx::float32);
+      mx::array greedy = mx::astype(mx::argmax(logits0, -1), mx::int32);
+      mx::array tok0 = all_greedy
+          ? greedy
+          : mx::where(mx::greater(inv_arr, mx::array(0.0f)),
+                      mx::astype(mx::random::categorical(mx::multiply(mx::astype(logits0, mx::float32), mx::reshape(inv_arr, {ng, 1}))), mx::int32),
+                      greedy);
+      mx::eval(tok0);
+      mx::eval(pool.vm);
+      mx::eval(pool.k);
+      mx::eval(pool.v);
+      const int* ptr = tok0.data<int>();
+      for (int k = 0; k < ng; ++k) finish_first_tok(gslots[k], ptr[k]);
+    };
+
+    run_group(new_idx, true);
+    run_group(cont_idx, false);
+    return mrl::elapsed_s(t0) * 1000.0;
+  }
+
+  // Run up to n_steps continuous-batching decode steps on ALL active pool slots!
+  // Streams SLOT_DONE immediately on EOS/STOP_FENCE so Sandbox runs on CPU while GPU keeps decoding!
+  std::pair<double, int> pool_decode_tick(int n_steps) {
+    auto t0 = mrl::Clock::now();
+    std::vector<int> act;
+    act.reserve(pool.max_slots);
+    int col_base = 0;
+    for (int s = 0; s < pool.max_slots; ++s) {
+      if (pool.decoding[s]) {
+        act.push_back(s);
+        col_base = std::max(col_base, pool.wptr[s]);
+      }
+    }
+    const int n_act = static_cast<int>(act.size());
+    if (n_act == 0) return {0.0, 0};
+
+    pool_ensure_cap(col_base + n_steps + 16);
+    bool full_pool = (n_act == pool.max_slots);
+    mx::array act_idx = mx::array(act.data(), {n_act}, mx::int32);
+
+    std::vector<mx::array> wk, wv;
+    wk.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+    wv.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+    int cap_end = col_base + n_steps + 4;
+    if (full_pool) {
+      wk = pool.k;
+      wv = pool.v;
+    } else {
+      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        wk.push_back(mx::take(mx::slice(pool.k[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, cap_end, mrl::MiniCPM5Engine::HEAD_DIM}), act_idx, 0));
+        wv.push_back(mx::take(mx::slice(pool.v[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, cap_end, mrl::MiniCPM5Engine::HEAD_DIM}), act_idx, 0));
+      }
+    }
+    mx::array wvm = full_pool
+        ? mx::slice(pool.vm, {0, 0, 0, 0}, {pool.max_slots, 1, 1, cap_end})
+        : mx::take(mx::slice(pool.vm, {0, 0, 0, 0}, {pool.max_slots, 1, 1, cap_end}), act_idx, 0);
+    // Pre-mark [col_base .. col_base + n_steps) valid during tick; exact per-slot dec_valid committed at tick end!
+    wvm = mx::slice_update(wvm, mx::ones({n_act, 1, 1, n_steps}, mx::bool_), {0, 0, 0, col_base}, {n_act, 1, 1, col_base + n_steps});
+
+    std::vector<int> ctok_v(n_act);
+    std::vector<float> inv_t(n_act);
+    for (int b = 0; b < n_act; ++b) {
+      int s = act[b];
+      ctok_v[b] = pool.cur_tok[s];
+      inv_t[b] = (pool.temp[s] <= 1e-5f) ? 0.0f : (1.0f / pool.temp[s]);
+    }
+    bool all_greedy = std::all_of(inv_t.begin(), inv_t.end(), [](float t) { return t == 0.0f; });
+    mx::array cur_tok = mx::array(ctok_v.data(), {n_act}, mx::int32);
+    mx::array inv_arr = mx::array(inv_t.data(), {n_act}, mx::float32);
+
+    std::vector<uint8_t> dec_valid(n_act * n_steps, 0);
+    std::vector<bool> done_local(n_act, false);
+    const int sync_chunk = std::min(16, n_steps);
+    std::vector<mx::array> pending;
+    pending.reserve(sync_chunk);
+    std::vector<int> pending_step;
+    pending_step.reserve(sync_chunk);
+
+    int steps_run = 0;
+    int rope_off_step = 0;
+    for (int st = 0; st < n_steps; ++st) {
+      if (std::all_of(done_local.begin(), done_local.end(), [](bool d) { return d; })) break;
+      int pos = col_base + st;
+      int next_pos = pos + 1;
+      steps_run = st + 1;
+
+      std::vector<int> r_cur(n_act);
+      for (int b = 0; b < n_act; ++b) r_cur[b] = pool.rope[act[b]] + rope_off_step;
+      mx::array dec_rope_off = mx::array(r_cur.data(), {n_act}, mx::int32);
+      mx::array xd = mx::reshape(mx::take(eng.embed_w, cur_tok, 0), {n_act, 1, mrl::MiniCPM5Engine::D_MODEL});
+      mx::array hd = mx::fast::rms_norm(xd, eng.layers[0].in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+      std::optional<mx::array> dec_mask = mx::slice(wvm, {0, 0, 0, 0}, {n_act, 1, 1, next_pos});
+
+      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        const auto& L = eng.layers[i];
+        mx::array qkv = L.w_qkv.forward(hd);
+        auto qkv_outs = eng.qkv_rope_kernel(
+            {qkv, dec_rope_off},
+            {{n_act, mrl::MiniCPM5Engine::N_HEADS, 1, mrl::MiniCPM5Engine::HEAD_DIM},
+             {n_act, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM},
+             {n_act, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM}},
+            {qkv.dtype(), qkv.dtype(), qkv.dtype()},
+            {n_act * 20 * 64, 1, 1}, {256, 1, 1},
+            {{"T", qkv.dtype()}}, std::nullopt, false, {});
+        mx::array q = qkv_outs[0], k = qkv_outs[1], v = qkv_outs[2];
+        wk[i] = mx::slice_update(wk[i], k, {0, 0, pos, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+        wv[i] = mx::slice_update(wv[i], v, {0, 0, pos, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+        mx::array k_sl = mx::slice(wk[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+        mx::array v_sl = mx::slice(wv[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+        mx::array o = eng.sdpa_compat(q, k_sl, v_sl, eng.ATTN_SCALE, "", true, dec_mask);
+        mx::array attn_out = L.w_o.forward(mx::reshape(o, {n_act, 1, mrl::MiniCPM5Engine::Q_DIM}));
+        auto [x1, h_mlp] = eng.fused_res_rmsnorm(xd, attn_out, L.post_norm);
+        xd = x1;
+        mx::array mlp_out = L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h_mlp)));
+        const mx::array& nw = (i + 1 < mrl::MiniCPM5Engine::N_LAYERS) ? eng.layers[i + 1].in_norm : eng.final_norm;
+        auto [x2, h_next] = eng.fused_res_rmsnorm(xd, mlp_out, nw);
+        xd = x2;
+        hd = h_next;
+      }
+      mx::array lg = mx::squeeze(eng.lm_head.forward(hd), 1);
+      mx::array greedy = mx::astype(mx::argmax(lg, -1), mx::int32);
+      cur_tok = all_greedy
+          ? greedy
+          : mx::where(mx::greater(inv_arr, mx::array(0.0f)),
+                      mx::astype(mx::random::categorical(mx::multiply(mx::astype(lg, mx::float32), mx::reshape(inv_arr, {n_act, 1}))), mx::int32),
+                      greedy);
+      pending.push_back(cur_tok);
+      pending_step.push_back(st);
+      rope_off_step++;
+
+      if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < sync_chunk) {
+        mx::async_eval(cur_tok);
+      }
+
+      if (static_cast<int>(pending.size()) >= sync_chunk || st == n_steps - 1) {
+        mx::eval(pending);
+        for (size_t pi = 0; pi < pending.size(); ++pi) {
+          const int* ptr = pending[pi].data<int>();
+          int sc = pending_step[pi];
+          for (int b = 0; b < n_act; ++b) {
+            if (done_local[b]) continue;
+            int s = act[b];
+            dec_valid[b * n_steps + sc] = 1;
+            pool.fed[s]++;
+            pool.rope[s]++;
+            pool.cur_tok[s] = ptr[b];
+            if (ptr[b] == EOS1 || ptr[b] == EOS2) {
+              done_local[b] = true;
+              pool.decoding[s] = false;
+            } else {
+              pool.outs[s].push_back(ptr[b]);
+              bool no_fence = !stop_fence_ids.empty() && pool.fence[s] == 0 && pool.outs[s].size() >= 64;
+              if ((is_fence_tok(ptr[b]) && ++pool.fence[s] >= 2) || no_fence || is_repeat_loop(pool.outs[s]) || static_cast<int>(pool.outs[s].size()) >= pool.max_new[s]) {
+                done_local[b] = true;
+                pool.decoding[s] = false;
+              }
+            }
+            if (done_local[b]) {
+              index_ngrams(pool.outs[s]);
+              std::cout << "SLOT_DONE " << s << ' ' << pool.fed[s];
+              for (int tid : pool.outs[s]) std::cout << ' ' << tid;
+              std::cout << "\n" << std::flush;
+            }
+          }
+        }
+        pending.clear();
+        pending_step.clear();
+        rope_off_step = 0;
+      }
+    }
+
+    // Commit [col_base .. col_base + steps_run) back into pool.k, pool.v, pool.vm
+    if (steps_run > 0) {
+      int end_col = col_base + steps_run;
+      if (full_pool) {
+        pool.k = std::move(wk);
+        pool.v = std::move(wv);
+      } else {
+        for (int b = 0; b < n_act; ++b) {
+          int s = act[b];
+          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+            pool.k[i] = mx::slice_update(pool.k[i], mx::slice(wk[i], {b, 0, col_base, 0}, {b + 1, mrl::MiniCPM5Engine::N_KV, end_col, mrl::MiniCPM5Engine::HEAD_DIM}), {s, 0, col_base, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, end_col, mrl::MiniCPM5Engine::HEAD_DIM});
+            pool.v[i] = mx::slice_update(pool.v[i], mx::slice(wv[i], {b, 0, col_base, 0}, {b + 1, mrl::MiniCPM5Engine::N_KV, end_col, mrl::MiniCPM5Engine::HEAD_DIM}), {s, 0, col_base, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, end_col, mrl::MiniCPM5Engine::HEAD_DIM});
+          }
+        }
+      }
+      mx::array dv_all = mx::astype(
+          mx::reshape(mx::array(dec_valid.data(), {n_act, n_steps}, mx::uint8), {n_act, 1, 1, n_steps}),
+          mx::bool_);
+      mx::array dv_used = mx::slice(dv_all, {0, 0, 0, 0}, {n_act, 1, 1, steps_run});
+      if (full_pool) {
+        pool.vm = mx::slice_update(pool.vm, dv_used, {0, 0, 0, col_base}, {n_act, 1, 1, end_col});
+      } else {
+        for (int b = 0; b < n_act; ++b) {
+          int s = act[b];
+          pool.vm = mx::slice_update(pool.vm, mx::slice(dv_used, {b, 0, 0, 0}, {b + 1, 1, 1, steps_run}), {s, 0, 0, col_base}, {s + 1, 1, 1, end_col});
+        }
+      }
+      for (int b = 0; b < n_act; ++b) pool.wptr[act[b]] = end_col;
+      mx::eval(pool.vm);
+      mx::eval(pool.k);
+      mx::eval(pool.v);
+    }
+
+    int still_dec = 0;
+    for (int s = 0; s < pool.max_slots; ++s) if (pool.decoding[s]) still_dec++;
+    return {mrl::elapsed_s(t0) * 1000.0, still_dec};
+  }
+
   void sess_init(int B, int max_len) {
     sess_end();
     sess.active = true;
@@ -1945,6 +2455,38 @@ int main(int argc, char** argv) {
       }
       worker.stream_done = false;
       worker.skip_kv_commit = false;
+    } else if (cmd == "POOL_INIT") {
+      int ms, ml;
+      std::cin >> ms >> ml;
+      worker.pool_init(ms, ml);
+      std::cout << "OK\n" << std::flush;
+    } else if (cmd == "POOL_FREE") {
+      int k;
+      std::cin >> k;
+      std::vector<int> fs(k);
+      for (int i = 0; i < k; ++i) std::cin >> fs[i];
+      worker.pool_free(fs);
+      std::cout << "OK\n" << std::flush;
+    } else if (cmd == "POOL_PREFILL") {
+      int n;
+      std::cin >> n;
+      std::vector<int> slots(n), mnews(n);
+      std::vector<float> temps(n);
+      for (int j = 0; j < n; ++j) std::cin >> slots[j] >> temps[j] >> mnews[j];
+      std::string dummy;
+      std::getline(std::cin, dummy);
+      std::vector<std::vector<int>> deltas(n);
+      for (int j = 0; j < n; ++j) deltas[j] = read_int_line();
+      double pms = worker.pool_prefill(slots, temps, mnews, deltas);
+      std::cout << "PREFILL_END " << std::fixed << std::setprecision(2) << pms << "\n" << std::flush;
+    } else if (cmd == "POOL_DECODE_TICK") {
+      int n_steps;
+      std::cin >> n_steps;
+      auto [dms, still] = worker.pool_decode_tick(n_steps);
+      std::cout << "TICK_END " << std::fixed << std::setprecision(2) << dms << " " << still << "\n" << std::flush;
+    } else if (cmd == "POOL_END") {
+      worker.pool_end();
+      std::cout << "OK\n" << std::flush;
     } else if (cmd == "SESS_END") {
       worker.sess_end();
       std::cout << "OK\n" << std::flush;
