@@ -5,7 +5,7 @@ import { toast } from "sonner";
 
 import { ConfirmAction } from "@/components/app/confirm-action";
 import { EmptyState, ErrorState, HintHead, LoadingState, Meter, Metric, PageHeader, Pagination, SearchInput, tone } from "@/components/app/common";
-import { Reward, TrialsTable } from "@/components/app/trials-table";
+import { TrialsTable } from "@/components/app/trials-table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -78,7 +78,6 @@ function Results({ evals, onRun }: { evals: Evals; onRun: () => void }) {
           <TableHead>{t("col.benchmark")}</TableHead>
           <TableHead className="w-[240px]">{t("col.passRate")}</TableHead>
           <HintHead hint={t("hint.holdout")} className="text-right">{t("col.holdout")}</HintHead>
-          <HintHead hint={t("hint.reward")} className="text-right">{t("col.reward")}</HintHead>
           <TableHead className="text-right">{t("col.turns")}</TableHead>
           <TableHead className="text-right">{t("col.duration")}</TableHead>
           <HintHead hint={t("hint.miscal")} className="text-right">{t("col.miscalibrated")}</HintHead>
@@ -98,7 +97,6 @@ function Results({ evals, onRun }: { evals: Evals; onRun: () => void }) {
               </div>
             </TableCell>
             <TableCell className="text-right tabular-nums">{pct(r.avg_frac)}</TableCell>
-            <TableCell className="text-right"><Reward value={r.avg_reward} /></TableCell>
             <TableCell className="text-right tabular-nums">{num(r.avg_turns, 1)}</TableCell>
             <TableCell className="text-right tabular-nums text-muted-foreground">{duration(r.avg_wall_s)}</TableCell>
             <TableCell className="text-right tabular-nums text-muted-foreground">{r.overconf + r.underconf ? `${r.overconf} / ${r.underconf}` : "—"}</TableCell>

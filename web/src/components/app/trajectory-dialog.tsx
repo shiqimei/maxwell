@@ -110,7 +110,13 @@ function TrajectoryBody({ trial: tr, scrollRef }: { trial: Trial; scrollRef: Rea
   const steps = useMemo(() => tr.steps ?? [], [tr.steps]);
   const toolCalls = steps.filter((s) => s.bash_cmd).length;
   const failed = steps.filter((s) => s.bash_cmd && s.exit_code !== 0).length;
-  const repeated = Math.max(0, toolCalls - tr.unique_probes);
+  let repeated = 0;
+  let prevCmd = "";
+  for (const s of steps) {
+    if (!s.bash_cmd) continue;
+    if (prevCmd && s.bash_cmd === prevCmd) repeated++;
+    prevCmd = s.bash_cmd;
+  }
   const noCmd = steps.filter((s, i) => !s.bash_cmd && i !== steps.length - 1).length;
   const [filter, setFilter] = useState<StepFilter>("all");
 
@@ -124,8 +130,8 @@ function TrajectoryBody({ trial: tr, scrollRef }: { trial: Trial; scrollRef: Rea
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-        <Field label={t("col.reward")} hint={t("hint.reward")}><Reward value={tr.reward} /></Field>
+      <div className={cn("grid grid-cols-2 gap-2", tr.is_eval ? "sm:grid-cols-4" : "sm:grid-cols-5")}>
+        {!tr.is_eval ? <Field label={t("col.reward")} hint={t("hint.reward")}><Reward value={tr.reward} /></Field> : null}
         <Field label={t("col.holdout")} hint={t("hint.holdout")}>{pct(tr.frac)}</Field>
         <Field label={t("traj.toolCalls")} hint={t("traj.toolCallsHint")}>
           {toolCalls}

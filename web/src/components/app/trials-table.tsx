@@ -102,7 +102,7 @@ export function TrialsTable({ trials, compact, empty, sorting }: { trials: Trial
               <TableCell className="text-right tabular-nums">{r.turns}</TableCell>
               {!compact && <TableCell className="text-right tabular-nums">{r.unique_probes}</TableCell>}
               {!compact && <TableCell className="text-right tabular-nums">{pct(r.frac)}</TableCell>}
-              <TableCell className="text-right"><Reward value={r.reward} /></TableCell>
+              <TableCell className="text-right">{r.is_eval ? <span className="text-muted-foreground">—</span> : <Reward value={r.reward} />}</TableCell>
               <TableCell><OutcomeBadge trial={r} /></TableCell>
               <TableCell className="text-right tabular-nums text-muted-foreground">{duration(r.wall_s)}</TableCell>
               <TableCell className="w-6 pr-0 text-muted-foreground/0 transition-colors group-hover:text-muted-foreground">
