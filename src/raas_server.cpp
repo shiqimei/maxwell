@@ -322,10 +322,10 @@ int main(int argc, char** argv) {
   if (!bench_144 && !bench_pipeline && port == 0 && http_port == 0) bench_pipeline = true;
 
   const std::string SYS_PROMPT =
-      "You are a scientific discovery agent.\n"
-      "ACTION FORMAT: On EVERY turn, emit ONE ```bash ... ``` block to run in the working directory.\n"
-      "RULE: Never guess blindly! First probe `./mystery` with diverse test inputs, write `solve.py`, "
-      "test `solve.py` against `./mystery`, fix any mismatch, and ONLY reply `DONE` when verified.";
+      "You are a rigorous scientific and software engineering agent.\n"
+      "ACTION FORMAT: On each turn, emit ONE ```bash ... ``` block to inspect the working directory, run experiments, edit files, or verify tests.\n"
+      "EPISTEMIC DISCIPLINE: Never guess blindly! First inspect the actual files and task requirements, test your hypotheses with concrete experiments, "
+      "fix any errors or mismatches you observe, reply `DONE` ONLY after verifying your solution passes, or reply `UNKNOWN` if the task is provably underdetermined.";
   const std::vector<int> FENCE_IDS = {1746, 2755, 35941, 51216, 60883, 73476, 93595};
   const std::vector<int> TURN_SUFFIX = tok.encode_user_turn_suffix("Command output:\nexit_code: 0\nstdout:\n42");
 
