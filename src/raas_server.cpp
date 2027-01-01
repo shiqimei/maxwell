@@ -44,6 +44,29 @@ static std::vector<int> load_prompt_ids(const std::string& path) {
   return ids;
 }
 
+static std::string url_decode(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  for (size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '%' && i + 2 < in.size()) {
+      auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+      };
+      int hi = hex(in[i + 1]), lo = hex(in[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(in[i] == '+' ? ' ' : in[i]);
+  }
+  return out;
+}
+
 static std::string b64_decode(const std::string& in) {
   static const int T[256] = {
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -525,7 +548,7 @@ int main(int argc, char** argv) {
       }
       if (path == "/api/trials") return {"application/json", recorder.trials_json(200)};
       if (path.rfind("/api/trials/", 0) == 0) {
-        std::string tid = path.substr(12);
+        std::string tid = url_decode(path.substr(12));
         return {"application/json", recorder.trial_trajectory_json(tid)};
       }
       return {"application/json", ""};
