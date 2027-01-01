@@ -2921,38 +2921,51 @@ struct RLWorker {
   }
 
   // Frontier-Lab Off-Policy Clipped Importance-Weighted RLOO + Real Frozen-Base KL (LoRA=0) + Policy Entropy!
+  // Supports exact multi-turn token-level assistant_mask (1 = assistant token, 0 = prompt / <tool_response>)
+  // so sandbox stdout/stderr NEVER contaminates policy gradients!
   RlooMetrics step_rloo_batch(
       const std::vector<std::vector<int>>& seqs,
       const std::vector<int>& plens,
       const std::vector<float>& advs,
       float lr,
-      float kl_beta = -1.0f) {
+      float kl_beta = -1.0f,
+      const std::vector<std::vector<uint8_t>>& masks = {}) {
     if (kl_beta < 0.0f) kl_beta = rloo_kl_beta;
     const int K = static_cast<int>(seqs.size());
     int max_L = 0;
     for (const auto& s : seqs) max_L = std::max(max_L, static_cast<int>(s.size()) - 1);
     std::vector<int> flat_inp(K * max_L, PAD_ID);
     std::vector<int> sls(K), eff_plens(K);
-    std::vector<mx::array> tgts;
-    tgts.reserve(K);
     for (int k = 0; k < K; ++k) {
       int sl = static_cast<int>(seqs[k].size()) - 1;
       int pl = std::min(plens[k], sl - 1);
       sls[k] = sl;
       eff_plens[k] = pl;
       std::copy(seqs[k].begin(), seqs[k].begin() + sl, flat_inp.begin() + k * max_L);
-      tgts.push_back(mx::array(seqs[k].data() + pl + 1, {sl - pl}, mx::int32));
     }
     mx::array xp_all = run_prefix_batched(mx::array(flat_inp.data(), {K, max_L}, mx::int32));
     mx::eval(xp_all);
 
     // Build flat assistant-token gather indices for batched L34..41 tail (4x fewer weight reads!)
+    // Strict multi-turn assistant_mask: include ONLY target positions where mask[pos + 1] == 1!
     std::vector<int> asst_idx_v, asst_tgt_v, offs(K + 1, 0);
     for (int k = 0; k < K; ++k) {
       int sl = sls[k], pl = eff_plens[k];
-      for (int pos = pl; pos < sl; ++pos) {
-        asst_idx_v.push_back(k * max_L + pos);
-        asst_tgt_v.push_back(seqs[k][pos + 1]);
+      size_t start_sz = asst_idx_v.size();
+      bool has_mask = (static_cast<size_t>(k) < masks.size() && masks[k].size() == seqs[k].size());
+      if (has_mask) {
+        for (int pos = 0; pos < sl; ++pos) {
+          if (masks[k][pos + 1] != 0) {
+            asst_idx_v.push_back(k * max_L + pos);
+            asst_tgt_v.push_back(seqs[k][pos + 1]);
+          }
+        }
+      }
+      if (asst_idx_v.size() == start_sz) {
+        for (int pos = pl; pos < sl; ++pos) {
+          asst_idx_v.push_back(k * max_L + pos);
+          asst_tgt_v.push_back(seqs[k][pos + 1]);
+        }
       }
       offs[k + 1] = static_cast<int>(asst_idx_v.size());
     }
@@ -3255,7 +3268,7 @@ int main(int argc, char** argv) {
       std::cin >> b;
       worker.rloo_kl_beta = std::clamp(b, 0.0f, 0.5f);
       std::cout << "OK\n" << std::flush;
-    } else if (cmd == "RLOO_BATCH") {
+    } else if (cmd == "RLOO_BATCH" || cmd == "RLOO_BATCH_MASK") {
       int K;
       float lr;
       std::cin >> K >> lr;
@@ -3266,7 +3279,16 @@ int main(int argc, char** argv) {
       std::getline(std::cin, dummy);
       std::vector<std::vector<int>> seqs(K);
       for (int k = 0; k < K; ++k) seqs[k] = read_int_line();
-      auto m = worker.step_rloo_batch(seqs, plens, advs, lr);
+      std::vector<std::vector<uint8_t>> masks;
+      if (cmd == "RLOO_BATCH_MASK") {
+        masks.resize(K);
+        for (int k = 0; k < K; ++k) {
+          auto ml = read_int_line();
+          masks[k].reserve(ml.size());
+          for (int v : ml) masks[k].push_back(v ? 1 : 0);
+        }
+      }
+      auto m = worker.step_rloo_batch(seqs, plens, advs, lr, -1.0f, masks);
       std::cout << "OK " << std::fixed << std::setprecision(5) << m.loss << ' '
                 << m.kl_base << ' ' << m.entropy << ' ' << m.clip_frac << "\n" << std::flush;
     } else if (cmd == "MERGE") {

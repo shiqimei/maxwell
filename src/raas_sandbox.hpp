@@ -59,6 +59,44 @@ inline bool extract_bash_block(const std::string& text, std::string& out_cmd) {
   return false;
 }
 
+// Strip <think>...</think> reasoning block so examples inside thoughts are NEVER executed as tool calls!
+inline std::string strip_think_block(const std::string& text) {
+  size_t e = text.rfind("</think>");
+  if (e != std::string::npos) return text.substr(e + 8);
+  return text;
+}
+
+// Extract native MiniCPM5 <function name="bash"><param name="command">...</param></function> (incl. CDATA)
+// with fallback to ```bash ... ``` outside <think>...</think>!
+inline bool extract_tool_or_bash(const std::string& text, std::string& out_cmd) {
+  std::string vis = strip_think_block(text);
+  size_t fn = vis.find("<function");
+  if (fn != std::string::npos) {
+    size_t fn_end = vis.find("</function>", fn);
+    std::string block = (fn_end != std::string::npos) ? vis.substr(fn, fn_end - fn) : vis.substr(fn);
+    size_t p_open = block.find("<param");
+    if (p_open != std::string::npos) {
+      size_t gt = block.find('>', p_open);
+      size_t p_close = block.find("</param>", gt != std::string::npos ? gt : p_open);
+      if (gt != std::string::npos) {
+        std::string val = (p_close != std::string::npos) ? block.substr(gt + 1, p_close - (gt + 1)) : block.substr(gt + 1);
+        size_t cd = val.find("<![CDATA[");
+        if (cd != std::string::npos) {
+          size_t cde = val.find("]]>", cd + 9);
+          val = (cde != std::string::npos) ? val.substr(cd + 9, cde - (cd + 9)) : val.substr(cd + 9);
+        }
+        size_t a = val.find_first_not_of(" \t\r\n");
+        if (a != std::string::npos) {
+          size_t b = val.find_last_not_of(" \t\r\n");
+          out_cmd = val.substr(a, b - a + 1);
+          return !out_cmd.empty();
+        }
+      }
+    }
+  }
+  return extract_bash_block(vis, out_cmd);
+}
+
 // Fast pure C++20 command safety & anti-cheat guard (zero regex).
 inline bool is_forbidden_cmd(const std::string& cmd, std::string& reason) {
   static const char* kDanger[] = {"rm -rf /", "sudo ", "mkfs", "dd if=", "shutdown", "reboot", ":(){ :|:& };:", "find /", "find ~"};

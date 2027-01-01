@@ -96,24 +96,38 @@ class BpeTokenizer {
     return raw;
   }
 
-  // Exact MiniCPM5-2B chat template (enable_thinking=false); omits system block entirely when sys_prompt is empty!
-  std::vector<int> apply_chat_template(const std::string& sys_prompt, const std::string& user_prompt) const {
-    if (sys_prompt.empty()) return apply_user_only_template(user_prompt);
+  // Exact MiniCPM5-2B chat template (supports enable_thinking=true for Frontier Agentic RL!)
+  std::vector<int> apply_chat_template(const std::string& sys_prompt, const std::string& user_prompt,
+                                       bool enable_thinking = true) const {
+    if (sys_prompt.empty()) return apply_user_only_template(user_prompt, enable_thinking);
+    std::string tail = enable_thinking ? "<|im_start|>assistant\n<think>\n"
+                                       : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     std::string s = "<s><|im_start|>system\n" + sys_prompt +
                     "<|im_end|>\n<|im_start|>user\n" + user_prompt +
-                    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+                    "<|im_end|>\n" + tail;
     return encode(s, /*add_bos=*/false);
   }
 
-  std::vector<int> apply_user_only_template(const std::string& user_prompt) const {
-    std::string s = "<s><|im_start|>user\n" + user_prompt +
-                    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  std::vector<int> apply_user_only_template(const std::string& user_prompt, bool enable_thinking = false) const {
+    std::string tail = enable_thinking ? "<|im_start|>assistant\n<think>\n"
+                                       : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    std::string s = "<s><|im_start|>user\n" + user_prompt + "<|im_end|>\n" + tail;
     return encode(s, /*add_bos=*/false);
   }
 
-  std::vector<int> encode_user_turn_suffix(const std::string& user_content) const {
-    std::string s = "<|im_end|>\n<|im_start|>user\n" + user_content +
-                    "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  std::vector<int> encode_user_turn_suffix(const std::string& user_content, bool enable_thinking = false) const {
+    std::string tail = enable_thinking ? "<|im_start|>assistant\n<think>\n"
+                                       : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    std::string s = "<|im_end|>\n<|im_start|>user\n" + user_content + "<|im_end|>\n" + tail;
+    return encode(s, /*add_bos=*/false);
+  }
+
+  // Exact MiniCPM5-2B native <tool_response> multi-turn continuation (matches chat_template.jinja)
+  std::vector<int> encode_tool_response_suffix(const std::string& tool_output, bool enable_thinking = true) const {
+    std::string tail = enable_thinking ? "<|im_start|>assistant\n<think>\n"
+                                       : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    std::string s = "<|im_end|>\n<|im_start|>user\n<tool_response>\n" + tool_output +
+                    "\n</tool_response><|im_end|>\n" + tail;
     return encode(s, /*add_bos=*/false);
   }
 

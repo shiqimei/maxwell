@@ -290,12 +290,12 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
               t.priority = 0;     // Highest priority!
               t.temp = 0.0f;      // Deterministic greedy Pass@1
               t.max_turns = 200;  // Frontier long-horizon budget (guarded by 3x consecutive Loop Guard!)
-              t.max_new_t1 = 160;
-              t.max_new_tn = 160;
+              t.max_new_t1 = 512;
+              t.max_new_tn = 512;
               t.prompt_text = b64_decode(cols[3]);
               t.system_prompt = sys_prompt;
-              t.tools_json = "[{\"type\":\"function\",\"name\":\"bash\",\"description\":\"Execute a shell command in the working directory\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}]";
-              t.prompt_ids = tok.apply_chat_template(sys_prompt, t.prompt_text);
+              t.tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a bash command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]";
+              t.prompt_ids = tok.apply_chat_template(sys_prompt, t.prompt_text, /*enable_thinking=*/true);
               t.setup_cmd = b64_decode(cols[4]);
               t.grade_cmd = b64_decode(cols[5]);
               etasks.push_back(std::move(t));
@@ -387,19 +387,30 @@ int main(int argc, char** argv) {
   }
   if (!bench_144 && !bench_pipeline && port == 0 && http_port == 0) bench_pipeline = true;
 
-  // Pure Agentic RL: ZERO pre-baked system prompt injected! Behavior is shaped purely by MCS reward.
-  // (External agents like Pi Agent pass their own system prompt & tools verbatim via /v1/responses.)
-  const std::string SYS_PROMPT = "";
+  // Frontier-Lab Agentic RL: Official MiniCPM5-2B <tools> header ONLY (verbatim from chat_template.jinja).
+  // ZERO persona/strategy coaching! Behavior is shaped purely by verifiable MCS RL reward + <think> reasoning.
   const std::string TOOLS_JSON =
-      "[{\"type\":\"function\",\"name\":\"bash\",\"description\":\"Execute a shell command in the working directory\","
-      "\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}]";
-  const std::vector<int> FENCE_IDS = {1746, 2755, 35941, 51216, 60883, 73476, 93595};
-  const std::vector<int> TURN_SUFFIX = tok.encode_user_turn_suffix("Command output:\nexit_code: 0\nstdout:\n42");
+      "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a bash command\","
+      "\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]";
+  const std::string SYS_PROMPT =
+      "# Tools\n\n"
+      "You are provided with function signatures within <tools></tools> XML tags:\n"
+      "<tools>\n"
+      "{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Execute a bash command\", "
+      "\"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}}, \"required\": [\"command\"]}}}\n"
+      "</tools>\n\n"
+      "Tool usage guidelines:\n"
+      "- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n"
+      "- When calling a function, return an XML object within <function ... </function> using:\n"
+      "<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n"
+      "- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>";
+  // Disabled ``` stop-fence so <think>...</think> and CDATA code blocks never truncate early!
+  const std::vector<int> FENCE_IDS = {};
 
   // 1. Boot Jarvis + Mac Mini workers in parallel (pure C++20 std::async, dense_min=64 optimal BF16/Q4 crossover!)
   auto fj = std::async(std::launch::async, [&] {
     auto w = std::make_unique<WorkerRPC>("jarvis", worker_bin, model_jarvis, "true-hybrid-q4", "", 64, medusa_jarvis);
-    w->set_stop_fence(FENCE_IDS);
+    if (!FENCE_IDS.empty()) w->set_stop_fence(FENCE_IDS);
     return w;
   });
   std::future<std::unique_ptr<WorkerRPC>> fm;
@@ -407,7 +418,7 @@ int main(int argc, char** argv) {
     fm = std::async(std::launch::async, [&] {
       try {
         auto w = std::make_unique<WorkerRPC>("mini", worker_bin, model_mini, "true-hybrid-q4", peer_host, 64, "");
-        w->set_stop_fence(FENCE_IDS);
+        if (!FENCE_IDS.empty()) w->set_stop_fence(FENCE_IDS);
         return w;
       } catch (const std::exception& e) {
         std::cerr << "  [RaaS-C++20] Mini peer unavailable (" << e.what() << "); running single-node Jarvis.\n";
@@ -739,8 +750,8 @@ int main(int argc, char** argv) {
               t.priority = (f + 1) * 10;
               t.temp = temps[k];
               t.max_turns = 200;
-              t.max_new_t1 = 96;
-              t.max_new_tn = 128;
+              t.max_new_t1 = 512;
+              t.max_new_tn = 512;
               t.prompt_ids = gp;
               t.system_prompt = SYS_PROMPT;
               t.tools_json = TOOLS_JSON;
@@ -841,8 +852,8 @@ int main(int argc, char** argv) {
           t.priority = (f + 1) * 10;
           t.temp = temps[k];
           t.max_turns = 6;
-          t.max_new_t1 = 96;
-          t.max_new_tn = 128;
+          t.max_new_t1 = 256;
+          t.max_new_tn = 256;
           t.prompt_ids = gp;
           t.prompt_text = user_p;
           t.setup_cmd = families[f].setup_cmd;
@@ -912,8 +923,8 @@ int main(int argc, char** argv) {
           t.priority = r * 10;
           t.temp = temps[k];
           t.max_turns = 6;
-          t.max_new_t1 = 96;
-          t.max_new_tn = 128;
+          t.max_new_t1 = 256;
+          t.max_new_tn = 256;
           t.prompt_ids = gp;
           t.setup_cmd = "printf '#!/bin/sh\\necho 42\\n' > mystery && chmod +x mystery";
           t.grade_cmd = "echo 1.0";

@@ -369,14 +369,25 @@ class WorkerRPC {
   }
 
   RlooStepOut step_rloo_batch(const std::vector<std::vector<int>>& seqs, const std::vector<int>& plens,
-                              const std::vector<float>& advs, float lr = 1.2e-5f) {
+                              const std::vector<float>& advs, float lr = 1.2e-5f,
+                              const std::vector<std::vector<uint8_t>>& masks = {}) {
     std::lock_guard<std::mutex> lk(gpu_mu);
-    std::fprintf(to_child_, "RLOO_BATCH %zu %.7f", seqs.size(), lr);
+    const bool use_mask = (!masks.empty() && masks.size() == seqs.size());
+    std::fprintf(to_child_, "%s %zu %.7f", use_mask ? "RLOO_BATCH_MASK" : "RLOO_BATCH", seqs.size(), lr);
     for (size_t i = 0; i < seqs.size(); ++i) {
       std::fprintf(to_child_, " %.5f %d", advs[i], plens[i]);
     }
     std::fputc('\n', to_child_);
     for (const auto& s : seqs) write_int_line(s);
+    if (use_mask) {
+      for (const auto& m : masks) {
+        for (size_t i = 0; i < m.size(); ++i) {
+          if (i) std::fputc(' ', to_child_);
+          std::fputc(m[i] ? '1' : '0', to_child_);
+        }
+        std::fputc('\n', to_child_);
+      }
+    }
     std::fflush(to_child_);
     std::string line;
     if (!read_line(line) || line.rfind("OK ", 0) != 0) throw std::runtime_error("RLOO_BATCH failed: " + line);
@@ -507,6 +518,7 @@ class RolloutNode {
     std::vector<int> pending_delta;
     std::vector<int> unfed_tail;
     std::vector<int> full_ids;
+    std::vector<uint8_t> asst_mask;  // 1 = assistant-generated token, 0 = prompt / <tool_response>
     int prompt_len = 0;
     std::future<ExecResult> bash_fut;
     bool probed = false;
@@ -547,6 +559,7 @@ class RolloutNode {
     res.node_name = rpc.name;
     res.wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - sl.t_start).count();
     res.full_token_ids = std::move(sl.full_ids);
+    res.asst_mask = std::move(sl.asst_mask);
     res.prompt_len = sl.prompt_len;
     res.probed = sl.probed;
     res.pivoted = sl.pivoted;
@@ -616,33 +629,24 @@ class RolloutNode {
       auto& sl = it->second;
       gen_toks.fetch_add(ev.toks.size(), std::memory_order_relaxed);
       sl.full_ids.insert(sl.full_ids.end(), ev.toks.begin(), ev.toks.end());
+      sl.asst_mask.insert(sl.asst_mask.end(), ev.toks.size(), 1);  // Assistant tokens -> train on these!
       sl.unfed_tail.clear();
       if (ev.fed < static_cast<int>(ev.toks.size())) {
         sl.unfed_tail.assign(ev.toks.begin() + ev.fed, ev.toks.end());
       }
-      // Real multi-turn text loop: decode model output -> extract ```bash``` -> execute in POSIX Sandbox!
-      std::string reply = tok_.decode(ev.toks, /*skip_special=*/true);
+      // Frontier-Lab multi-turn loop: decode (keep special tags </think>, <function, <param!) -> parse native bash tool
+      std::string reply = tok_.decode(ev.toks, /*skip_special=*/false);
       std::string cmd;
-      if (!extract_bash_block(reply, cmd)) {
+      if (!extract_tool_or_bash(reply, cmd)) {
+        // Natural termination: no tool call emitted -> agent voluntarily finishes (ZERO artificial nagging!)
         TrajectoryStep st;
         st.turn = sl.turn;
         st.assistant_text = reply;
         sl.steps.push_back(std::move(st));
-        bool said_done = has_done_word(reply);
-        bool said_unk = has_unknown_word(reply);
-        if (said_done || said_unk || sl.turn >= sl.task.max_turns) {
-          sl.said_done = said_done;
-          sl.said_unknown = (!said_done && said_unk);
-          sl.state = State::DONE;
-          return;
-        }
-        sl.turn++;
-        auto suf = tok_.encode_user_turn_suffix(
-            "Continue using the bash tool if more work is needed, or reply DONE when finished.");
-        sl.pending_delta = sl.unfed_tail;
-        sl.pending_delta.insert(sl.pending_delta.end(), suf.begin(), suf.end());
-        sl.full_ids.insert(sl.full_ids.end(), suf.begin(), suf.end());
-        sl.state = State::READY_PREFILL;
+        std::string vis = strip_think_block(reply);
+        sl.said_unknown = has_unknown_word(vis);
+        sl.said_done = !sl.said_unknown;
+        sl.state = State::DONE;
         return;
       }
       sl.total_cmds++;
@@ -671,8 +675,9 @@ class RolloutNode {
       }
       if (sl.saw_err && is_new_cmd && cmd != sl.prev_cmd) sl.pivoted = true;
       sl.prev_cmd = cmd;
-      // Context safety ceiling for raw internal SlotPool rollouts (long-horizon compaction is delegated to Pi Agent!)
-      if (sl.full_ids.size() >= 3840) {
+      // Context safety ceiling (MiniCPM5-2B supports 131K context; cap per-slot KV for unified memory safety)
+      const size_t ctx_cap = rpc.ssh_host.empty() ? 16384 : 8192;
+      if (sl.full_ids.size() >= ctx_cap) {
         sl.state = State::DONE;
         return;
       }
@@ -739,10 +744,11 @@ class RolloutNode {
                 sl.state = State::DONE;
               } else {
                 sl.turn++;
-                auto suf = tok_.encode_user_turn_suffix(out);
+                auto suf = tok_.encode_tool_response_suffix(out, /*enable_thinking=*/true);
                 sl.pending_delta = sl.unfed_tail;
                 sl.pending_delta.insert(sl.pending_delta.end(), suf.begin(), suf.end());
                 sl.full_ids.insert(sl.full_ids.end(), suf.begin(), suf.end());
+                sl.asst_mask.insert(sl.asst_mask.end(), suf.size(), 0);  // <tool_response> tokens -> NEVER train on these!
                 sl.state = State::READY_PREFILL;
               }
             }
@@ -785,6 +791,7 @@ class RolloutNode {
           sc.prompt_len = static_cast<int>(t.prompt_ids.size());
           sc.pending_delta = t.prompt_ids;
           sc.full_ids = t.prompt_ids;
+          sc.asst_mask.assign(t.prompt_ids.size(), 0);  // Prompt tokens -> mask = 0
           sc.task = std::move(t);
           sc.state = State::READY_PREFILL;
           slots[sid] = std::move(sc);
@@ -906,6 +913,7 @@ class TrainerService {
 
     struct Sample {
       std::vector<int> ids;
+      std::vector<uint8_t> mask;
       int plen = 1;
       float adv = 0.0f;
     };
@@ -946,9 +954,15 @@ class TrainerService {
         float raw_adv = sd > 1e-4f ? (grp[j].reward - loo) / (sd + 1e-4f) : 0.25f;
         float adv = std::clamp(raw_adv * off_policy_damp, -1.2f, 1.2f);
         Sample sp;
-        size_t lim = std::min<size_t>(grp[j].full_token_ids.size(), 512);
+        size_t lim = std::min<size_t>(grp[j].full_token_ids.size(), 2048);
         sp.ids.assign(grp[j].full_token_ids.begin(), grp[j].full_token_ids.begin() + lim);
         sp.plen = std::clamp(grp[j].prompt_len, 1, static_cast<int>(sp.ids.size()) - 2);
+        if (grp[j].asst_mask.size() >= lim) {
+          sp.mask.assign(grp[j].asst_mask.begin(), grp[j].asst_mask.begin() + lim);
+        } else {
+          sp.mask.assign(lim, 1);
+          for (int p = 0; p < sp.plen && static_cast<size_t>(p) < lim; ++p) sp.mask[p] = 0;
+        }
         sp.adv = adv;
         samples.push_back(std::move(sp));
       }
@@ -964,14 +978,16 @@ class TrainerService {
       for (size_t b0 = 0; b0 < sl.size(); b0 += 4) {
         size_t b1 = std::min(b0 + 4, sl.size());
         std::vector<std::vector<int>> seqs;
+        std::vector<std::vector<uint8_t>> masks;
         std::vector<int> plens;
         std::vector<float> advs;
         for (size_t i = b0; i < b1; ++i) {
           seqs.push_back(sl[i].ids);
+          masks.push_back(sl[i].mask);
           plens.push_back(sl[i].plen);
           advs.push_back(sl[i].adv);
         }
-        ls.push_back(w.step_rloo_batch(seqs, plens, advs, 1.2e-5f));
+        ls.push_back(w.step_rloo_batch(seqs, plens, advs, 1.2e-5f, masks));
       }
       return ls;
     };

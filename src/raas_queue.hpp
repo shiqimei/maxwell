@@ -75,7 +75,8 @@ struct EpisodeResult {
   std::string tools_json;
   std::string prompt_text;
   std::vector<TrajectoryStep> steps;
-  std::vector<int> full_token_ids;  // Full episode token trajectory for ORPO / KL-RLOO
+  std::vector<int> full_token_ids;    // Full episode token trajectory for ORPO / KL-RLOO
+  std::vector<uint8_t> asst_mask;     // Exact token-level mask: 1 = assistant token, 0 = prompt / <tool_response>
   int prompt_len = 0;
 };
 
