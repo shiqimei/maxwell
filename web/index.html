@@ -392,6 +392,22 @@
     <div class="content">
       <!-- 1. PIPELINE VIEW -->
       <section id="view-pipeline">
+        <!-- Live Server Status Strip -->
+        <div class="card" style="margin-bottom:14px;padding:11px 16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;background:var(--surface-muted);">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span class="pill green" id="srv-online">● SERVER ONLINE</span>
+            <span class="mono" style="font-size:12px;" id="srv-addr">http://100.110.208.107:5173</span>
+            <span class="mono muted" style="font-size:11px;" id="srv-model">MiniCPM5-2B</span>
+            <span class="pill" id="srv-workers">Workers 0/0</span>
+            <span class="pill" id="srv-sandbox">sandbox-exec</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;font-family:var(--mono);font-size:11px;color:var(--text-muted);">
+            <span id="srv-uptime">uptime: 0s</span>
+            <span id="srv-rtt">poll: --ms</span>
+            <span id="srv-ts">last sync: --</span>
+          </div>
+        </div>
+
         <div class="kpi-grid">
           <div class="card">
             <div class="kpi-label">Sustained Throughput</div>
@@ -609,8 +625,25 @@
     }
 
     async function fetchPipeline() {
+      const t0 = performance.now();
       try {
         const d = await (await fetch('/api/pipeline')).json();
+        const rtt = Math.round(performance.now() - t0);
+        const srv = d.server || {};
+        document.getElementById('srv-online').textContent = '● SERVER ONLINE';
+        document.getElementById('srv-online').className = 'pill green';
+        document.getElementById('srv-addr').textContent = `http://${srv.host || location.hostname}:${srv.http_port || location.port} (TCP :${srv.tcp_port || '-'})`;
+        document.getElementById('srv-model').textContent = srv.model || 'MiniCPM5-2B';
+        const wh = srv.workers_healthy ?? 0, wt = srv.workers_total ?? 0;
+        document.getElementById('srv-workers').textContent = `Workers ${wh}/${wt} Healthy`;
+        document.getElementById('srv-workers').className = 'pill ' + (wh === wt && wt > 0 ? 'green' : 'amber');
+        document.getElementById('srv-sandbox').textContent = srv.sandbox || 'sandbox-exec';
+        const up = Math.floor(Number(srv.uptime_s || d.elapsed_s || 0));
+        const uh = Math.floor(up / 3600), um = Math.floor((up % 3600) / 60), us = up % 60;
+        document.getElementById('srv-uptime').textContent = `uptime: ${uh > 0 ? uh + 'h ' : ''}${um}m ${us}s`;
+        document.getElementById('srv-rtt').textContent = `poll: ${rtt}ms`;
+        document.getElementById('srv-ts').textContent = `sync: ${new Date().toLocaleTimeString()}`;
+
         const rps = Number(d.rollouts_per_s || 0);
         rpsHistory.push(rps);
         if (rpsHistory.length > 60) rpsHistory.shift();
@@ -659,6 +692,9 @@
         `).join('') : '<div class="empty">No active GPU workers</div>';
       } catch (e) {
         document.getElementById('live-status').textContent = 'Disconnected';
+        document.getElementById('live-dot').className = 'live-dot idle';
+        document.getElementById('srv-online').textContent = '● SERVER OFFLINE';
+        document.getElementById('srv-online').className = 'pill red';
       }
     }
 

@@ -390,6 +390,15 @@ int main(int argc, char** argv) {
         std::ostringstream js;
         js << std::fixed << std::setprecision(3)
            << "{\"status\":\"" << (tq.pending() > 0 || rq.total_episodes() < tq.total_pushed() ? "running" : "idle") << "\""
+           << ",\"server\":{\"online\":true,\"host\":\"100.110.208.107\",\"http_port\":" << http_port
+           << ",\"tcp_port\":" << port
+           << ",\"uptime_s\":" << dt
+           << ",\"model\":\"MiniCPM5-2B (true-hybrid-q4)\""
+           << ",\"sandbox\":\"macOS sandbox-exec Seatbelt + setrlimit\""
+           << ",\"tick_steps\":" << tick_steps
+           << ",\"workers_total\":" << nodes.size()
+           << ",\"workers_healthy\":" << [&]{ int h=0; for(auto* n:nodes) if(n->healthy.load()) h++; return h; }()
+           << ",\"checkpoint_dir\":\"" << store_json_esc(ckpt_dir) << "\"}"
            << ",\"elapsed_s\":" << dt
            << ",\"rollouts_per_s\":" << (dt > 0.01 ? rq.total_episodes() / dt : 0.0)
            << ",\"tok_per_s\":" << (dt > 0.01 ? tot_gtok / dt : 0.0)
