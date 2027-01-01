@@ -311,7 +311,7 @@ const StepItem = memo(function StepItem({ step: s, index, last, prev }: { step: 
       </header>
       <div className="space-y-3 px-4 pb-4 pt-2">
         {repeated ? <Note>{t("traj.repeat")}</Note> : null}
-        {reasoning ? <Reasoning text={reasoning} /> : null}
+        {reasoning ? <Reasoning text={reasoning} muted={!!reply} /> : null}
         {reply ? <Prose text={reply} omitCode={s.bash_cmd} /> : !reasoning ? <p className="text-muted-foreground">{t("traj.empty")}</p> : null}
         {unparsedShell ? <Note>{t("traj.unparsed")}</Note> : null}
         {s.bash_cmd ? (
@@ -363,14 +363,16 @@ function splitAssistant(text: string, cmd?: string): { reasoning: string; reply:
   return { reasoning: reasoning.trim(), reply: reply.trim() };
 }
 
-function Reasoning({ text }: { text: string }) {
+/** The model's thinking is the turn's narration: plain text, greyed only when a separate reply follows it. */
+function Reasoning({ text, muted }: { text: string; muted?: boolean }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const long = text.length > 600 || text.split("\n").length > 8;
   return (
-    <div className="border-l-2 border-border pl-3">
-      <div className="mb-1 text-[11px] text-muted-foreground">{t("traj.reasoning")}</div>
-      <p className={cn("whitespace-pre-wrap break-words text-[12.5px] leading-6 text-muted-foreground", long && !expanded && "line-clamp-6")}>{inlineCode(text)}</p>
+    <div>
+      <p className={cn("whitespace-pre-wrap break-words text-[13px] leading-6", muted ? "text-muted-foreground" : "text-foreground", long && !expanded && "line-clamp-6")}>
+        {inlineCode(text)}
+      </p>
       {long ? (
         <button type="button" className="mt-1 text-[11px] text-muted-foreground hover:text-foreground" onClick={() => setExpanded((e) => !e)}>
           {expanded ? t("traj.showLess") : t("traj.showMore")}
