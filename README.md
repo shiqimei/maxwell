@@ -38,6 +38,22 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v22`** | [Compact ORPO tail](#compact-orpo-tail) | `156.1 tok/s` | `711.9 tok/s` | `1,948.4 tok/s` | **`1,775.7 tok/s` Q4** |
 | **`v23`** | [256/128 decode with projection tiles](#two-node-decode-with-projection-tiles) | — | — | **`2,039.2 tok/s`** | — |
 
+## End-to-End Multi-Turn RL Task Latency (`e2e-v0` → `e2e-v5`)
+
+Measured on real 6-turn procedural black-box agentic rollouts (`48` parallel episodes × `6` turns × `max_new=240` + live bash sandbox execution + in-memory C++20 `ORPO`/`RLOO` LoRA updates + `BB-Val` 8-task held-out eval + `CT25` 25-probe OOD audit), tracked in [`benchmarks/e2e_history.jsonl`](benchmarks/e2e_history.jsonl):
+
+| Version | Milestone | `BB-Val` (8 tasks) | **48-Rollout (6 turns)** | Full RL Round (`R1 ORPO`) | Speedup vs `e2e-v0` |
+|---|---|---:|---:|---:|---:|
+| **`e2e-v0`** | Initial C++20 `rl_worker` (`B=48` lockstep, no compaction) | `132.8s` | `467.0s` | `488.0s` | `1.00x` |
+| **`e2e-v1`** | Active-Slot EOS Compaction + Length-Bucketed Batching | `41.0s` | `201.9s` | `202.0s` | `2.31x` |
+| **`e2e-v2`** | Persistent Multi-Turn Delta-KV (`SESS_INIT/STEP/END`) + BF16 | `36.7s` | `94.9s` | `100.7s` | `4.92x` |
+| **`e2e-v3`** | LCP Shared-Prefix KV Fork + 2-Bucket Prefill + Fused QKV-RoPE + GQA-MMA | `37.7s` | `82.9s` | `88.6s` | `5.63x` |
+| **`e2e-v4`** | True Lossless Hybrid (`BF16 B>=12` + `Q4` tail) + `STOP_FENCE` + 2-Node `36+12` | `9.1s` | `46.3s` | `52.0s` | `10.09x` |
+| **`e2e-v5`** | **Left-Dense KV Column Compaction + `dense_min=20` + `SYNC_EVERY=12` + 2-Node `36+12`** | **`5.5s` (`24.1x`)** | **`35.4s` (`R2: 28.2s`)** | **`38.8s` (`12.6x`)** | **`13.19x` (`R2: 16.56x`)** |
+
+- **Zero quality loss**: `CT25` stays lossless at **`15/25 (60.0%)`** across all 3 rounds (`2.35s`), with `SAVE_LORA` → `scp` → `LOAD_LORA` + hot merge syncing `L16..41` LoRA across Jarvis + Mac Mini in **`227–238 ms`**.
+- **Breakdown (`e2e-v5`, R1 / R2)**: `prefill = 9.4s / 9.3s` (~86% of sustained M4 Pro BF16 ceiling), `decode = 22.6s / 15.8s`, `bash = 2.8s / 2.9s`, `train = 3.5s (ORPO) / 16.4s (16 RLOO)`.
+
 ### Two-node decode with projection tiles
 
 The two Macs delivered **2,039.2 tok/s** (9.38 effective TFLOPS) with 256 requests on the Pro and 128 on the Mini. The Mini executes its attention output and MLP down projections in groups of 64 rows. The rest of the model sees the full batch. The default stays at 128/64 for lower latency.

@@ -278,6 +278,44 @@ struct RLWorker {
       mx::eval(sess.v_cache);
     }
 
+    // 1.4 Left-Dense KV Column Compaction: whenever dead pad/post-EOS columns exceed 256,
+    // pack every row's valid KV strictly to [0 .. max_rp) -> cuts SDPA KV traffic by ~2x on T4-T6!
+    if (sess.write_ptr > 512) {
+      int max_rp = 0;
+      for (int b = 0; b < n_act; ++b) max_rp = std::max(max_rp, sess.rope_pos[b]);
+      if (max_rp > 0 && sess.write_ptr > max_rp + 256) {
+        mx::array vm_cur = mx::slice(sess.valid_mask, {0, 0, 0, 0}, {n_act, 1, 1, sess.write_ptr});
+        mx::eval(vm_cur);
+        const bool* vptr = vm_cur.data<bool>();
+        std::vector<int> pack_idx(n_act * max_rp, 0);
+        for (int b = 0; b < n_act; ++b) {
+          int dst = 0;
+          const bool* row = vptr + b * sess.write_ptr;
+          for (int c = 0; c < sess.write_ptr && dst < max_rp; ++c) {
+            if (row[c]) pack_idx[b * max_rp + dst++] = c;
+          }
+        }
+        mx::array p_idx = mx::reshape(mx::array(pack_idx.data(), {n_act, max_rp}, mx::int32), {n_act, 1, max_rp, 1});
+        mx::array rp_arr = mx::reshape(mx::array(sess.rope_pos.data(), {n_act}, mx::int32), {n_act, 1, 1, 1});
+        mx::array c_idx = mx::reshape(mx::arange(0, max_rp, mx::int32), {1, 1, 1, max_rp});
+        mx::array new_vm = mx::less(c_idx, rp_arr);
+        sess.valid_mask = mx::slice_update(
+            mx::zeros({n_act, 1, 1, sess.max_len}, mx::bool_), new_vm, {0, 0, 0, 0}, {n_act, 1, 1, max_rp});
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          mx::array ks = mx::slice(sess.k_cache[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, sess.write_ptr, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array vs = mx::slice(sess.v_cache[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, sess.write_ptr, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array kp = mx::take_along_axis(ks, p_idx, 2);
+          mx::array vp = mx::take_along_axis(vs, p_idx, 2);
+          sess.k_cache[i] = mx::slice_update(sess.k_cache[i], kp, {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, max_rp, mrl::MiniCPM5Engine::HEAD_DIM});
+          sess.v_cache[i] = mx::slice_update(sess.v_cache[i], vp, {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, max_rp, mrl::MiniCPM5Engine::HEAD_DIM});
+        }
+        sess.write_ptr = max_rp;
+        mx::eval(sess.valid_mask);
+        mx::eval(sess.k_cache);
+        mx::eval(sess.v_cache);
+      }
+    }
+
     // 1.5 Automatic Shared-Prefix KV Fork on Turn 1 (turn_start == 0, n_act >= 4):
     // Prefill the exact Longest Common Prefix (e.g. system prompt ~95 tokens) ONCE at B=1 and broadcast KV!
     std::vector<std::vector<int>> work_deltas = deltas;
@@ -559,7 +597,7 @@ struct RLWorker {
     };
     std::vector<EvictedChunk> evicted_chunks;
 
-    constexpr int SYNC_EVERY = 8;
+    constexpr int SYNC_EVERY = 12;
     std::vector<mx::array> pending;
     pending.reserve(SYNC_EVERY);
     int last_pos = prefill_end;
@@ -846,7 +884,7 @@ struct RLWorker {
     }
 
     // Batched decode loop with 8-step async GPU pipelining + Active-Slot Compaction (zero EOS tail waste!)
-    constexpr int SYNC_EVERY = 8;
+    constexpr int SYNC_EVERY = 12;
     std::vector<mx::array> pending;
     pending.reserve(SYNC_EVERY);
     bool has_padding = (*std::max_element(pad_lens.begin(), pad_lens.end()) > 0);
@@ -1094,8 +1132,8 @@ int main(int argc, char** argv) {
     if (a == "--bf16") { quantize_q = false; true_hybrid = false; }
     else if (a == "--q8") { quantize_q = true; true_hybrid = false; q_bits = 8; q_group = 64; dense_min = 64; }
     else if (a == "--q4") { quantize_q = true; true_hybrid = false; q_bits = 4; q_group = 128; dense_min = 64; }
-    else if (a == "--true-hybrid-q8") { quantize_q = true; true_hybrid = true; q_bits = 8; q_group = 64; dense_min = 12; }
-    else if (a == "--true-hybrid-q4") { quantize_q = true; true_hybrid = true; q_bits = 4; q_group = 128; dense_min = 12; }
+    else if (a == "--true-hybrid-q8") { quantize_q = true; true_hybrid = true; q_bits = 8; q_group = 64; dense_min = 20; }
+    else if (a == "--true-hybrid-q4") { quantize_q = true; true_hybrid = true; q_bits = 4; q_group = 128; dense_min = 20; }
     else { model_path = a; }
   }
 
