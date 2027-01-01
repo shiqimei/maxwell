@@ -72,12 +72,15 @@ static std::string make_stats_json(const TaskQueue& tq, const ReplayQueue& rq, c
                                    const std::vector<RolloutNode*>& nodes, int policy_ver, double elapsed_s) {
   std::ostringstream oss;
   oss << std::fixed << std::setprecision(2);
+  uint64_t comp = 0;
+  for (auto* n : nodes) comp += n->episodes_done.load();
+  if (comp < rq.total_episodes()) comp = rq.total_episodes();
   oss << "{\"elapsed_s\":" << elapsed_s
       << ",\"pushed\":" << tq.total_pushed()
       << ",\"popped\":" << tq.total_popped()
       << ",\"pending\":" << tq.pending()
-      << ",\"completed\":" << rq.total_episodes()
-      << ",\"rollouts_per_s\":" << (elapsed_s > 0.01 ? rq.total_episodes() / elapsed_s : 0.0)
+      << ",\"completed\":" << comp
+      << ",\"rollouts_per_s\":" << (elapsed_s > 0.01 ? comp / elapsed_s : 0.0)
       << ",\"policy_ver\":" << policy_ver
       << ",\"sandbox_execs\":" << sb.total_execs()
       << ",\"nodes\":[";
@@ -414,7 +417,9 @@ int main(int argc, char** argv) {
            << ",\"stats\":" << make_stats_json(tq, rq, sb, nodes, trainer.policy_ver, dt) << "}";
         return js.str();
       }
-      uint64_t comp = rq.total_episodes();
+      uint64_t comp = 0;
+      for (auto* n : nodes) comp += n->episodes_done.load();
+      if (comp < rq.total_episodes()) comp = rq.total_episodes();
       std::ostringstream pm;
       pm << "# TYPE maxwell_rollouts_total counter\nmaxwell_rollouts_total " << comp << "\n"
          << "# TYPE maxwell_rollouts_per_sec gauge\nmaxwell_rollouts_per_sec " << (dt > 0.01 ? comp / dt : 0.0) << "\n"
@@ -441,12 +446,13 @@ int main(int argc, char** argv) {
       if (path == "/api/pipeline") {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
         std::lock_guard<std::mutex> lk(nodes_mu);
-        uint64_t tot_gtok = 0;
-        for (auto* n : nodes) tot_gtok += n->gen_toks.load();
+        uint64_t tot_gtok = 0, tot_done = 0;
+        for (auto* n : nodes) { tot_gtok += n->gen_toks.load(); tot_done += n->episodes_done.load(); }
+        if (tot_done < rq.total_episodes()) tot_done = rq.total_episodes();
         auto mcs = recorder.mcs_summary(telemetry.audit_passed.load(), std::max(1, telemetry.audit_total.load()));
         std::ostringstream js;
         js << std::fixed << std::setprecision(3)
-           << "{\"status\":\"" << (tq.pending() > 0 || rq.total_episodes() < tq.total_pushed() ? "running" : "idle") << "\""
+           << "{\"status\":\"" << (tq.pending() > 0 || tot_done < tq.total_pushed() ? "running" : "idle") << "\""
            << ",\"server\":{\"online\":true,\"host\":\"100.110.208.107\",\"http_port\":" << http_port
            << ",\"tcp_port\":" << port
            << ",\"uptime_s\":" << dt
@@ -457,7 +463,7 @@ int main(int argc, char** argv) {
            << ",\"workers_healthy\":" << [&]{ int h=0; for(auto* n:nodes) if(n->healthy.load()) h++; return h; }()
            << ",\"checkpoint_dir\":\"" << store_json_esc(ckpt_dir) << "\"}"
            << ",\"elapsed_s\":" << dt
-           << ",\"rollouts_per_s\":" << (dt > 0.01 ? rq.total_episodes() / dt : 0.0)
+           << ",\"rollouts_per_s\":" << (dt > 0.01 ? tot_done / dt : 0.0)
            << ",\"tok_per_s\":" << (dt > 0.01 ? tot_gtok / dt : 0.0)
            << ",\"gen_toks\":" << tot_gtok
            << ",\"policy_ver\":" << telemetry.policy_ver.load()
@@ -494,7 +500,12 @@ int main(int argc, char** argv) {
       if (path == "/api/jobs") {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
         auto mcs = recorder.mcs_summary(telemetry.audit_passed.load(), std::max(1, telemetry.audit_total.load()));
-        uint64_t comp = rq.total_episodes(), pushed = tq.total_pushed();
+        uint64_t comp = 0, pushed = tq.total_pushed();
+        {
+          std::lock_guard<std::mutex> lk(nodes_mu);
+          for (auto* n : nodes) comp += n->episodes_done.load();
+        }
+        if (comp < rq.total_episodes()) comp = rq.total_episodes();
         std::string st = (pushed > 0 && comp < pushed) ? "running" : (comp > 0 ? "completed" : "idle");
         std::ostringstream js;
         js << std::fixed << std::setprecision(2)

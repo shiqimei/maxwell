@@ -381,7 +381,7 @@
       if (t.underconf) return '<span class="pill amber">UNDERCONF</span>';
       if (!t.is_solvable && t.said_unknown) return '<span class="pill blue">CAL_ABSTAIN</span>';
       if (t.passed) return '<span class="pill green">PASS</span>';
-      return '<span class="pill">EXPLORED</span>';
+      return '<span class="pill">MAX_TURNS</span>';
     }
 
     function drawSparkline() {
