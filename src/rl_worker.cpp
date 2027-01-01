@@ -71,6 +71,34 @@ struct RLWorker {
     return false;
   }
 
+  // Exact degenerate repetition-loop detector (<2 us on CPU):
+  // Stops runaway looping slots immediately (period 1..16 repeated 4x, or period 17..32 repeated 3x).
+  static bool is_repeat_loop(const std::vector<int>& seq) {
+    const int n = static_cast<int>(seq.size());
+    if (n < 16) return false;
+    for (int p = 1; p <= 16; ++p) {
+      if (n < p * 4) continue;
+      bool match = true;
+      for (int k = 1; k < 4 && match; ++k) {
+        for (int j = 0; j < p; ++j) {
+          if (seq[n - 1 - j] != seq[n - 1 - k * p - j]) { match = false; break; }
+        }
+      }
+      if (match) return true;
+    }
+    for (int p = 17; p <= 32; ++p) {
+      if (n < p * 3) continue;
+      bool match = true;
+      for (int k = 1; k < 3 && match; ++k) {
+        for (int j = 0; j < p; ++j) {
+          if (seq[n - 1 - j] != seq[n - 1 - k * p - j]) { match = false; break; }
+        }
+      }
+      if (match) return true;
+    }
+    return false;
+  }
+
   void save_lora(const std::string& path) {
     std::unordered_map<std::string, mx::array> m;
     for (size_t i = 0; i < params.size(); ++i) {
@@ -317,6 +345,156 @@ struct RLWorker {
       }
     }
 
+    // 1.45 Automatic Group-Aware Tree-Prefix KV Fork on Turn 1 (write_ptr == 0):
+    // In K-sample RL (GRPO/RLOO/ORPO), K rollouts share the EXACT same Turn-1 prompt!
+    // Prefill ONLY the U unique prompts (e.g. U=8 instead of B=32 -> 4x faster Turn-1 prefill!)
+    // then gather-broadcast their KV cache + logits0 to all n_act slots in O(1)!
+    if (sess.write_ptr == 0 && n_act >= 4) {
+      std::vector<int> uniq_rep;
+      std::vector<int> group_of(n_act, -1);
+      for (int b = 0; b < n_act; ++b) {
+        for (int u = 0; u < static_cast<int>(uniq_rep.size()); ++u) {
+          if (deltas[b] == deltas[uniq_rep[u]]) { group_of[b] = u; break; }
+        }
+        if (group_of[b] < 0) {
+          group_of[b] = static_cast<int>(uniq_rep.size());
+          uniq_rep.push_back(b);
+        }
+      }
+      const int U = static_cast<int>(uniq_rep.size());
+      if (U < n_act && U * 2 <= n_act) {
+        // Compute LCP across the U unique prompts (shared system prompt ~95 tokens -> B=1!)
+        std::vector<std::vector<int>> u_deltas(U);
+        for (int u = 0; u < U; ++u) u_deltas[u] = deltas[uniq_rep[u]];
+        int lcp = static_cast<int>(u_deltas[0].size());
+        int min_u = lcp;
+        for (int u = 1; u < U; ++u) {
+          int lim = std::min(lcp, static_cast<int>(u_deltas[u].size()));
+          int k = 0;
+          while (k < lim && u_deltas[0][k] == u_deltas[u][k]) ++k;
+          lcp = k;
+          min_u = std::min(min_u, static_cast<int>(u_deltas[u].size()));
+        }
+        lcp = std::min(lcp, min_u - 1);
+
+        int max_u_full = 0;
+        for (const auto& ud : u_deltas) max_u_full = std::max(max_u_full, static_cast<int>(ud.size()));
+        int needed = max_u_full + max_new + 4;
+        if (needed > sess.max_len) {
+          int extra = (needed + 384) - sess.max_len;
+          sess.valid_mask = mx::concatenate({sess.valid_mask, mx::zeros({n_act, 1, 1, extra}, mx::bool_)}, 3);
+          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+            sess.k_cache[i] = mx::concatenate({sess.k_cache[i], mx::zeros({n_act, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+            sess.v_cache[i] = mx::concatenate({sess.v_cache[i], mx::zeros({n_act, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+          }
+          sess.max_len += extra;
+        }
+
+        // Prefill shared LCP once at B=1 (if lcp >= 32)
+        std::vector<mx::array> uk_hist, uv_hist;
+        int pref_start = 0;
+        if (lcp >= 32) {
+          uk_hist.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+          uv_hist.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+          mx::array p_inp = mx::array(u_deltas[0].data(), {1, lcp}, mx::int32);
+          mx::array xp = mx::take(eng.embed_w, p_inp, 0);
+          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+            const auto& L = eng.layers[i];
+            mx::array h = mx::fast::rms_norm(xp, L.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+            mx::array qkv = L.w_qkv.forward(h);
+            mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {1, lcp, mrl::MiniCPM5Engine::Q_DIM}), {1, lcp, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+            mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {1, lcp, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {1, lcp, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+            mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {1, lcp, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {1, lcp, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+            q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+            k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+            uk_hist.push_back(mx::broadcast_to(k, {U, mrl::MiniCPM5Engine::N_KV, lcp, mrl::MiniCPM5Engine::HEAD_DIM}));
+            uv_hist.push_back(mx::broadcast_to(v, {U, mrl::MiniCPM5Engine::N_KV, lcp, mrl::MiniCPM5Engine::HEAD_DIM}));
+            sess.k_cache[i] = mx::slice_update(sess.k_cache[i], mx::broadcast_to(k, {n_act, mrl::MiniCPM5Engine::N_KV, lcp, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, lcp, mrl::MiniCPM5Engine::HEAD_DIM});
+            sess.v_cache[i] = mx::slice_update(sess.v_cache[i], mx::broadcast_to(v, {n_act, mrl::MiniCPM5Engine::N_KV, lcp, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, lcp, mrl::MiniCPM5Engine::HEAD_DIM});
+            mx::array o = eng.sdpa_compat(q, k, v, eng.ATTN_SCALE, std::string("causal"));
+            o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, lcp, mrl::MiniCPM5Engine::Q_DIM});
+            xp = mx::add(xp, L.w_o.forward(o));
+            mx::array h2 = mx::fast::rms_norm(xp, L.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
+            xp = mx::add(xp, L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h2))));
+          }
+          sess.valid_mask = mx::slice_update(sess.valid_mask, mx::ones({n_act, 1, 1, lcp}, mx::bool_), {0, 0, 0, 0}, {n_act, 1, 1, lcp});
+          for (int u = 0; u < U; ++u) u_deltas[u].erase(u_deltas[u].begin(), u_deltas[u].begin() + lcp);
+          pref_start = lcp;
+        }
+
+        // Prefill ONLY the U unique user suffixes (4x fewer tokens!)
+        int max_ud = 0;
+        for (const auto& ud : u_deltas) max_ud = std::max(max_ud, static_cast<int>(ud.size()));
+        int pref_end = pref_start + max_ud;
+        std::vector<int> u_flat(U * max_ud, PAD_ID), u_pad(U, 0), u_rope(U, 0);
+        for (int u = 0; u < U; ++u) {
+          int dl = static_cast<int>(u_deltas[u].size());
+          u_pad[u] = max_ud - dl;
+          u_rope[u] = pref_start - u_pad[u];
+          std::copy(u_deltas[u].begin(), u_deltas[u].end(), u_flat.begin() + u * max_ud + u_pad[u]);
+        }
+        mx::array u_inp = mx::array(u_flat.data(), {U, max_ud}, mx::int32);
+        mx::array u_pad_arr = mx::reshape(mx::array(u_pad.data(), {U}, mx::int32), {U, 1, 1, 1});
+        mx::array u_rope_off = mx::array(u_rope.data(), {U}, mx::int32);
+        mx::array q_i = mx::reshape(mx::arange(0, max_ud, mx::int32), {1, 1, max_ud, 1});
+        mx::array k_i = mx::reshape(mx::arange(0, max_ud, mx::int32), {1, 1, 1, max_ud});
+        mx::array u_dvalid = mx::greater_equal(k_i, u_pad_arr);
+        mx::array u_dok = mx::logical_or(
+            mx::logical_and(mx::less_equal(k_i, q_i), mx::greater_equal(k_i, u_pad_arr)),
+            mx::logical_and(mx::less(q_i, u_pad_arr), mx::equal(k_i, q_i)));
+        mx::array u_pmask = pref_start > 0 ? mx::concatenate({mx::ones({U, 1, max_ud, pref_start}, mx::bool_), u_dok}, 3) : u_dok;
+        mx::array g_idx = mx::array(group_of.data(), {n_act}, mx::int32);
+
+        mx::array xu = mx::take(eng.embed_w, u_inp, 0);
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          const auto& L = eng.layers[i];
+          mx::array h = mx::fast::rms_norm(xu, L.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+          mx::array qkv = L.w_qkv.forward(h);
+          mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {U, max_ud, mrl::MiniCPM5Engine::Q_DIM}), {U, max_ud, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {U, max_ud, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {U, max_ud, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {U, max_ud, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {U, max_ud, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, u_rope_off);
+          k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, u_rope_off);
+          // Fork U -> n_act via O(1) gather into sess.k_cache/v_cache!
+          sess.k_cache[i] = mx::slice_update(sess.k_cache[i], mx::take(k, g_idx, 0), {0, 0, pref_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, pref_end, mrl::MiniCPM5Engine::HEAD_DIM});
+          sess.v_cache[i] = mx::slice_update(sess.v_cache[i], mx::take(v, g_idx, 0), {0, 0, pref_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, pref_end, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array k_att = pref_start > 0 ? mx::concatenate({uk_hist[i], k}, 2) : k;
+          mx::array v_att = pref_start > 0 ? mx::concatenate({uv_hist[i], v}, 2) : v;
+          mx::array o = eng.sdpa_compat(q, k_att, v_att, eng.ATTN_SCALE, "", true, u_pmask);
+          o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {U, max_ud, mrl::MiniCPM5Engine::Q_DIM});
+          xu = mx::add(xu, L.w_o.forward(o));
+          mx::array h2 = mx::fast::rms_norm(xu, L.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
+          xu = mx::add(xu, L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h2))));
+        }
+        sess.valid_mask = mx::slice_update(sess.valid_mask, mx::take(u_dvalid, g_idx, 0), {0, 0, 0, pref_start}, {n_act, 1, 1, pref_end});
+        mx::array hl = mx::fast::rms_norm(mx::slice(xu, {0, max_ud - 1, 0}, {U, max_ud, mrl::MiniCPM5Engine::D_MODEL}), eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS);
+        mx::array u_logits0 = mx::squeeze(eng.lm_head.forward(hl), 1);
+        mx::array logits0 = mx::take(u_logits0, g_idx, 0);
+
+        for (int b = 0; b < n_act; ++b) sess.rope_pos[b] = static_cast<int>(deltas[b].size());
+        sess.write_ptr = pref_end;
+
+        // Jump directly to sampling + decode loop using forked logits0 & prefill_end = pref_end!
+        std::vector<float> inv_t(n_act);
+        for (int b = 0; b < n_act; ++b) inv_t[b] = (temps[b] <= 1e-5f) ? 0.0f : (1.0f / temps[b]);
+        const bool all_greedy = std::all_of(inv_t.begin(), inv_t.end(), [](float t) { return t == 0; });
+        mx::array inv_temps = mx::array(inv_t.data(), {n_act}, mx::float32);
+        auto sample_tok = [&](const mx::array& lg, int cur_b) -> mx::array {
+          mx::array greedy = mx::astype(mx::argmax(lg, -1), mx::int32);
+          if (all_greedy) return greedy;
+          mx::array scaled = mx::multiply(mx::astype(lg, mx::float32), mx::reshape(inv_temps, {cur_b, 1}));
+          mx::array samp = mx::astype(mx::random::categorical(scaled), mx::int32);
+          return mx::where(mx::greater(inv_temps, mx::array(0.0f)), samp, greedy);
+        };
+        mx::array cur_tok = sample_tok(logits0, n_act);
+        mx::eval(cur_tok);
+        mx::eval(sess.k_cache);
+        mx::eval(sess.v_cache);
+        res.prefill_ms = mrl::elapsed_s(t0) * 1000.0;
+        return run_sess_decode(res, cur_tok, inv_temps, all_greedy, n_act, pref_end, max_new);
+      }
+    }
+
     // 1.5 Automatic Shared-Prefix KV Fork on Turn 1 (turn_start == 0, n_act >= 4):
     // Prefill the exact Longest Common Prefix (e.g. system prompt ~95 tokens) ONCE at B=1 and broadcast KV!
     std::vector<std::vector<int>> work_deltas = deltas;
@@ -551,8 +729,20 @@ struct RLWorker {
     mx::eval(sess.k_cache);
     mx::eval(sess.v_cache);
     res.prefill_ms = mrl::elapsed_s(t0) * 1000.0;
+    return run_sess_decode(res, cur_tok, inv_temps, all_greedy, n_act, prefill_end, max_new);
+  }
 
-    // 3. Batched Decode with 8-step async pipelining + Active-Slot Compaction + Tool-Fence Stop + exact KV preservation!
+  SessStepResult run_sess_decode(
+      SessStepResult& res, mx::array cur_tok, mx::array inv_temps, bool all_greedy,
+      int n_act, int prefill_end, int max_new) {
+    auto sample_tok = [&](const mx::array& lg, int cur_b) -> mx::array {
+      mx::array greedy = mx::astype(mx::argmax(lg, -1), mx::int32);
+      if (all_greedy) return greedy;
+      mx::array scaled = mx::multiply(mx::astype(lg, mx::float32), mx::reshape(inv_temps, {cur_b, 1}));
+      mx::array samp = mx::astype(mx::random::categorical(scaled), mx::int32);
+      return mx::where(mx::greater(inv_temps, mx::array(0.0f)), samp, greedy);
+    };
+    // 3. Batched Decode with async_eval pipelining + Active-Slot Compaction + Tool-Fence & Repeat-Loop Stop!
     auto t1 = mrl::Clock::now();
     std::vector<bool> done(n_act, false);
     std::vector<int> fence_cnt(n_act, 0);
@@ -669,7 +859,9 @@ struct RLWorker {
                 done[orig] = true;
               } else {
                 res.outs[orig].push_back(ptr[b]);
-                if (is_fence_tok(ptr[b]) && ++fence_cnt[orig] >= 2) done[orig] = true;
+                if ((is_fence_tok(ptr[b]) && ++fence_cnt[orig] >= 2) || is_repeat_loop(res.outs[orig])) {
+                  done[orig] = true;
+                }
               }
             }
           }
