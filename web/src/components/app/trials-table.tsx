@@ -55,20 +55,22 @@ export function TrialsTable({ trials, compact, empty, sorting }: { trials: Trial
     );
 
   return (
-    <Table>
+    // Fixed layout + explicit widths: columns don't shift when the page's content changes (tab/filter/page switch).
+    <Table className={cn("table-fixed", !compact && "min-w-[1040px]")}>
       <TableHeader>
         <TableRow className="hover:bg-transparent">
           {head("ts", t("col.when"), "w-24")}
           <TableHead>{t("col.trial")}</TableHead>
-          {head("dataset", t("col.dataset"))}
-          {!compact && <TableHead>{t("col.node")}</TableHead>}
-          {!compact && <TableHead>{t("col.policy")}</TableHead>}
-          {head("turns", t("col.turns"), "text-right", t("hint.turns"))}
-          {!compact && <HintHead hint={t("hint.probes")} className="text-right">{t("col.probes")}</HintHead>}
-          {!compact && head("frac", t("col.holdout"), "text-right", t("hint.holdout"))}
-          {head("reward", t("col.reward"), "text-right", t("hint.reward"))}
-          <HintHead hint={t("hint.outcome")}>{t("col.outcome")}</HintHead>
-          {head("wall", t("col.duration"), "text-right")}
+          <HintHead hint={t("hint.lane")} className="w-16">{t("col.type")}</HintHead>
+          {head("dataset", t("col.dataset"), "w-36")}
+          {!compact && <TableHead className="w-16">{t("col.node")}</TableHead>}
+          {!compact && <TableHead className="w-14">{t("col.policy")}</TableHead>}
+          {head("turns", t("col.turns"), "w-14 text-right", t("hint.turns"))}
+          {!compact && <HintHead hint={t("hint.probes")} className="w-14 text-right">{t("col.probes")}</HintHead>}
+          {!compact && head("frac", t("col.holdout"), "w-[72px] text-right", t("hint.holdout"))}
+          {head("reward", t("col.reward"), "w-[72px] text-right", t("hint.reward"))}
+          <HintHead hint={t("hint.outcome")} className="w-28">{t("col.outcome")}</HintHead>
+          {head("wall", t("col.duration"), "w-[72px] text-right")}
           <TableHead className="w-6" />
         </TableRow>
       </TableHeader>
@@ -78,7 +80,7 @@ export function TrialsTable({ trials, compact, empty, sorting }: { trials: Trial
           return (
             <TableRow key={r.trial_id} className="group cursor-pointer" onClick={() => open(r.trial_id, ids)}>
               <TableCell className="whitespace-nowrap text-muted-foreground" title={absoluteTime(r.ts_ms)}>{relativeTime(r.ts_ms, lang, now)}</TableCell>
-              <TableCell className="max-w-[300px]">
+              <TableCell>
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className={cn("truncate font-medium", noTranscript && "font-normal text-muted-foreground")} title={r.trial_id}>{r.trial_id}</span>
                   {noTranscript ? (
@@ -91,7 +93,10 @@ export function TrialsTable({ trials, compact, empty, sorting }: { trials: Trial
                   ) : null}
                 </div>
               </TableCell>
-              <TableCell className="whitespace-nowrap text-muted-foreground">{r.dataset}</TableCell>
+              <TableCell>
+                <Badge variant="outline" className={cn("whitespace-nowrap", r.is_eval && tone.info)}>{t(r.is_eval ? "lane.eval" : "lane.train")}</Badge>
+              </TableCell>
+              <TableCell className="truncate text-muted-foreground" title={r.dataset}>{r.dataset}</TableCell>
               {!compact && <TableCell className="text-muted-foreground">{r.node}</TableCell>}
               {!compact && <TableCell className="text-muted-foreground">v{r.policy_ver}</TableCell>}
               <TableCell className="text-right tabular-nums">{r.turns}</TableCell>

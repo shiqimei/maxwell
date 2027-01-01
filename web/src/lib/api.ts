@@ -1,5 +1,5 @@
 // Typed client for the C++ `maxwell` REST API (proxied by Vite under /api).
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 export type NodeStat = {
   name: string;
@@ -253,6 +253,8 @@ export const useTrialPage = (q: TrialQuery, opts: { enabled?: boolean; interval?
       return { total: rows.length, offset: off, limit: lim, trials: rows.slice(off, off + lim) };
     },
     ...live(opts.interval ?? 3000),
+    // Switching tab/filter/page keeps the previous page on screen until the new one arrives (no layout collapse).
+    placeholderData: keepPreviousData,
   });
 
 export const useTrial = (id: string | null) =>

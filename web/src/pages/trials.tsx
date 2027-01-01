@@ -106,11 +106,13 @@ export function TrialsPage() {
         <LoadingState />
       ) : (
         <>
+          <div className={cn("transition-opacity", trials.isPlaceholderData && "pointer-events-none opacity-60")}>
           <TrialsTable
             trials={d.trials}
             empty={counts?.all === 0 && !q && !dataset && !group ? t("ov.noTrials") : t("common.noMatch")}
             sorting={{ sort, dir, onSort: (k, nd) => update({ sort: k === "ts" && nd === "desc" ? null : k, dir: nd === "desc" ? null : nd }) }}
           />
+          </div>
           <Pagination page={page} pageSize={PAGE_SIZE} total={d.total} onPageChange={(p) => update({ page: p === 1 ? null : String(p) }, false)} />
           {d.retained ? <p className="text-[11px] text-muted-foreground">{t("tr.retained", { n: num(d.retained) })}</p> : null}
         </>

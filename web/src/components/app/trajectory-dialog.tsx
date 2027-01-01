@@ -284,6 +284,7 @@ const StepItem = memo(function StepItem({ step: s, index, last, prev }: { step: 
   const { t } = useI18n();
   const repeated = !!prev && prev.assistant.trim() !== "" && prev.assistant.trim() === s.assistant.trim();
   const unparsedShell = !s.bash_cmd && /```(bash|sh|shell)?\s*\n/.test(s.assistant);
+  const { reasoning, reply } = useMemo(() => splitAssistant(s.assistant, s.bash_cmd), [s.assistant, s.bash_cmd]);
 
   let status: ReactNode;
   if (s.bash_cmd) {
@@ -310,7 +311,8 @@ const StepItem = memo(function StepItem({ step: s, index, last, prev }: { step: 
       </header>
       <div className="space-y-3 px-4 pb-4 pt-2">
         {repeated ? <Note>{t("traj.repeat")}</Note> : null}
-        {s.assistant.trim() ? <Prose text={s.assistant} omitCode={s.bash_cmd} /> : <p className="text-muted-foreground">{t("traj.empty")}</p>}
+        {reasoning ? <Reasoning text={reasoning} /> : null}
+        {reply ? <Prose text={reply} omitCode={s.bash_cmd} /> : !reasoning ? <p className="text-muted-foreground">{t("traj.empty")}</p> : null}
         {unparsedShell ? <Note>{t("traj.unparsed")}</Note> : null}
         {s.bash_cmd ? (
           <div className="space-y-1.5">
@@ -335,6 +337,58 @@ const StepItem = memo(function StepItem({ step: s, index, last, prev }: { step: 
     </li>
   );
 });
+
+/**
+ * Separate the model's reasoning from its reply. Chat templates usually open `<think>` in the prompt, so the
+ * completion carries only the closing tag; a truncated completion may carry only the opening one.
+ * Tool-call markup (`<function …>`, `<tool_call>`) is rendered as code, or dropped when it is the executed command.
+ */
+function splitAssistant(text: string, cmd?: string): { reasoning: string; reply: string } {
+  let reasoning = "";
+  let reply = text;
+  const open = text.indexOf("<think>");
+  const close = text.indexOf("</think>");
+  if (close >= 0) {
+    reasoning = text.slice(open >= 0 && open < close ? open + 7 : 0, close);
+    reply = (open > 0 && open < close ? text.slice(0, open) : "") + text.slice(close + 8);
+  } else if (open >= 0) {
+    reasoning = text.slice(open + 7);
+    reply = text.slice(0, open);
+  }
+  reply = reply.replace(/<(function|tool_call)\b[^>]*>([\s\S]*?)(?:<\/\1>|$)/g, (_, tag: string, inner: string) => {
+    const body = tag === "function" ? inner.replace(/<param\b[^>]*>([\s\S]*?)<\/param>/g, "$1").trim() : inner.trim();
+    if (cmd && (body === cmd.trim() || body.includes(cmd.trim()))) return "";
+    return `\n\`\`\`\n${body}\n\`\`\`\n`;
+  });
+  return { reasoning: reasoning.trim(), reply: reply.trim() };
+}
+
+function Reasoning({ text }: { text: string }) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const long = text.length > 600 || text.split("\n").length > 8;
+  return (
+    <div className="border-l-2 border-border pl-3">
+      <div className="mb-1 text-[11px] text-muted-foreground">{t("traj.reasoning")}</div>
+      <p className={cn("whitespace-pre-wrap break-words text-[12.5px] leading-6 text-muted-foreground", long && !expanded && "line-clamp-6")}>{inlineCode(text)}</p>
+      {long ? (
+        <button type="button" className="mt-1 text-[11px] text-muted-foreground hover:text-foreground" onClick={() => setExpanded((e) => !e)}>
+          {expanded ? t("traj.showLess") : t("traj.showMore")}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function inlineCode(text: string) {
+  return text.split(/(`[^`\n]+`)/g).map((seg, j) =>
+    seg.startsWith("`") && seg.endsWith("`") && seg.length > 1 ? (
+      <code key={j} className="rounded bg-muted px-1 py-0.5 font-mono text-[0.95em]">{seg.slice(1, -1)}</code>
+    ) : (
+      seg
+    ),
+  );
+}
 
 function Block({ label, copy, children }: { label: string; copy: string; children: ReactNode }) {
   return (
@@ -441,13 +495,7 @@ function Prose({ text, omitCode }: { text: string; omitCode?: string }) {
         if (!body) return null;
         return (
           <p key={i} className="whitespace-pre-wrap break-words text-[13px] leading-6 text-foreground">
-            {body.split(/(`[^`\n]+`)/g).map((seg, j) =>
-              seg.startsWith("`") && seg.endsWith("`") && seg.length > 1 ? (
-                <code key={j} className="rounded bg-muted px-1 py-0.5 font-mono text-[12px]">{seg.slice(1, -1)}</code>
-              ) : (
-                seg
-              ),
-            )}
+            {inlineCode(body)}
           </p>
         );
       })}
