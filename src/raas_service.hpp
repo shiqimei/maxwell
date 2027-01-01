@@ -707,9 +707,7 @@ class RolloutNode {
       }
       sl.total_cmds++;
       bool is_new_cmd = sl.seen_cmds.insert(cmd).second;
-      if (!is_new_cmd) {
-        sl.repeat_cmds++;
-      } else {
+      if (is_new_cmd) {
         sl.probed = true;
         sl.unique_probes++;
       }
@@ -718,8 +716,9 @@ class RolloutNode {
           cmd.find("assert ") != std::string::npos || cmd.find("./") != std::string::npos) {
         if (sl.total_cmds >= 2) sl.verified_before_done = true;
       }
-      // Smart Loop/Stall Guard: stop ONLY when the exact same command is emitted 3 consecutive times!
+      // Only CONSECUTIVE identical commands count as repeats (e.g. `ls` -> `tar -xf` -> `ls` or `pytest` -> edit -> `pytest` is valid verification!)
       if (!sl.prev_cmd.empty() && cmd == sl.prev_cmd) {
+        sl.repeat_cmds++;
         sl.consec_repeats++;
         if (sl.consec_repeats >= 2) {  // 1st + 2 repeats = 3 consecutive identical commands
           sl.stalled = true;
