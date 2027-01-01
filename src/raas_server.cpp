@@ -19,6 +19,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <deque>
 #include <thread>
 #include <vector>
 
@@ -66,6 +67,69 @@ static std::string url_decode(const std::string& in) {
   }
   return out;
 }
+
+// Split "a=1&b=x%20y" into decoded key/value pairs.
+static std::unordered_map<std::string, std::string> parse_query(const std::string& qs) {
+  std::unordered_map<std::string, std::string> out;
+  size_t i = 0;
+  while (i <= qs.size()) {
+    size_t amp = qs.find('&', i);
+    if (amp == std::string::npos) amp = qs.size();
+    std::string kv = qs.substr(i, amp - i);
+    if (!kv.empty()) {
+      size_t eq = kv.find('=');
+      out[url_decode(kv.substr(0, eq))] = eq == std::string::npos ? "" : url_decode(kv.substr(eq + 1));
+    }
+    i = amp + 1;
+  }
+  return out;
+}
+
+// Rolling pipeline samples for live rates and the UI throughput chart (GET /api/pipeline/history).
+struct PipelineHistory {
+  struct Sample { int64_t t_ms; uint64_t done, gtok, pending, pushed; };
+  std::mutex mu;
+  std::deque<Sample> samples;  // one every kSampleMs, newest at back
+  static constexpr int kSampleMs = 2000;
+  static constexpr size_t kMax = 1800;  // 1 hour
+  static constexpr int64_t kRateWindowMs = 30000;
+
+  void add(const Sample& s) {
+    std::lock_guard<std::mutex> lk(mu);
+    samples.push_back(s);
+    while (samples.size() > kMax) samples.pop_front();
+  }
+  // Rates over the trailing window (not lifetime averages), so they drop to 0 when the pipeline goes quiet.
+  std::pair<double, double> recent_rates() {
+    std::lock_guard<std::mutex> lk(mu);
+    if (samples.size() < 2) return {0.0, 0.0};
+    const auto& b = samples.back();
+    size_t i = samples.size() - 1;
+    while (i > 0 && b.t_ms - samples[i - 1].t_ms <= kRateWindowMs) --i;
+    if (i == samples.size() - 1) i = samples.size() - 2;
+    const auto& a = samples[i];
+    double dt = (b.t_ms - a.t_ms) / 1000.0;
+    if (dt <= 0) return {0.0, 0.0};
+    return {(b.done - a.done) / dt, (b.gtok - a.gtok) / dt};
+  }
+  std::string json(int64_t since_ms) {
+    std::lock_guard<std::mutex> lk(mu);
+    std::ostringstream js;
+    js << std::fixed << std::setprecision(3) << "{\"interval_ms\":" << kSampleMs << ",\"samples\":[";
+    bool first = true;
+    for (size_t i = 1; i < samples.size(); ++i) {
+      const auto& a = samples[i - 1];
+      const auto& b = samples[i];
+      if (b.t_ms <= since_ms) continue;
+      double dt = std::max(1e-3, (b.t_ms - a.t_ms) / 1000.0);
+      js << (first ? "" : ",") << "{\"t_ms\":" << b.t_ms << ",\"rollouts_per_s\":" << (b.done - a.done) / dt
+         << ",\"tok_per_s\":" << (b.gtok - a.gtok) / dt << ",\"completed\":" << b.done << ",\"pending\":" << b.pending << "}";
+      first = false;
+    }
+    js << "]}";
+    return js.str();
+  }
+};
 
 static std::string b64_decode(const std::string& in) {
   static const int T[256] = {
@@ -229,6 +293,8 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
               t.max_new_t1 = 160;
               t.max_new_tn = 160;
               t.prompt_text = b64_decode(cols[3]);
+              t.system_prompt = sys_prompt;
+              t.tools_json = "[{\"type\":\"function\",\"name\":\"bash\",\"description\":\"Execute a shell command in the working directory\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}]";
               t.prompt_ids = tok.apply_chat_template(sys_prompt, t.prompt_text);
               t.setup_cmd = b64_decode(cols[4]);
               t.grade_cmd = b64_decode(cols[5]);
@@ -321,11 +387,13 @@ int main(int argc, char** argv) {
   }
   if (!bench_144 && !bench_pipeline && port == 0 && http_port == 0) bench_pipeline = true;
 
+  // Minimal mechanical tool spec ONLY — zero pre-baked task/strategy coaching injected into the agent!
   const std::string SYS_PROMPT =
-      "You are a rigorous scientific and software engineering agent.\n"
-      "ACTION FORMAT: On each turn, emit ONE ```bash ... ``` block to inspect the working directory, run experiments, edit files, or verify tests.\n"
-      "EPISTEMIC DISCIPLINE: Never guess blindly! First inspect the actual files and task requirements, test your hypotheses with concrete experiments, "
-      "fix any errors or mismatches you observe, reply `DONE` ONLY after verifying your solution passes, or reply `UNKNOWN` if the task is provably underdetermined.";
+      "You have access to a bash tool in the working directory.\n"
+      "To execute a shell command, emit a ```bash ... ``` block.";
+  const std::string TOOLS_JSON =
+      "[{\"type\":\"function\",\"name\":\"bash\",\"description\":\"Execute a shell command in the working directory\","
+      "\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}]";
   const std::vector<int> FENCE_IDS = {1746, 2755, 35941, 51216, 60883, 73476, 93595};
   const std::vector<int> TURN_SUFFIX = tok.encode_user_turn_suffix("Command output:\nexit_code: 0\nstdout:\n42");
 
@@ -415,6 +483,7 @@ int main(int argc, char** argv) {
   auditor.evaluate_and_gate("r0_base", "");
 
   std::unique_ptr<OpenAIHttpServer> http_srv;
+  PipelineHistory history;
   if (http_port > 0) {
     std::vector<WorkerRPC*> http_workers = {jarvis.get()};
     if (mini) http_workers.push_back(mini.get());
@@ -465,7 +534,19 @@ int main(int argc, char** argv) {
       return pm.str();
     });
     // Harbor-Extended Maxwell REST API — UI is served separately by web/ (Vite) (/api/pipeline, /api/datasets, /api/tasks, /api/jobs, /api/trials, /api/trials/<id>)
-    http_srv->set_api_callback([&](const std::string& path) -> std::pair<std::string, std::string> {
+    http_srv->set_api_callback([&](const std::string& target) -> std::pair<std::string, std::string> {
+      const size_t qpos = target.find('?');
+      const std::string path = target.substr(0, qpos);
+      const auto query = parse_query(qpos == std::string::npos ? "" : target.substr(qpos + 1));
+      auto qget = [&](const char* k, const std::string& def = "") { auto it = query.find(k); return it == query.end() ? def : it->second; };
+      auto qnum = [&](const char* k, size_t def, size_t hi) {
+        try { return std::min<size_t>(hi, static_cast<size_t>(std::stoul(qget(k, std::to_string(def))))); } catch (...) { return def; }
+      };
+      if (path == "/api/pipeline/history") {
+        int64_t since = 0;
+        try { since = std::stoll(qget("since", "0")); } catch (...) {}
+        return {"application/json", history.json(since)};
+      }
       if (path == "/api/pipeline") {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
         std::lock_guard<std::mutex> lk(nodes_mu);
@@ -473,6 +554,7 @@ int main(int argc, char** argv) {
         for (auto* n : nodes) { tot_gtok += n->gen_toks.load(); tot_done += n->episodes_done.load(); }
         if (tot_done < rq.total_episodes()) tot_done = rq.total_episodes();
         auto mcs = recorder.mcs_summary(telemetry.audit_passed.load(), std::max(1, telemetry.audit_total.load()));
+        const auto recent = history.recent_rates();
         std::ostringstream js;
         js << std::fixed << std::setprecision(3)
            << "{\"status\":\"" << (tq.pending() > 0 || tot_done < tq.total_pushed() ? "running" : "idle") << "\""
@@ -488,6 +570,9 @@ int main(int argc, char** argv) {
            << ",\"elapsed_s\":" << dt
            << ",\"rollouts_per_s\":" << (dt > 0.01 ? tot_done / dt : 0.0)
            << ",\"tok_per_s\":" << (dt > 0.01 ? tot_gtok / dt : 0.0)
+           << ",\"rollouts_per_s_recent\":" << recent.first
+           << ",\"tok_per_s_recent\":" << recent.second
+           << ",\"rate_window_s\":" << PipelineHistory::kRateWindowMs / 1000
            << ",\"gen_toks\":" << tot_gtok
            << ",\"policy_ver\":" << telemetry.policy_ver.load()
            << ",\"loss\":" << telemetry.last_loss.load()
@@ -512,7 +597,8 @@ int main(int argc, char** argv) {
         return {"application/json", js.str()};
       }
       if (path == "/api/datasets") return {"application/json", recorder.datasets_json()};
-      if (path == "/api/evals") return {"application/json", recorder.evals_json(telemetry.audit_passed.load(), std::max(1, telemetry.audit_total.load()))};
+      if (path == "/api/evals")
+        return {"application/json", recorder.evals_json(telemetry.audit_passed.load(), std::max(1, telemetry.audit_total.load()), qget("trials", "1") != "0")};
       if (path == "/api/harbor/registry") {
         std::ifstream cfs("/tmp/maxwell/evals/harbor_catalog.json", std::ios::binary);
         if (!cfs) return {"application/json", "{\"total_datasets\":0,\"datasets\":[]}"};
@@ -546,7 +632,20 @@ int main(int argc, char** argv) {
            << ",\"checkpoint_dir\":\"" << store_json_esc(ckpt_dir) << "\"}]}";
         return {"application/json", js.str()};
       }
-      if (path == "/api/trials") return {"application/json", recorder.trials_json(200)};
+      if (path == "/api/trials") {
+        FlightRecorder::TrialQuery trq;
+        trq.offset = qnum("offset", 0, 1u << 30);
+        trq.limit = qnum("limit", 200, 1000);
+        trq.q = qget("q");
+        trq.outcome = qget("outcome");
+        trq.dataset = qget("dataset");
+        trq.group = qget("group");
+        trq.lane = qget("lane");
+        trq.transcript_only = qget("transcript") == "1";
+        trq.sort = qget("sort", "ts");
+        trq.asc = qget("dir") == "asc";
+        return {"application/json", recorder.trials_json(trq)};
+      }
       if (path.rfind("/api/trials/", 0) == 0) {
         std::string tid = url_decode(path.substr(12));
         return {"application/json", recorder.trial_trajectory_json(tid)};
@@ -644,6 +743,8 @@ int main(int argc, char** argv) {
               t.max_new_t1 = 96;
               t.max_new_tn = 128;
               t.prompt_ids = gp;
+              t.system_prompt = SYS_PROMPT;
+              t.tools_json = TOOLS_JSON;
               t.prompt_text = up;
               t.setup_cmd = fams[f].setup;
               t.grade_cmd = fams[f].solv ? "echo 1.0" : "echo 0.0";
@@ -665,6 +766,20 @@ int main(int argc, char** argv) {
   }
 
   for (auto* n : nodes) n->start();
+  std::thread([&] {
+    for (;;) {
+      PipelineHistory::Sample smp{};
+      smp.t_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+      {
+        std::lock_guard<std::mutex> lk(nodes_mu);
+        for (auto* n : nodes) { smp.done += n->episodes_done.load(); smp.gtok += n->gen_toks.load(); }
+      }
+      smp.pending = tq.pending();
+      smp.pushed = tq.total_pushed();
+      history.add(smp);
+      std::this_thread::sleep_for(std::chrono::milliseconds(PipelineHistory::kSampleMs));
+    }
+  }).detach();
 
   if (port > 0) {
     std::thread train_th([&] {

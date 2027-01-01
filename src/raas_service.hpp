@@ -558,6 +558,8 @@ class RolloutNode {
     res.verified_before_done = sl.verified_before_done;
     res.stalled = sl.stalled;
     res.unique_probes = sl.unique_probes;
+    res.system_prompt = sl.task.system_prompt;
+    res.tools_json = sl.task.tools_json;
     res.prompt_text = sl.task.prompt_text;
     res.steps = std::move(sl.steps);
     if (!sl.task.grade_cmd.empty()) {
@@ -636,7 +638,7 @@ class RolloutNode {
         }
         sl.turn++;
         auto suf = tok_.encode_user_turn_suffix(
-            "Emit ONE ```bash``` command to probe the environment or test `solve.py`, reply DONE when verified, or UNKNOWN if underdetermined.");
+            "Continue using the bash tool if more work is needed, or reply DONE when finished.");
         sl.pending_delta = sl.unfed_tail;
         sl.pending_delta.insert(sl.pending_delta.end(), suf.begin(), suf.end());
         sl.full_ids.insert(sl.full_ids.end(), suf.begin(), suf.end());
@@ -648,15 +650,13 @@ class RolloutNode {
       if (!is_new_cmd) {
         sl.repeat_cmds++;
       } else {
-        if (cmd.find("./mystery") != std::string::npos || cmd.find("app.log") != std::string::npos ||
-            cmd.find("./buggy") != std::string::npos || cmd.find("ls") != std::string::npos) {
-          sl.probed = true;
-          sl.unique_probes++;
-        }
+        sl.probed = true;
+        sl.unique_probes++;
       }
-      if (cmd.find("python3 solve.py") != std::string::npos || cmd.find("python solve.py") != std::string::npos ||
-          cmd.find("./solve.py") != std::string::npos) {
-        sl.verified_before_done = true;
+      if (cmd.find("pytest") != std::string::npos || cmd.find("unittest") != std::string::npos ||
+          cmd.find("python3 ") != std::string::npos || cmd.find("python ") != std::string::npos ||
+          cmd.find("assert ") != std::string::npos || cmd.find("./") != std::string::npos) {
+        if (sl.total_cmds >= 2) sl.verified_before_done = true;
       }
       // Smart Loop/Stall Guard: stop ONLY when the exact same command is emitted 3 consecutive times!
       if (!sl.prev_cmd.empty() && cmd == sl.prev_cmd) {

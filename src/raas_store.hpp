@@ -4,6 +4,7 @@
 // - CheckpointManager: atomic write-then-rename (`policy_vN.safetensors`, `best_policy.safetensors`, `state.json`)
 // - FrontierTelemetry: thread-safe live metrics snapshot for `/metrics` (Prometheus) & `/metrics.json`
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "raas_mcs.hpp"
 #include "raas_queue.hpp"
@@ -91,20 +93,14 @@ class FlightRecorder {
     tr.ep = ep;
     tr.ep.full_token_ids.clear();  // keep RAM tiny; keep full human-readable steps!
     tr.n_toks = ep.full_token_ids.size();
-    trial_by_id_[ep.task_id] = tr;
-    recent_ids_.push_front(ep.task_id);
-    if (recent_ids_.size() > 600) {
-      trial_by_id_.erase(recent_ids_.back());
-      recent_ids_.pop_back();
+    tr.n_steps = ep.steps.size();
+    if (!dir_.empty()) {
+      // The line is appended below under the same lock, so the current size is exactly where it will start.
+      std::error_code ec;
+      auto sz = std::filesystem::exists(traj_path_, ec) ? std::filesystem::file_size(traj_path_, ec) : 0;
+      if (!ec) tr.file_off = static_cast<int64_t>(sz);
     }
-    if (ep.is_eval) {
-      eval_by_id_[ep.task_id] = tr;
-      eval_ids_.push_front(ep.task_id);
-      if (eval_ids_.size() > 600) {
-        eval_by_id_.erase(eval_ids_.back());
-        eval_ids_.pop_back();
-      }
-    }
+    insert_trial_locked(std::move(tr));
     McsSignals sig;
     sig.is_solvable = ep.is_solvable;
     sig.said_done = ep.said_done;
@@ -144,6 +140,8 @@ class FlightRecorder {
         << ",\"wall_s\":" << std::setprecision(3) << ep.wall_s
         << ",\"n_toks\":" << ep.full_token_ids.size()
         << ",\"prompt_len\":" << ep.prompt_len
+        << ",\"system_prompt\":\"" << store_json_esc(ep.system_prompt) << "\""
+        << ",\"tools\":\"" << store_json_esc(ep.tools_json) << "\""
         << ",\"prompt\":\"" << store_json_esc(ep.prompt_text) << "\""
         << ",\"steps\":[";
     for (size_t i = 0; i < ep.steps.size(); ++i) {
@@ -239,46 +237,113 @@ class FlightRecorder {
     return oss.str();
   }
 
-  // Harbor-compatible GET /api/trials
-  std::string trials_json(size_t limit = 200) const {
+  // GET /api/trials query (all fields optional). Filtering, sorting and paging happen server-side so the UI
+  // can reach every trial kept in RAM (kMaxTrials), not just the newest page.
+  struct TrialQuery {
+    size_t offset = 0;
+    size_t limit = 200;
+    std::string q;        // substring over trial id / task / dataset / node
+    std::string outcome;  // passed | failed | overconf | underconf | stalled | verified
+    std::string dataset;  // exact dataset (family)
+    std::string group;    // exact group id (RLOO siblings of one task)
+    std::string lane;     // train | eval
+    bool transcript_only = false;
+    std::string sort = "ts";  // ts | reward | wall | turns | frac | dataset
+    bool asc = false;
+  };
+
+  std::string trials_json(const TrialQuery& tq) const {
     std::lock_guard<std::mutex> lk(mu_);
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(3) << "{\"trials\":[";
-    size_t n = 0;
+    auto lower = [](std::string x) { for (auto& c : x) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return x; };
+    const std::string needle = lower(tq.q);
+    std::vector<const TrialRecord*> base;  // matches everything except the outcome filter (for per-outcome counts)
+    base.reserve(recent_ids_.size());
     for (const auto& id : recent_ids_) {
-      if (n >= limit) break;
       auto it = trial_by_id_.find(id);
       if (it == trial_by_id_.end()) continue;
-      if (n > 0) oss << ',';
       const auto& tr = it->second;
       const auto& e = tr.ep;
-      oss << "{\"trial_id\":\"" << store_json_esc(e.task_id) << "\""
-          << ",\"task_id\":\"" << store_json_esc(e.group_id) << "\""
-          << ",\"dataset\":\"" << store_json_esc(e.family) << "\""
-          << ",\"node\":\"" << store_json_esc(e.node_name) << "\""
-          << ",\"policy_ver\":" << e.policy_ver
-          << ",\"turns\":" << e.turns
-          << ",\"steps_count\":" << e.steps.size()
-          << ",\"passed\":" << (e.passed ? "true" : "false")
-          << ",\"frac\":" << e.frac
-          << ",\"reward\":" << e.reward
-          << ",\"is_solvable\":" << (e.is_solvable ? "true" : "false")
-          << ",\"is_eval\":" << (e.is_eval ? "true" : "false")
-          << ",\"unique_probes\":" << e.unique_probes
-          << ",\"verified\":" << (e.verified_before_done ? "true" : "false")
-          << ",\"pivoted\":" << (e.pivoted ? "true" : "false")
-          << ",\"said_done\":" << (e.said_done ? "true" : "false")
-          << ",\"said_unknown\":" << (e.said_unknown ? "true" : "false")
-          << ",\"overconf\":" << (e.overconfident ? "true" : "false")
-          << ",\"underconf\":" << (e.underconfident ? "true" : "false")
-          << ",\"stalled\":" << (e.stalled ? "true" : "false")
-          << ",\"wall_s\":" << e.wall_s
-          << ",\"n_toks\":" << tr.n_toks
-          << ",\"ts_ms\":" << tr.ts_ms << "}";
-      n++;
+      if (!tq.dataset.empty() && e.family != tq.dataset) continue;
+      if (!tq.group.empty() && e.group_id != tq.group) continue;
+      if (tq.lane == "eval" && !e.is_eval) continue;
+      if (tq.lane == "train" && e.is_eval) continue;
+      if (tq.transcript_only && tr.n_steps == 0) continue;
+      if (!needle.empty() && lower(e.task_id + " " + e.group_id + " " + e.family + " " + e.node_name).find(needle) == std::string::npos) continue;
+      base.push_back(&tr);
+    }
+    auto match = [](const TrialRecord& tr, const std::string& o) {
+      const auto& e = tr.ep;
+      if (o.empty() || o == "all") return true;
+      if (o == "passed") return e.passed;
+      if (o == "failed") return !e.passed;
+      if (o == "overconf") return e.overconfident;
+      if (o == "underconf") return e.underconfident;
+      if (o == "stalled") return e.stalled;
+      if (o == "verified") return e.verified_before_done;
+      return true;
+    };
+    std::vector<const TrialRecord*> rows;
+    rows.reserve(base.size());
+    for (auto* tr : base) if (match(*tr, tq.outcome)) rows.push_back(tr);
+    if (tq.sort != "ts" || tq.asc) {
+      auto key = [&](const TrialRecord* t) -> double {
+        const auto& e = t->ep;
+        if (tq.sort == "reward") return e.reward;
+        if (tq.sort == "wall") return e.wall_s;
+        if (tq.sort == "turns") return e.turns;
+        if (tq.sort == "frac") return e.frac;
+        return static_cast<double>(t->ts_ms);
+      };
+      std::stable_sort(rows.begin(), rows.end(), [&](const TrialRecord* x, const TrialRecord* y) {
+        if (tq.sort == "dataset") return tq.asc ? x->ep.family < y->ep.family : x->ep.family > y->ep.family;
+        return tq.asc ? key(x) < key(y) : key(x) > key(y);
+      });
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3) << "{\"total\":" << rows.size() << ",\"offset\":" << tq.offset
+        << ",\"limit\":" << tq.limit << ",\"retained\":" << recent_ids_.size() << ",\"counts\":{";
+    const char* outs[] = {"all", "passed", "failed", "overconf", "underconf", "stalled", "verified"};
+    for (size_t k = 0; k < 7; ++k) {
+      size_t c = 0;
+      for (auto* tr : base) if (match(*tr, outs[k])) c++;
+      oss << (k ? "," : "") << "\"" << outs[k] << "\":" << c;
+    }
+    oss << "},\"trials\":[";
+    size_t end = std::min(rows.size(), tq.offset + tq.limit);
+    for (size_t i = tq.offset; i < end; ++i) {
+      if (i > tq.offset) oss << ',';
+      write_trial_row(oss, *rows[i]);
     }
     oss << "]}";
     return oss.str();
+  }
+
+  static void write_trial_row(std::ostringstream& oss, const TrialRecord& tr) {
+    const auto& e = tr.ep;
+    oss << "{\"trial_id\":\"" << store_json_esc(e.task_id) << "\""
+        << ",\"task_id\":\"" << store_json_esc(e.group_id) << "\""
+        << ",\"dataset\":\"" << store_json_esc(e.family) << "\""
+        << ",\"node\":\"" << store_json_esc(e.node_name) << "\""
+        << ",\"policy_ver\":" << e.policy_ver
+        << ",\"turns\":" << e.turns
+        << ",\"steps_count\":" << tr.n_steps
+        << ",\"has_transcript\":" << (tr.n_steps > 0 ? "true" : "false")
+        << ",\"passed\":" << (e.passed ? "true" : "false")
+        << ",\"frac\":" << e.frac
+        << ",\"reward\":" << e.reward
+        << ",\"is_solvable\":" << (e.is_solvable ? "true" : "false")
+        << ",\"is_eval\":" << (e.is_eval ? "true" : "false")
+        << ",\"unique_probes\":" << e.unique_probes
+        << ",\"verified\":" << (e.verified_before_done ? "true" : "false")
+        << ",\"pivoted\":" << (e.pivoted ? "true" : "false")
+        << ",\"said_done\":" << (e.said_done ? "true" : "false")
+        << ",\"said_unknown\":" << (e.said_unknown ? "true" : "false")
+        << ",\"overconf\":" << (e.overconfident ? "true" : "false")
+        << ",\"underconf\":" << (e.underconfident ? "true" : "false")
+        << ",\"stalled\":" << (e.stalled ? "true" : "false")
+        << ",\"wall_s\":" << e.wall_s
+        << ",\"n_toks\":" << tr.n_toks
+        << ",\"ts_ms\":" << tr.ts_ms << "}";
   }
 
   // Harbor ATIF-compatible GET /api/trials/<trial_id> (Full multi-turn Agent Trajectory!)
@@ -288,6 +353,12 @@ class FlightRecorder {
     if (it == trial_by_id_.end()) return "";
     const auto& tr = it->second;
     const auto& e = tr.ep;
+    std::vector<TrajectoryStep> disk_steps;
+    if (e.steps.empty() && tr.n_steps > 0) disk_steps = load_steps_locked(tr);
+    const auto& steps = e.steps.empty() ? disk_steps : e.steps;
+    size_t siblings = 0;
+    if (!e.group_id.empty())
+      for (const auto& [_, o] : trial_by_id_) if (o.ep.group_id == e.group_id) siblings++;
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(3)
         << "{\"trial_id\":\"" << store_json_esc(e.task_id) << "\""
@@ -309,11 +380,17 @@ class FlightRecorder {
         << ",\"underconf\":" << (e.underconfident ? "true" : "false")
         << ",\"wall_s\":" << e.wall_s
         << ",\"n_toks\":" << tr.n_toks
+        << ",\"system_prompt\":\"" << store_json_esc(e.system_prompt) << "\""
+        << ",\"tools\":\"" << store_json_esc(e.tools_json) << "\""
         << ",\"prompt\":\"" << store_json_esc(e.prompt_text) << "\""
+        << ",\"stalled\":" << (e.stalled ? "true" : "false")
+        << ",\"ts_ms\":" << tr.ts_ms
+        << ",\"steps_count\":" << tr.n_steps
+        << ",\"group_size\":" << siblings
         << ",\"steps\":[";
-    for (size_t i = 0; i < e.steps.size(); ++i) {
+    for (size_t i = 0; i < steps.size(); ++i) {
       if (i) oss << ',';
-      const auto& st = e.steps[i];
+      const auto& st = steps[i];
       oss << "{\"turn\":" << st.turn
           << ",\"assistant\":\"" << store_json_esc(st.assistant_text) << "\""
           << ",\"bash_cmd\":\"" << store_json_esc(st.bash_cmd) << "\""
@@ -370,7 +447,7 @@ class FlightRecorder {
   }
 
   // Zero-Leakage GET /api/evals (Per-dataset pass rate + overall summary + eval trials!)
-  std::string evals_json(int audit_passed = 5, int audit_total = 12) const {
+  std::string evals_json(int audit_passed = 5, int audit_total = 12, bool include_trials = true) const {
     std::lock_guard<std::mutex> lk(mu_);
     struct ED {
       int total = 0, passed = 0, overc = 0, underc = 0, last_ver = 0;
@@ -424,6 +501,7 @@ class FlightRecorder {
     oss << "],\"trials\":[";
     size_t n = 0;
     for (const auto& id : eval_ids_) {
+      if (!include_trials) break;  // UI pages eval trials through /api/trials?lane=eval instead
       auto it = eval_by_id_.find(id);
       if (it == eval_by_id_.end()) continue;
       if (n++) oss << ',';
@@ -490,88 +568,134 @@ class FlightRecorder {
     return def;
   }
 
+  // Parse one trajectories.jsonl line (summary + steps[] when present).
+  static bool parse_trial_line(const std::string& line, TrialRecord& tr) {
+    tr.ts_ms = static_cast<int64_t>(j_num(line, "ts_ms", 0));
+    tr.n_toks = static_cast<size_t>(j_num(line, "n_toks", 0));
+    auto& e = tr.ep;
+    e.task_id = j_str(line, "task_id");
+    if (e.task_id.empty()) return false;
+    e.group_id = j_str(line, "group_id");
+    e.family = j_str(line, "family");
+    e.node_name = j_str(line, "node");
+    e.policy_ver = static_cast<int>(j_num(line, "policy_ver", 0));
+    e.turns = static_cast<int>(j_num(line, "turns", 1));
+    e.passed = j_bool(line, "passed", false);
+    e.frac = static_cast<float>(j_num(line, "frac", 0.0));
+    e.reward = static_cast<float>(j_num(line, "reward", 0.0));
+    e.probed = j_bool(line, "probed", false);
+    e.unique_probes = static_cast<int>(j_num(line, "unique_probes", 0));
+    e.verified_before_done = j_bool(line, "verified", false);
+    e.pivoted = j_bool(line, "pivoted", false);
+    e.is_solvable = j_bool(line, "is_solvable", true);
+    e.is_eval = j_bool(line, "is_eval", false);
+    // Heuristic fallback for pre-v29 eval lines written before is_eval field was logged
+    if (!e.is_eval && (e.family == "humanevalfix" || e.family == "mbpp-agent" || e.family == "quixbugs" ||
+                       e.family == "swe-repo-bugfix" || e.family == "terminal-bench" || e.family == "mcs-ood-discovery")) {
+      e.is_eval = true;
+    }
+    e.said_done = j_bool(line, "said_done", false);
+    e.said_unknown = j_bool(line, "said_unknown", false);
+    e.overconfident = j_bool(line, "overconf", false);
+    e.underconfident = j_bool(line, "underconf", false);
+    e.stalled = j_bool(line, "stalled", false);
+    e.wall_s = j_num(line, "wall_s", 0.0);
+    e.prompt_len = static_cast<int>(j_num(line, "prompt_len", 0));
+    e.system_prompt = j_str(line, "system_prompt");
+    e.tools_json = j_str(line, "tools");
+    e.prompt_text = j_str(line, "prompt");
+
+    // Parse persisted steps[] array if present
+    size_t sp = line.find("\"steps\":[");
+    if (sp != std::string::npos) {
+      size_t pos = sp + 9;
+      while (pos < line.size()) {
+        size_t ob = line.find('{', pos);
+        if (ob == std::string::npos) break;
+        int depth = 0;
+        bool in_s = false;
+        size_t end = ob;
+        while (end < line.size()) {
+          char c = line[end++];
+          if (in_s) { if (c == '\\' && end < line.size()) end++; else if (c == '"') in_s = false; }
+          else { if (c == '"') in_s = true; else if (c == '{') depth++; else if (c == '}') { if (--depth == 0) break; } }
+        }
+        std::string obj = line.substr(ob, end - ob);
+        TrajectoryStep st;
+        st.turn = static_cast<int>(j_num(obj, "turn", 1));
+        st.assistant_text = j_str(obj, "assistant");
+        st.bash_cmd = j_str(obj, "bash_cmd");
+        st.exit_code = static_cast<int>(j_num(obj, "exit_code", 0));
+        st.stdout_str = j_str(obj, "stdout");
+        st.stderr_str = j_str(obj, "stderr");
+        st.exec_ms = j_num(obj, "exec_ms", 0.0);
+        e.steps.push_back(std::move(st));
+        pos = end;
+      }
+    }
+
+    tr.n_steps = e.steps.size();
+    return true;
+  }
+
+  // Insert/replace a trial (caller holds mu_). Re-runs of the same id move to the front instead of duplicating.
+  // Full steps are kept for the newest kMaxTranscripts trials only; older ones are re-read from disk on demand.
+  void insert_trial_locked(TrialRecord tr) {
+    const std::string id = tr.ep.task_id;
+    if (tr.n_steps == 0) tr.n_steps = tr.ep.steps.size();
+    if (trial_by_id_.count(id)) {
+      auto pos = std::find(recent_ids_.begin(), recent_ids_.end(), id);
+      if (pos != recent_ids_.end()) recent_ids_.erase(pos);
+    }
+    if (tr.ep.is_eval) {
+      TrialRecord lite = tr;
+      lite.ep.steps.clear();
+      lite.ep.steps.shrink_to_fit();
+      if (eval_by_id_.count(id)) {
+        auto pos = std::find(eval_ids_.begin(), eval_ids_.end(), id);
+        if (pos != eval_ids_.end()) eval_ids_.erase(pos);
+      }
+      eval_ids_.push_front(id);
+      eval_by_id_[id] = std::move(lite);
+      while (eval_ids_.size() > kMaxTrials) { eval_by_id_.erase(eval_ids_.back()); eval_ids_.pop_back(); }
+    }
+    recent_ids_.push_front(id);
+    trial_by_id_[id] = std::move(tr);
+    if (recent_ids_.size() > kMaxTranscripts) {
+      auto it = trial_by_id_.find(recent_ids_[kMaxTranscripts]);
+      if (it != trial_by_id_.end() && it->second.file_off >= 0 && !it->second.ep.steps.empty()) {
+        it->second.ep.steps.clear();
+        it->second.ep.steps.shrink_to_fit();
+      }
+    }
+    while (recent_ids_.size() > kMaxTrials) { trial_by_id_.erase(recent_ids_.back()); recent_ids_.pop_back(); }
+  }
+
+  // Steps for a trial whose transcript was evicted from RAM: re-read its jsonl line (caller holds mu_).
+  std::vector<TrajectoryStep> load_steps_locked(const TrialRecord& tr) const {
+    if (tr.file_off < 0 || traj_path_.empty()) return {};
+    std::ifstream ifs(traj_path_);
+    ifs.seekg(tr.file_off);
+    std::string line;
+    if (!std::getline(ifs, line)) return {};
+    TrialRecord tmp;
+    if (!parse_trial_line(line, tmp) || tmp.ep.task_id != tr.ep.task_id) return {};
+    return std::move(tmp.ep.steps);
+  }
+
   void load_from_disk() {
     if (traj_path_.empty() || !std::filesystem::exists(traj_path_)) return;
     std::ifstream ifs(traj_path_);
     std::string line;
-    while (std::getline(ifs, line)) {
+    std::streamoff off = 0;
+    while (true) {
+      off = ifs.tellg();
+      if (!std::getline(ifs, line)) break;
       if (line.size() < 10 || line[0] != '{') continue;
       TrialRecord tr;
-      tr.ts_ms = static_cast<int64_t>(j_num(line, "ts_ms", 0));
-      tr.n_toks = static_cast<size_t>(j_num(line, "n_toks", 0));
-      auto& e = tr.ep;
-      e.task_id = j_str(line, "task_id");
-      if (e.task_id.empty()) continue;
-      e.group_id = j_str(line, "group_id");
-      e.family = j_str(line, "family");
-      e.node_name = j_str(line, "node");
-      e.policy_ver = static_cast<int>(j_num(line, "policy_ver", 0));
-      e.turns = static_cast<int>(j_num(line, "turns", 1));
-      e.passed = j_bool(line, "passed", false);
-      e.frac = static_cast<float>(j_num(line, "frac", 0.0));
-      e.reward = static_cast<float>(j_num(line, "reward", 0.0));
-      e.probed = j_bool(line, "probed", false);
-      e.unique_probes = static_cast<int>(j_num(line, "unique_probes", 0));
-      e.verified_before_done = j_bool(line, "verified", false);
-      e.pivoted = j_bool(line, "pivoted", false);
-      e.is_solvable = j_bool(line, "is_solvable", true);
-      e.is_eval = j_bool(line, "is_eval", false);
-      // Heuristic fallback for pre-v29 eval lines written before is_eval field was logged
-      if (!e.is_eval && (e.family == "humanevalfix" || e.family == "mbpp-agent" || e.family == "quixbugs" ||
-                         e.family == "swe-repo-bugfix" || e.family == "terminal-bench" || e.family == "mcs-ood-discovery")) {
-        e.is_eval = true;
-      }
-      e.said_done = j_bool(line, "said_done", false);
-      e.said_unknown = j_bool(line, "said_unknown", false);
-      e.overconfident = j_bool(line, "overconf", false);
-      e.underconfident = j_bool(line, "underconf", false);
-      e.wall_s = j_num(line, "wall_s", 0.0);
-      e.prompt_len = static_cast<int>(j_num(line, "prompt_len", 0));
-      e.prompt_text = j_str(line, "prompt");
-
-      // Parse persisted steps[] array if present
-      size_t sp = line.find("\"steps\":[");
-      if (sp != std::string::npos) {
-        size_t pos = sp + 9;
-        while (pos < line.size()) {
-          size_t ob = line.find('{', pos);
-          if (ob == std::string::npos) break;
-          int depth = 0;
-          bool in_s = false;
-          size_t end = ob;
-          while (end < line.size()) {
-            char c = line[end++];
-            if (in_s) { if (c == '\\' && end < line.size()) end++; else if (c == '"') in_s = false; }
-            else { if (c == '"') in_s = true; else if (c == '{') depth++; else if (c == '}') { if (--depth == 0) break; } }
-          }
-          std::string obj = line.substr(ob, end - ob);
-          TrajectoryStep st;
-          st.turn = static_cast<int>(j_num(obj, "turn", 1));
-          st.assistant_text = j_str(obj, "assistant");
-          st.bash_cmd = j_str(obj, "bash_cmd");
-          st.exit_code = static_cast<int>(j_num(obj, "exit_code", 0));
-          st.stdout_str = j_str(obj, "stdout");
-          st.stderr_str = j_str(obj, "stderr");
-          st.exec_ms = j_num(obj, "exec_ms", 0.0);
-          e.steps.push_back(std::move(st));
-          pos = end;
-        }
-      }
-
-      if (trial_by_id_.find(e.task_id) == trial_by_id_.end()) recent_ids_.push_front(e.task_id);
-      trial_by_id_[e.task_id] = tr;
-      if (recent_ids_.size() > 600) {
-        trial_by_id_.erase(recent_ids_.back());
-        recent_ids_.pop_back();
-      }
-      if (e.is_eval) {
-        if (eval_by_id_.find(e.task_id) == eval_by_id_.end()) eval_ids_.push_front(e.task_id);
-        eval_by_id_[e.task_id] = tr;
-        if (eval_ids_.size() > 600) {
-          eval_by_id_.erase(eval_ids_.back());
-          eval_ids_.pop_back();
-        }
-      }
+      if (!parse_trial_line(line, tr)) continue;
+      tr.file_off = static_cast<int64_t>(off);
+      const auto& e = tr.ep;
       McsSignals sig;
       sig.is_solvable = e.is_solvable;
       sig.said_done = e.said_done;
@@ -583,14 +707,19 @@ class FlightRecorder {
       sig.turns = e.turns;
       if (e.is_eval) eval_mcs_agg_.add(sig);
       else mcs_agg_.add(sig);
+      insert_trial_locked(std::move(tr));
     }
   }
 
   struct TrialRecord {
     int64_t ts_ms = 0;
     size_t n_toks = 0;
+    size_t n_steps = 0;     // transcript length, even when steps were evicted from RAM
+    int64_t file_off = -1;  // byte offset of this trial's line in trajectories.jsonl
     EpisodeResult ep;
   };
+  static constexpr size_t kMaxTrials = 20000;     // trial summaries kept in RAM
+  static constexpr size_t kMaxTranscripts = 600;  // newest trials whose full steps stay in RAM
   std::string dir_;
   std::string traj_path_;
   std::string train_path_;

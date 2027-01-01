@@ -37,6 +37,8 @@ struct RolloutTask {
   int max_new_t1 = 128;
   int max_new_tn = 160;
   std::vector<int> prompt_ids;    // Pre-tokenized Turn-1 prompt IDs
+  std::string system_prompt;      // Exact system prompt sent to model (shown in full Trajectory context)
+  std::string tools_json;         // Exact tools definition JSON sent to model (shown in full Trajectory context)
   std::string prompt_text;        // Human-readable prompt for Harbor Trajectory Viewer
   std::string work_dir;           // Optional sandbox working directory (created if empty)
   std::string setup_cmd;          // Shell command to initialize sandbox environment
@@ -69,6 +71,8 @@ struct EpisodeResult {
   double wall_s = 0.0;
   std::string node_name;
   std::string detail;
+  std::string system_prompt;
+  std::string tools_json;
   std::string prompt_text;
   std::vector<TrajectoryStep> steps;
   std::vector<int> full_token_ids;  // Full episode token trajectory for ORPO / KL-RLOO

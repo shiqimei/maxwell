@@ -135,7 +135,8 @@ def run_dataset(dataset: str, n_sample: int, tcp_port: int, http_port: int):
             print(f"[HarborRouter] LOCAL_SEATBELT enqueued {len(picked)} tasks for {dataset} -> {resp}")
             return
 
-        # Generic Harbor git task adapter -> LOCAL_SEATBELT (matches exact (name, version) first, then name!)
+        # Real Harbor git sparse-checkout adapter -> extracts genuine instruction.md + environment/ + tests/test.sh!
+        # NEVER enqueue fake placeholder tasks with grade="echo 0.0"!
         raw_path = "/tmp/maxwell/evals/harbor_registry_raw.json"
         if not os.path.exists(raw_path):
             print("[HarborRouter] ERR registry not cached")
@@ -151,23 +152,46 @@ def run_dataset(dataset: str, n_sample: int, tcp_port: int, http_port: int):
         rng = random.Random(42)
         tasks = rng.sample(entry["tasks"], min(n_sample, len(entry["tasks"])))
         rows = []
+        b64 = lambda s: base64.b64encode(s.encode("utf-8")).decode("ascii")
+        cache_root = "/tmp/maxwell/evals/harbor_git_cache"
+        os.makedirs(cache_root, exist_ok=True)
         for t in tasks:
             tname = t.get("name", "task")
             gurl = t.get("git_url", "")
+            gsha = t.get("git_commit_id", "")
             tpath = t.get("path", "")
-            prompt = (
-                f"Working directory: `.`\n[Harbor/{dataset}: {tname}]\n"
-                f"Source: {gurl} ({tpath})\n"
-                f"Solve the task using bash in the working directory, verify your solution, and reply `DONE`."
-            )
-            setup = "true"
-            grade = "echo 0.0"
-            b64 = lambda s: base64.b64encode(s.encode("utf-8")).decode("ascii")
-            rows.append(f"{dataset}\t{dataset}_{tname}\t1\t{b64(prompt)}\t{b64(setup)}\t{b64(grade)}\n")
+            if not gurl or not tpath:
+                continue
+            repo_key = base64.urlsafe_b64encode(gurl.encode()).decode().rstrip("=")[:24]
+            rdir = os.path.join(cache_root, repo_key)
+            if not os.path.exists(os.path.join(rdir, ".git")):
+                subprocess.run(["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", gurl, rdir],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", rdir, "sparse-checkout", "add", tpath],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            full_tdir = os.path.join(rdir, tpath)
+            inst_file = os.path.join(full_tdir, "instruction.md")
+            test_sh = os.path.join(full_tdir, "tests", "test.sh")
+            if not os.path.exists(inst_file):
+                print(f"[HarborRouter] SKIP {dataset}/{tname}: instruction.md not found after sparse checkout")
+                continue
+            with open(inst_file, "r", encoding="utf-8", errors="replace") as f:
+                prompt = f.read().strip()
+            env_dir = os.path.join(full_tdir, "environment")
+            setup = f"cp -R '{env_dir}/.' . 2>/dev/null || true" if os.path.isdir(env_dir) else "true"
+            if os.path.exists(test_sh):
+                grade = f"bash '{test_sh}' >/dev/null 2>&1 && echo 1.0 || echo 0.0"
+            else:
+                print(f"[HarborRouter] SKIP {dataset}/{tname}: no tests/test.sh real grader")
+                continue
+            rows.append(f"{dataset}\t{safe_id}_{tname}\t1\t{b64(prompt)}\t{b64(setup)}\t{b64(grade)}\n")
+        if not rows:
+            print(f"[HarborRouter] SKIP {dataset}: no locally-gradable tasks extracted (use HARBOR_CONTAINER)")
+            return
         with open(out_tsv, "w", encoding="utf-8") as f:
             f.writelines(rows)
         resp = send_tcp("127.0.0.1", tcp_port, f"RUN_EVAL_FILE {out_tsv}")
-        print(f"[HarborRouter] LOCAL_SEATBELT enqueued {len(rows)} Harbor tasks -> {resp}")
+        print(f"[HarborRouter] LOCAL_SEATBELT enqueued {len(rows)} REAL Harbor tasks -> {resp}")
     else:
         # Native `harbor run` CLI pointing at Maxwell's OpenAI /v1 server!
         harbor_bin = shutil.which("harbor") or os.path.expanduser("~/.local/bin/harbor")
