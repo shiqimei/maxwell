@@ -26,18 +26,23 @@ static mx::array generate(const Engine& model, int batch) {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 4) throw std::invalid_argument("expected CHECKPOINT GROUP_SIZE BITS");
+  bool test_head = argc == 5 && std::string(argv[4]) == "--head";
+  if (argc != 4 && !test_head) throw std::invalid_argument("expected CHECKPOINT GROUP_SIZE BITS [--head]");
   mx::set_default_device(mx::Device::gpu);
   mx::random::seed(42);
   Engine reference(argv[1], true, 0, std::stoi(argv[2]), std::stoi(argv[3]));
+  if (test_head) reference.cache_gate_up();
   auto cached = reference;
-  cached.cache_gate_up();
+  if (test_head) cached.cache_decode_head();
+  else cached.cache_gate_up();
   double worst = 0;
   for (const int rows : {1, 63, 64, 128, 512}) {
     auto x = mx::random::normal({rows, Engine::D_MODEL}, mx::bfloat16);
-    for (int layer = 0; layer < Engine::N_LAYERS; ++layer) {
-      auto a = reference.layers[layer].w_gate_up.forward(x);
-      auto b = cached.layers[layer].w_gate_up.forward(x);
+    for (int layer = 0; layer < (test_head ? 1 : Engine::N_LAYERS); ++layer) {
+      auto a = (test_head ? reference.lm_head : reference.layers[layer].w_gate_up).forward(x);
+      auto b = (test_head ? cached.lm_head : cached.layers[layer].w_gate_up).forward(x);
+      if (test_head && !mx::array_equal(a, b).item<bool>())
+        throw std::runtime_error("lm_head logits changed");
       auto ref = mx::astype(a, mx::float32);
       auto diff = ref - mx::astype(b, mx::float32);
       float error = mx::sqrt(mx::sum(mx::square(diff)) / mx::sum(mx::square(ref))).item<float>();

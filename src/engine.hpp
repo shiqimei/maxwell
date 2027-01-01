@@ -199,6 +199,16 @@ struct MiniCPM5Engine {
 
   void cache_gate_up() { cache_batch_weights(); }
 
+  void cache_decode_head() {
+    if (!is_q4 || lm_head.dense_batch) return;
+    auto t0 = Clock::now();
+    lm_head.cache_for_batches();
+    mx::eval(*lm_head.dense_batch);
+    std::cout << "BF16 lm_head cache from Q" << q_bits << ": +"
+              << lm_head.dense_batch->nbytes() / (1024 * 1024) << " MiB in "
+              << std::setprecision(3) << elapsed_s(t0) << "s\n" << std::flush;
+  }
+
   mx::array fused_swiglu(const mx::array& gu) const {
     int B = gu.shape(0), L = gu.shape(1);
     auto outs = swiglu_kernel(

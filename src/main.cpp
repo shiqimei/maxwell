@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
   bool run_orpo = true;
   bool test_kernels = false;
   bool cache_gate_up = false;
+  bool cache_head = false;
   bool cache_train = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -35,6 +36,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-orpo") run_orpo = false;
     else if (a == "--cache-train") cache_train = true;
     else if (a == "--cache-gate-up") cache_gate_up = true;
+    else if (a == "--cache-head") cache_head = true;
     else if (a == "--test-kernels") test_kernels = true;
   }
 
@@ -44,6 +46,7 @@ int main(int argc, char** argv) {
   mrl::MiniCPM5Engine eng(model_path, use_q4, cluster.rank, q4_group, q_bits);
 
   if (cache_gate_up) eng.cache_gate_up();
+  if (cache_head && local_b >= 64) eng.cache_decode_head();
   if (test_kernels) {
     bool pass = eng.verify_custom_kernels();
     if (cluster.all_sum_scalar(pass ? 1 : 0) != cluster.world_size) return 1;
@@ -75,6 +78,8 @@ int main(int argc, char** argv) {
   }
 
   if (run_orpo) {
+    // Keep the decode cache only where training already uses a dense head.
+    if (!cache_train || cluster.rank != 0) eng.lm_head.dense_batch.reset();
     // Rank 0 runs three pairs and has 64 GB. Leave the 16 GB worker on
     // the smaller cache. Prepare once before warmup, outside timed steps.
     if (cache_train) eng.cache_batch_weights(/*full=*/cluster.rank == 0);
