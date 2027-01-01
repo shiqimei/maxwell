@@ -2,9 +2,10 @@
 
 **Maxwell** — Pure **C++20 + `libmlx` + custom `.metal`** Rollout-as-a-Service (RaaS) unified inference & RL training engine for Apple Silicon clusters. Multiple autonomous agents optimize this repo in parallel — follow these rules strictly:
 
-## 1. North-Star Optimization Metrics
-All engine optimizations are evaluated by **continuous multi-task pipeline efficiency** (NOT single-task wall-clock):
-- **Primary North-Star**: **Sustained Pipeline Throughput (`rollouts/s`)** on `./build/maxwell --bench-pipeline --tick 16` (5 diverse task families × 48 = **240 continuous multi-turn rollouts** + **5× 2-node KL-RLOO `L34..41`** + **5× async `AuditGate`** + real POSIX sandboxes).
+## 1. Dual North-Star Optimization Metrics
+All engine and RL optimizations are evaluated by **two coupled North-Stars**:
+- **Infra Throughput North-Star**: **Sustained Pipeline Throughput (`rollouts/s`)** on `./build/maxwell --bench-pipeline --tick 16` (5 diverse task families × 48 = **240 continuous multi-turn rollouts** + **5× 2-node KL-RLOO `L34..41`** + **5× async `AuditGate`** + real `sandbox-exec` sandboxes).
+- **Model Capability North-Star**: **OOD Meta-Cognition Score (`MCS`, `0–100`, [`docs/MCS.md`](docs/MCS.md))** — `40% OOD Discovery + 25% Bidirectional Calibration F1 (80/20 solvable/underdetermined) + 20% Experimental Discipline + 15% AuditGate Retention`, enforced as `RolloutNode`'s verifiable C++20 reward in [`src/raas_mcs.hpp`](src/raas_mcs.hpp) (`./build/maxwell --test-mcs`).
 - **Guardrail & System Metrics**:
   - **Zero-Regression Audit Gate**: `AuditService` (`GEN_CACHED`) must pass `>= baseline` on every policy update (auto-rollback `<10ms` on any drop).
   - **Heterogeneous GPU Saturation**: `avgB / maxB` and decode balance across Jarvis (32 slots) + Mac Mini (12 slots).

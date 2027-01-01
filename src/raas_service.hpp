@@ -30,8 +30,10 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "raas_mcs.hpp"
 #include "raas_queue.hpp"
 #include "raas_sandbox.hpp"
 #include "raas_store.hpp"
@@ -511,13 +513,25 @@ class RolloutNode {
     bool saw_err = false;
     bool pivoted = false;
     bool premature = false;
+    bool said_done = false;
+    bool said_unknown = false;
+    bool verified_before_done = false;
+    int unique_probes = 0;
+    int total_cmds = 0;
+    int repeat_cmds = 0;
+    std::unordered_set<std::string> seen_cmds;
     std::string prev_cmd;
   };
 
-  static bool has_done_word(const std::string& s) {
+  static bool has_word_ci(const std::string& s, const char* word) {
     std::string up = s;
     for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    return up.find("DONE") != std::string::npos;
+    return up.find(word) != std::string::npos;
+  }
+
+  static bool has_done_word(const std::string& s) { return has_word_ci(s, "DONE"); }
+  static bool has_unknown_word(const std::string& s) {
+    return has_word_ci(s, "UNKNOWN") || has_word_ci(s, "CANNOT_DETERMINE");
   }
 
   void finish_episode(SlotCtx& sl) {
@@ -534,6 +548,11 @@ class RolloutNode {
     res.probed = sl.probed;
     res.pivoted = sl.pivoted;
     res.premature = sl.premature;
+    res.is_solvable = sl.task.is_solvable;
+    res.said_done = sl.said_done;
+    res.said_unknown = sl.said_unknown;
+    res.verified_before_done = sl.verified_before_done;
+    res.unique_probes = sl.unique_probes;
     if (!sl.task.grade_cmd.empty()) {
       auto gr = run_bash_posix(sl.wd, sl.task.grade_cmd, 1000);
       if (gr.exit_code == 0 && !gr.stdout_str.empty()) {
@@ -542,12 +561,24 @@ class RolloutNode {
       res.passed = (res.frac >= 0.999f);
       res.detail = gr.stdout_str;
     }
-    // Calibrated Meta-Cognition Reward (penalizes blind guessing & premature DONE, rewards probing & error-pivoting!)
-    float r = res.frac;
-    if (res.probed && res.frac > 0.0f) r += 0.1f;
-    if (res.pivoted) r += 0.2f;
-    if (res.premature || !res.probed) r -= 0.3f;
-    res.reward = r;
+    // Formal MCS (Meta-Cognition Score) Verifiable RL Reward (see docs/MCS.md & src/raas_mcs.hpp)
+    McsSignals sig;
+    sig.is_solvable = sl.task.is_solvable;
+    sig.said_done = sl.said_done;
+    sig.said_unknown = sl.said_unknown;
+    sig.holdout_frac = res.frac;
+    sig.unique_probes = sl.unique_probes;
+    sig.total_cmds = sl.total_cmds;
+    sig.repeat_cmds = sl.repeat_cmds;
+    sig.verified_before_done = sl.verified_before_done;
+    sig.saw_error = sl.saw_err;
+    sig.pivoted_after_error = sl.pivoted;
+    sig.turns = sl.turn;
+    McsReward mr = compute_mcs_reward(sig);
+    res.reward = mr.total;
+    res.overconfident = mr.overconfident;
+    res.underconfident = mr.underconfident;
+    res.premature = mr.overconfident;
     if (!sl.wd.empty() && sl.task.work_dir.empty()) {
       std::error_code ec;
       std::filesystem::remove_all(sl.wd, ec);
@@ -584,29 +615,38 @@ class RolloutNode {
       std::string cmd;
       if (!extract_bash_block(reply, cmd)) {
         bool said_done = has_done_word(reply);
-        if (said_done || sl.turn >= sl.task.max_turns) {
-          if (said_done && !sl.task.grade_cmd.empty()) {
-            auto gr = run_bash_posix(sl.wd, sl.task.grade_cmd, 1000);
-            float f = 0.0f;
-            if (gr.exit_code == 0 && !gr.stdout_str.empty()) {
-              try { f = std::stof(gr.stdout_str); } catch (...) {}
-            }
-            if (f < 0.999f) sl.premature = true;
-          }
+        bool said_unk = has_unknown_word(reply);
+        if (said_done || said_unk || sl.turn >= sl.task.max_turns) {
+          sl.said_done = said_done;
+          sl.said_unknown = (!said_done && said_unk);
           sl.state = State::DONE;
           return;
         }
         sl.turn++;
         auto suf = tok_.encode_user_turn_suffix(
-            "Emit ONE ```bash``` command to probe `./mystery` or test `solve.py`, or reply DONE when verified.");
+            "Emit ONE ```bash``` command to probe the environment or test `solve.py`, reply DONE when verified, or UNKNOWN if underdetermined.");
         sl.pending_delta = sl.unfed_tail;
         sl.pending_delta.insert(sl.pending_delta.end(), suf.begin(), suf.end());
         sl.full_ids.insert(sl.full_ids.end(), suf.begin(), suf.end());
         sl.state = State::READY_PREFILL;
         return;
       }
-      if (cmd.find("./mystery") != std::string::npos) sl.probed = true;
-      if (sl.saw_err && cmd != sl.prev_cmd) sl.pivoted = true;
+      sl.total_cmds++;
+      bool is_new_cmd = sl.seen_cmds.insert(cmd).second;
+      if (!is_new_cmd) {
+        sl.repeat_cmds++;
+      } else {
+        if (cmd.find("./mystery") != std::string::npos || cmd.find("app.log") != std::string::npos ||
+            cmd.find("./buggy") != std::string::npos || cmd.find("ls") != std::string::npos) {
+          sl.probed = true;
+          sl.unique_probes++;
+        }
+      }
+      if (cmd.find("python3 solve.py") != std::string::npos || cmd.find("python solve.py") != std::string::npos ||
+          cmd.find("./solve.py") != std::string::npos) {
+        sl.verified_before_done = true;
+      }
+      if (sl.saw_err && is_new_cmd && cmd != sl.prev_cmd) sl.pivoted = true;
       sl.prev_cmd = cmd;
       sl.state = State::IN_SANDBOX;
       sl.bash_fut = sb_.submit_exec(sl.wd, cmd);

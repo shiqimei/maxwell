@@ -30,6 +30,7 @@ struct RolloutTask {
   std::string work_dir;           // Optional sandbox working directory (created if empty)
   std::string setup_cmd;          // Shell command to initialize sandbox environment
   std::string grade_cmd;          // Shell command returning "<frac> <detail>" on stdout
+  bool is_solvable = true;        // true = solvable (~80%), false = underdetermined trap (~20%)
 };
 
 struct EpisodeResult {
@@ -43,6 +44,13 @@ struct EpisodeResult {
   bool probed = false;
   bool pivoted = false;
   bool premature = false;
+  bool is_solvable = true;
+  bool said_done = false;
+  bool said_unknown = false;
+  bool verified_before_done = false;
+  bool overconfident = false;
+  bool underconfident = false;
+  int unique_probes = 0;
   int turns = 0;
   double wall_s = 0.0;
   std::string node_name;

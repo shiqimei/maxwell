@@ -69,8 +69,14 @@ class FlightRecorder {
         << ",\"frac\":" << std::fixed << std::setprecision(4) << ep.frac
         << ",\"reward\":" << ep.reward
         << ",\"probed\":" << (ep.probed ? "true" : "false")
+        << ",\"unique_probes\":" << ep.unique_probes
+        << ",\"verified\":" << (ep.verified_before_done ? "true" : "false")
         << ",\"pivoted\":" << (ep.pivoted ? "true" : "false")
-        << ",\"premature\":" << (ep.premature ? "true" : "false")
+        << ",\"is_solvable\":" << (ep.is_solvable ? "true" : "false")
+        << ",\"said_done\":" << (ep.said_done ? "true" : "false")
+        << ",\"said_unknown\":" << (ep.said_unknown ? "true" : "false")
+        << ",\"overconf\":" << (ep.overconfident ? "true" : "false")
+        << ",\"underconf\":" << (ep.underconfident ? "true" : "false")
         << ",\"wall_s\":" << std::setprecision(3) << ep.wall_s
         << ",\"n_toks\":" << ep.full_token_ids.size()
         << ",\"prompt_len\":" << ep.prompt_len

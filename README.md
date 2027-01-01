@@ -19,6 +19,10 @@ flowchart LR
 
 ## North-Star Metrics (Jarvis M4 Pro + Mac Mini M4, `MiniCPM5-2B`)
 
+Maxwell tracks a **Dual North-Star**:
+- **Infra Throughput North-Star**: Sustained Multi-Task Pipeline Throughput (`rollouts/s`).
+- **Model Capability North-Star**: **Meta-Cognition Score ([`MCS`](docs/MCS.md), `0–100`)** — `40% OOD Discovery + 25% Bidirectional Calibration F1 (80/20 solvable/underdetermined) + 20% Experimental Discipline + 15% AuditGate Retention`, implemented as `RolloutNode`'s verifiable C++20 RL reward in [`src/raas_mcs.hpp`](src/raas_mcs.hpp).
+
 | Metric | Current Best | Target / Guardrail |
 |---|---:|---|
 | **Sustained Pipeline Throughput** (`--bench-pipeline --tick 16`, 5 families × 48 = 240 rollouts + 5× KL-RLOO + 5× Async `AuditGate`) | **`2.13 rollouts/s`** (`112.76s`, `38,222` gtok = **`339.0 tok/s`**) | **Primary North-Star** (`+20.3%` vs `v24`!) |
@@ -73,6 +77,7 @@ echo "ADD_WORKER mac3 192.168.1.140 9101 16" | nc 127.0.0.1 9100
 - [`src/engine.hpp`](src/engine.hpp) & [`src/kernels.hpp`](src/kernels.hpp) — Fused `.metal` kernels (`SwiGLU`, `Res+RMSNorm`, `QKV+RoPE`, `SpecVerify`, `TrainResRMSNorm`) + MLX 0.30–0.33 `sdpa_compat`
 - [`src/rl_worker.cpp`](src/rl_worker.cpp) — Persistent GPU worker: Continuous `SlotPool` (`POOL_*`, `compact_pool_left`, `K=4` SpecDecode), `PREFIX_WARM`/`GEN_PREFIX`, `GEN_CACHED`, `GET/PUT/AVG_LORA_BIN`, `--listen` TCP mode
 - [`src/tokenizer.hpp`](src/tokenizer.hpp) — Standalone C++20 ByteLevel BPE tokenizer (`0.09s` load, 100% bit-exact with HuggingFace `AutoTokenizer`)
+- [`src/raas_mcs.hpp`](src/raas_mcs.hpp) — Formal **Meta-Cognition Score (`MCS`)** verifiable RL reward & 80/20 Nash Equilibrium self-test ([`docs/MCS.md`](docs/MCS.md))
 - [`src/raas_queue.hpp`](src/raas_queue.hpp) — Thread-safe priority `TaskQueue` & `K`-group `ReplayQueue`
 - [`src/raas_sandbox.hpp`](src/raas_sandbox.hpp) — Async POSIX `fork/execvp/poll` sandbox pool with `setrlimit` & anti-cheat command guard
 - [`src/raas_service.hpp`](src/raas_service.hpp) — Heterogeneous `RolloutNode` (real multi-turn text loop) & `TrainerService` (Staleness `<=1` + 2-node KL-RLOO `L34..41`)
