@@ -494,6 +494,12 @@ int main(int argc, char** argv) {
       }
       if (path == "/api/datasets") return {"application/json", recorder.datasets_json()};
       if (path == "/api/evals") return {"application/json", recorder.evals_json(telemetry.audit_passed.load(), std::max(1, telemetry.audit_total.load()))};
+      if (path == "/api/harbor/registry") {
+        std::ifstream cfs("/tmp/maxwell/evals/harbor_catalog.json", std::ios::binary);
+        if (!cfs) return {"application/json", "{\"total_datasets\":0,\"datasets\":[]}"};
+        std::string buf((std::istreambuf_iterator<char>(cfs)), std::istreambuf_iterator<char>());
+        return {"application/json", std::move(buf)};
+      }
       if (path == "/api/tasks") return {"application/json", recorder.tasks_json()};
       if (path == "/api/jobs") {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
@@ -522,6 +528,37 @@ int main(int argc, char** argv) {
         return {"application/json", recorder.trial_trajectory_json(tid)};
       }
       return {"application/json", ""};
+    });
+    http_srv->set_post_api_callback([&](const std::string& path, const std::string& body) -> std::string {
+      if (path == "/api/evals/run") {
+        std::string ds = http_json::extract_str_field(body, "dataset");
+        int n_samp = 10;
+        size_t np = body.find("\"n\"");
+        if (np != std::string::npos) {
+          size_t col = body.find(':', np);
+          if (col != std::string::npos) {
+            try { n_samp = std::clamp(std::stoi(body.substr(col + 1)), 1, 200); } catch (...) {}
+          }
+        }
+        if (ds.empty()) return "{\"ok\":false,\"error\":\"missing dataset\"}";
+        // Sanitize dataset name (alnum, -, _, /, .)
+        for (char c : ds) {
+          if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_' && c != '/' && c != '.') {
+            return "{\"ok\":false,\"error\":\"invalid dataset name\"}";
+          }
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+          std::string ns = std::to_string(n_samp);
+          std::string tp = std::to_string(port > 0 ? port : 9100);
+          std::string hp = std::to_string(http_port > 0 ? http_port : 5173);
+          const char* argv[] = {"python3", "/tmp/maxwell/scripts/harbor_router.py", "run", ds.c_str(), ns.c_str(), tp.c_str(), hp.c_str(), nullptr};
+          execvp("python3", const_cast<char* const*>(argv));
+          _exit(127);
+        }
+        return "{\"ok\":true,\"dataset\":\"" + store_json_esc(ds) + "\",\"n\":" + std::to_string(n_samp) + "}";
+      }
+      return "{\"ok\":false,\"error\":\"not found\"}";
     });
     if (port == 0 && !bench_144 && !bench_pipeline) {
       http_srv->run_forever();

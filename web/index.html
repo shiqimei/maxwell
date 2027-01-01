@@ -584,6 +584,36 @@
           </div>
         </div>
 
+        <div class="card" style="margin-bottom:18px;">
+          <div class="card-title">
+            <span>Harbor Full Registry (All 80+ Datasets) · Dual-Sandbox Auto-Router</span>
+            <span class="mono muted" id="harbor-reg-meta">Loading Harbor registry...</span>
+          </div>
+          <div class="toolbar">
+            <input class="search-input" id="harbor-search" placeholder="Search all 80 Harbor datasets..." oninput="renderHarborRegistry()" />
+            <select class="btn" id="harbor-route-filter" onchange="renderHarborRegistry()">
+              <option value="all">All Routes</option>
+              <option value="LOCAL_SEATBELT">⚡ Local Seatbelt (Fastest)</option>
+              <option value="HARBOR_CONTAINER">🐳 Harbor CLI Container</option>
+            </select>
+            <select class="btn" id="harbor-sample-n">
+              <option value="5">Sample 5</option>
+              <option value="10" selected>Sample 10</option>
+              <option value="25">Sample 25</option>
+            </select>
+          </div>
+          <div class="table-wrap" style="max-height:360px;overflow-y:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Harbor Dataset</th><th>Ver</th><th>Tasks</th><th>Auto-Routed Sandbox</th><th>Description</th><th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="harbor-reg-body"><tr><td colspan="6" class="empty">Loading Harbor registry...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="card">
           <div class="card-title">
             <span>Eval Trials (Click any trial to inspect full Agent Trajectory)</span>
@@ -627,6 +657,7 @@
     let cachedTasks = [];
     let cachedTrials = [];
     let cachedEvalTrials = [];
+    let cachedHarborReg = [];
 
     const VIEW_TITLES = {
       pipeline: 'Live Pipeline Observatory',
@@ -986,10 +1017,59 @@
         </tr>`).join('') : '<tr><td colspan="10" class="empty">No eval trials yet</td></tr>';
     }
 
+    async function fetchHarborRegistry() {
+      try {
+        const d = await (await fetch('/api/harbor/registry')).json();
+        cachedHarborReg = d.datasets || [];
+        document.getElementById('harbor-reg-meta').textContent =
+          `${d.total_datasets || 0} datasets · ⚡ ${d.local_seatbelt_count || 0} Seatbelt · 🐳 ${d.harbor_container_count || 0} Harbor CLI (${d.harbor_cli_installed ? 'installed' : 'missing'})`;
+        renderHarborRegistry();
+      } catch (e) {}
+    }
+
+    function renderHarborRegistry() {
+      const q = (document.getElementById('harbor-search')?.value || '').toLowerCase();
+      const rf = document.getElementById('harbor-route-filter')?.value || 'all';
+      const rows = cachedHarborReg.filter(r => {
+        if (rf !== 'all' && r.sandbox_route !== rf) return false;
+        if (q && !`${r.name} ${r.description}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      document.getElementById('harbor-reg-body').innerHTML = rows.length ? rows.map(r => {
+        const isFast = r.sandbox_route === 'LOCAL_SEATBELT';
+        return `<tr>
+          <td><strong>${esc(r.name)}</strong></td>
+          <td>${esc(r.version)}</td>
+          <td>${r.tasks_count}</td>
+          <td>${isFast ? '<span class="pill green">⚡ LOCAL_SEATBELT</span>' : '<span class="pill blue">🐳 HARBOR_CLI</span>'}</td>
+          <td style="font-family:var(--sans);max-width:420px;white-space:normal;">${esc(r.description)}</td>
+          <td><button class="btn" onclick="triggerHarborEval('${esc(r.name)}', this)">Run Eval</button></td>
+        </tr>`;
+      }).join('') : '<tr><td colspan="6" class="empty">No matching Harbor datasets</td></tr>';
+    }
+
+    async function triggerHarborEval(ds, btn) {
+      const n = Number(document.getElementById('harbor-sample-n')?.value || 10);
+      btn.disabled = true;
+      btn.textContent = 'Enqueued...';
+      try {
+        await fetch('/api/evals/run', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({dataset: ds, n})
+        });
+        setTimeout(() => { btn.disabled = false; btn.textContent = 'Run Eval'; refreshAll(); }, 2500);
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = 'Retry';
+      }
+    }
+
     async function refreshAll() {
       await Promise.all([fetchPipeline(), fetchDatasets(), fetchTasks(), fetchJobs(), fetchTrials(), fetchEvals()]);
     }
 
+    fetchHarborRegistry();
     refreshAll();
     setInterval(() => { if (polling) refreshAll(); }, 1500);
   </script>

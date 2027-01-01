@@ -278,6 +278,7 @@ class OpenAIHttpServer {
 
   void set_metrics_callback(std::function<std::string(bool)> cb) { metrics_cb_ = std::move(cb); }
   void set_api_callback(std::function<std::pair<std::string, std::string>(const std::string&)> cb) { api_cb_ = std::move(cb); }
+  void set_post_api_callback(std::function<std::string(const std::string&, const std::string&)> cb) { post_api_cb_ = std::move(cb); }
 
   void run_forever() {
     int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -413,6 +414,13 @@ class OpenAIHttpServer {
         close(cfd);
         return;
       }
+    }
+
+    if (first_line.find("POST /api/evals/run") == 0 && post_api_cb_) {
+      std::string out = post_api_cb_("/api/evals/run", body);
+      send_http(cfd, "200 OK", "application/json", out);
+      close(cfd);
+      return;
     }
 
     bool is_responses = (first_line.find("POST /v1/responses") == 0);
@@ -618,6 +626,7 @@ class OpenAIHttpServer {
   std::unordered_map<std::string, std::vector<http_json::ChatMsg>> resp_history_;
   std::function<std::string(bool)> metrics_cb_;
   std::function<std::pair<std::string, std::string>(const std::string&)> api_cb_;
+  std::function<std::string(const std::string&, const std::string&)> post_api_cb_;
 };
 
 }  // namespace mrl::raas
