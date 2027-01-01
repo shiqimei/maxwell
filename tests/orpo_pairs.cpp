@@ -31,7 +31,7 @@ static mx::array flatten(const OrpoStep& step) {
 }
 
 static bool compare(MiniCPM5Engine& engine, const ClusterContext& cluster,
-                    bool mixed, std::uint64_t seed, bool reverse) {
+                    bool mixed, std::uint64_t seed, bool reverse, bool cache = false) {
   constexpr int steps = 4;
   auto run = [&](OrpoOptions options) {
     std::vector<OrpoStep> saved;
@@ -40,12 +40,15 @@ static bool compare(MiniCPM5Engine& engine, const ClusterContext& cluster,
     std::cout << std::fixed << std::setprecision(3) << "rank " << cluster.rank << " seed " << seed
               << (options.prompts == PromptMode::shared ? " shared" : " paired")
               << (options.bf16_blocks ? " BF16 blocks " : " standard ")
+              << (cache ? (engine.train_head_fp32 ? "full cache " : "packed head ") : "")
               << speed << " input tok/s, peak " << mx::get_peak_memory()/1048576.0 << " MiB\n" << std::flush;
     return saved;
   };
   OrpoOptions reference{mixed ? PromptMode::shared : PromptMode::paired, false, seed};
   OrpoOptions candidate{PromptMode::shared, mixed, seed};
+  if (cache) reference = candidate = OrpoOptions{PromptMode::shared, true, seed, 2};
   auto ref = run(reverse ? candidate : reference);
+  if (cache) engine.cache_all_for_training();
   auto trial = run(reverse ? reference : candidate);
   if (reverse) std::swap(ref, trial);
   bool ok = ref.size() == steps && trial.size() == steps;
@@ -60,7 +63,8 @@ static bool compare(MiniCPM5Engine& engine, const ClusterContext& cluster,
     ok = (mx::isfinite(rel) && mx::isfinite(loss_error) && mx::isfinite(cosine) &&
           (rel < (mixed ? 0.01f : 2e-5f)) && (loss_error < (mixed ? 0.02f : 5e-5f)) &&
           (cosine > 0.99995f)).item<bool>();
-    if (mixed) {
+    if (cache) ok &= (mx::array_equal(a, b) && mx::array_equal(ref[i].loss, trial[i].loss)).item<bool>();
+    if (mixed || cache) {
       for (const auto& grad : trial[i].gradients) ok &= grad.dtype() == mx::float32;
       ok &= trial[i].loss.dtype() == mx::float32;
     }
@@ -73,21 +77,24 @@ static bool compare(MiniCPM5Engine& engine, const ClusterContext& cluster,
 
 int main(int argc, char** argv) {
   if (argc < 3 || std::string(argv[1]) != "--model")
-    throw std::invalid_argument("expected --model CHECKPOINT [--backend ring] [--bf16-blocks]");
+    throw std::invalid_argument("expected --model CHECKPOINT [--backend ring] [--bf16-blocks | --cache-train-all]");
   std::string backend = "any";
   bool mixed = false;
+  bool cache = false;
   for (int i = 3; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--backend" && i+1 < argc) backend = argv[++i];
     else if (arg == "--bf16-blocks") mixed = true;
+    else if (arg == "--cache-train-all") cache = true;
     else throw std::invalid_argument("unexpected argument " + arg);
   }
   mx::set_default_device(mx::Device::gpu);
   check_layout();
   auto cluster = ClusterContext::init(backend);
   MiniCPM5Engine engine(argv[2], true, cluster.rank, 128, 4);
-  engine.cache_batch_weights(cluster.rank == 0);
+  engine.cache_batch_weights(cluster.rank == 0, /*include_head=*/!cache);
   if (cluster.all_sum_scalar(engine.verify_custom_kernels()) != cluster.world_size) return 1;
+  if (cache) return compare(engine, cluster, false, 20270170, false, true) ? 0 : 1;
   if (!compare(engine, cluster, mixed, 20270170, false)) return 1;
   if (mixed && !compare(engine, cluster, true, 7319, true)) return 1;
   if (mixed && !compare(engine, cluster, true, 616, false)) return 1;

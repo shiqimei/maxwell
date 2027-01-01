@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -116,6 +117,7 @@ struct MiniCPM5Engine {
   mx::array embed_w{0};
   mx::array final_norm{0};
   LinearWeight lm_head;
+  std::optional<mx::array> train_head_fp32;
   std::vector<LayerWeights> layers;
 
   mx::fast::CustomKernelFunction swiglu_kernel;
@@ -186,7 +188,7 @@ struct MiniCPM5Engine {
 
   // Materialize from the packed data only once. Keep the adapter trainable,
   // and reuse only frozen base matrices. These caches live with this model.
-  void cache_batch_weights(bool full = false) {
+  void cache_batch_weights(bool full = false, bool include_head = true) {
     if (!is_q4) return;
     auto t0 = Clock::now();
     std::vector<mx::array> cached;
@@ -205,7 +207,7 @@ struct MiniCPM5Engine {
         prepare(layer.w_down);
       }
     }
-    if (full) prepare(lm_head);
+    if (full && include_head) prepare(lm_head);
     if (cached.empty()) return;
     mx::eval(cached);
     std::cout << "BF16 " << (full ? "training" : "gate/up") << " cache from Q"
@@ -214,6 +216,20 @@ struct MiniCPM5Engine {
   }
 
   void cache_gate_up() { cache_batch_weights(); }
+
+  void cache_all_for_training() {
+    if (!is_q4) return;
+    cache_batch_weights(/*full=*/true, /*include_head=*/false);
+    if (train_head_fp32) return;
+    // The FP32 vocabulary projection uses FP32 scale and bias arithmetic.
+    // Expanding in BF16 first would introduce another rounding step.
+    train_head_fp32 = mx::dequantize(lm_head.w, mx::astype(lm_head.scales, mx::float32),
+                                     mx::astype(lm_head.biases, mx::float32),
+                                     lm_head.group_size, lm_head.bits);
+    mx::eval(*train_head_fp32);
+    std::cout << "FP32 training lm_head cache: +" << train_head_fp32->nbytes() / 1048576
+              << " MiB\n" << std::flush;
+  }
 
   void cache_decode_head() {
     if (!is_q4 || lm_head.dense_batch) return;
@@ -607,11 +623,15 @@ struct MiniCPM5Engine {
   double bench_distributed_orpo(
       const ClusterContext& cluster, int seq_len, int n_steps, int lora_start,
       OrpoOptions opts, std::vector<OrpoStep>* audit = nullptr) const {
+    // Metal grid widths for the frozen SwiGLU dispatch are signed ints.
+    if (seq_len < 3 || opts.rank0_pairs < 1 ||
+        opts.rank0_pairs > std::numeric_limits<int>::max() / (2LL * (seq_len - 1) * D_FF))
+      throw std::invalid_argument("invalid sequence length or pair count for the Metal grid");
     const auto mode = opts.prompts;
     const int R = LORA_RANK;
     const float LORA_SCALE = 2.0f / static_cast<float>(R);
     const float LR = 1.5e-5f;
-    const int local_pairs = (cluster.world_size > 1 && cluster.rank == 0) ? 3 : 1;
+    const int local_pairs = (cluster.world_size > 1 && cluster.rank == 0) ? opts.rank0_pairs : 1;
     const int B_train = local_pairs * 2;
     const int total_pairs_per_step = static_cast<int>(cluster.all_sum_scalar(static_cast<double>(local_pairs)));
     const int prompt_len = seq_len / 2;
@@ -704,7 +724,10 @@ struct MiniCPM5Engine {
         x = mx::add(x, LW.w_down.forward(train_swiglu(gu)));
       }
       mx::array x_asst = layout.answers(x);
-      mx::array logits = lm_head.forward(mx::fast::rms_norm(x_asst, final_norm, RMS_EPS));
+      auto normalized = mx::fast::rms_norm(x_asst, final_norm, RMS_EPS);
+      auto logits = train_head_fp32 && normalized.dtype() == mx::float32
+          ? mx::matmul(normalized, mx::transpose(*train_head_fp32))
+          : lm_head.forward(normalized);
       mx::array ce = mx::fast::cross_entropy(logits, tgt_asst);
       mx::array mean_lp = mx::negative(mx::mean(ce, 1));
 

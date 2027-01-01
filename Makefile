@@ -60,3 +60,8 @@ test-orpo-pairs: build/test_orpo_pairs
 test-orpo-mixed: build/test_orpo_pairs
 	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
 	./$< --model "$(MODEL)" --bf16-blocks
+
+.PHONY: test-orpo-cache
+test-orpo-cache: build/test_orpo_pairs
+	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
+	./$< --model "$(MODEL)" --cache-train-all

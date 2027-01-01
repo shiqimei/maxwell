@@ -14,6 +14,7 @@ struct OrpoOptions {
   PromptMode prompts = PromptMode::independent;
   bool bf16_blocks = false;
   std::uint64_t seed = 20270170;
+  int rank0_pairs = 3;
 };
 
 struct OrpoStep {

@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v15`)
+## Performance Progression (`v0` Baseline → `v16`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -25,6 +25,21 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v13-12`** | Same configuration, 12 timed ORPO steps | `156.6 tok/s` | `709.8 tok/s` | `1,823.3 tok/s` | `1,030.7 tok/s` Q4 |
 | **`v14`** | Same-pair ORPO comparison, 4 steps | — | — | — | **`1,339.1 tok/s` Q4** |
 | **`v15`** | Shared prompts, BF16 blocks, 12 steps | `156.0 tok/s` | `832.0 tok/s` | `1,822.9 tok/s` | **`1,491.1 tok/s` Q4** |
+| **`v16`** | 2:1 ORPO, full cache on both ranks | `156.2 tok/s` | `825.0 tok/s` | `1,801.7 tok/s` | **`1,571.9 tok/s` Q4** |
+
+### Two training pairs on M4 Pro and one on M4
+
+Use the following flags on both nodes to reproduce the 12-step benchmark.
+
+```sh
+bash scripts/launch_cluster.sh --q4 --g128 --test-kernels --batch 128 --lora-start 16 --cache-gate-up --cache-train-all --cache-head --orpo-steps 12 --share-prompts --bf16-blocks --rank0-pairs 2
+```
+
+`--rank0-pairs 2` changes the two-node batch from four preference pairs to three per update. Other ranks contribute one pair each. The default remains three pairs on rank 0 in distributed runs. `--cache-train-all` caches every frozen projection on both nodes, expanding the vocabulary weights directly from Q4 into FP32 to match the packed projection's scale and bias arithmetic.
+
+The cluster processed **1.535 pairs/s**, or 1,178.9 input tok/s counting each prompt once. Compared with v15, peak active memory went from 13,254 to 11,032 MiB on the Pro and from 6,141 to 8,891 MiB on the Mini. Keep the v15 split if four pairs per update are required.
+
+In a separate four-step 2:1 comparison, the full cache increased throughput from 1,396.7 to 1,577.8 tok/s (+13.0%). The reference used packed vocabulary weights on both nodes and cached only gate/up on the Mini. Both ranks had identical local losses and synchronized gradients across the two runs at every step. Use `make test-orpo-cache MODEL=/path/to/model.safetensors` or launch `build/test_orpo_pairs --model CHECKPOINT --backend ring --cache-train-all` on both ranks.
 
 ### Optional mixed precision for ORPO
 

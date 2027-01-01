@@ -25,6 +25,7 @@ int main(int argc, char** argv) {
   bool cache_gate_up = false;
   bool cache_head = false;
   bool cache_train = false;
+  bool cache_train_all = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -35,12 +36,13 @@ int main(int argc, char** argv) {
     else if (a == "--g128") q4_group = 128;
     else if (a == "--batch" && i + 1 < argc) batch = std::stoi(argv[++i]);
     else if (a == "--lora-start" && i + 1 < argc) lora_start = std::stoi(argv[++i]);
-    else if (a == "--orpo-steps") {
+    else if (a == "--orpo-steps" || a == "--rank0-pairs") {
       std::string value = i + 1 < argc ? argv[++i] : "";
       const auto end = value.data() + value.size();
-      auto result = std::from_chars(value.data(), end, orpo_steps);
-      if (result.ec != std::errc{} || result.ptr != end) {
-        std::cerr << "Expected an integer after --orpo-steps\n";
+      int& target = a == "--orpo-steps" ? orpo_steps : orpo.rank0_pairs;
+      auto result = std::from_chars(value.data(), end, target);
+      if (result.ec != std::errc{} || result.ptr != end || target <= 0) {
+        std::cerr << "Expected a positive integer after " << a << "\n";
         return 2;
       }
     }
@@ -50,6 +52,7 @@ int main(int argc, char** argv) {
     else if (a == "--share-prompts") orpo.prompts = mrl::PromptMode::shared;
     else if (a == "--bf16-blocks") orpo.bf16_blocks = true;
     else if (a == "--cache-train") cache_train = true;
+    else if (a == "--cache-train-all") cache_train_all = true;
     else if (a == "--cache-gate-up") cache_gate_up = true;
     else if (a == "--cache-head") cache_head = true;
     else if (a == "--test-kernels") test_kernels = true;
@@ -100,11 +103,9 @@ int main(int argc, char** argv) {
   }
 
   if (run_orpo) {
-    // Keep the decode cache only where training already uses a dense head.
-    if (!cache_train || cluster.rank != 0) eng.lm_head.dense_batch.reset();
-    // Rank 0 runs three pairs and has 64 GB. Leave the 16 GB worker on
-    // the smaller cache. Prepare once before warmup, outside timed steps.
-    if (cache_train) eng.cache_batch_weights(/*full=*/cluster.rank == 0);
+    if (cache_train_all || !cache_train || cluster.rank != 0) eng.lm_head.dense_batch.reset();
+    if (cache_train_all) eng.cache_all_for_training();
+    else if (cache_train) eng.cache_batch_weights(/*full=*/cluster.rank == 0);
     mlx::core::reset_peak_memory();
     constexpr int seq_len = 512;
     constexpr int prompt_len = seq_len / 2;
@@ -129,7 +130,9 @@ int main(int argc, char** argv) {
                 << " nodes, L" << lora_start << "..41, all_sum): "
                 << std::fixed << std::setprecision(1) << train_tok_s << " train tok/s ("
                 << std::setprecision(2) << flops * train_tok_s / 1e12 << " effective TFLOPS, "
-                << orpo_steps << " timed steps)\n"
+                << orpo_steps << " timed steps, "
+                << (cluster.world_size > 1 ? orpo.rank0_pairs + cluster.world_size - 1 : 1)
+                << " pairs/step)\n"
                 << std::flush;
     }
   }
