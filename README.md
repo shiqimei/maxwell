@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v22`)
+## Performance Progression (`v0` Baseline → `v23`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -36,6 +36,26 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v22-G`** | [Mini greedy generation](#greedy-rollouts-with-prefill), 219.9 → 227.3 tok/s | — | — | — | — |
 | **`v22-T`** | [Mini compact ORPO tail](#compact-tail-on-the-mac-mini), 584.4 → 593.0 input tok/s | — | — | — | — |
 | **`v22`** | [Compact ORPO tail](#compact-orpo-tail) | `156.1 tok/s` | `711.9 tok/s` | `1,948.4 tok/s` | **`1,775.7 tok/s` Q4** |
+| **`v23`** | [256/128 decode with projection tiles](#two-node-decode-with-projection-tiles) | — | — | **`2,039.2 tok/s`** | — |
+
+### Two-node decode with projection tiles
+
+The two Macs delivered **2,039.2 tok/s** (9.38 effective TFLOPS) with 256 requests on the Pro and 128 on the Mini. The Mini executes its attention output and MLP down projections in groups of 64 rows. The rest of the model sees the full batch. The default stays at 128/64 for lower latency.
+
+| Batch Pro / Mini | Sum of independent rates | tok/s Pro / Mini | ms/step Pro / Mini | Peak active MiB Pro / Mini |
+|---|---:|---:|---:|---:|
+| 128 / 64 (v22) | 1,948.4 | 1,290.8 / 657.6 | 99.2 / 97.3 | 7,826 / 6,894 |
+| 256 / 128 | 2,039.2 | 1,369.7 / 669.5 | 186.9 / 191.2 | 9,567 / 7,771 |
+
+The chart uses the lower of 2,039.78 and 2,039.22 tok/s from the ascending passes of two sweeps. These are 64-step decode measurements with four warmup steps and 256 zero-filled KV positions. A training job shared the Pro on the reverse passes, which reached 1,528.05 and 1,622.73 tok/s. The history retains every point. The comparison with v22 is across runs. Throughput at 512/256 still needs an isolated repeat.
+
+Both ranks passed kernel checks. All 6,144 teacher-forced next-token IDs and all newly written KV rows across 42 layers matched the smaller batches at 256/128. The same check passed at 512/256 for 12,288 IDs with projection tiles. The faster untiled 512/256 measurements are excluded because the Mini changed predictions.
+
+```sh
+bash scripts/launch_cluster.sh --q4 --g128 --cache-decode-all --cache-head --test-kernels --projection-batch 256/64 --decode-sweep 128,256,512,512,256,128
+```
+
+For one configuration replace the sweep with `--batch 256/128`. To check outputs build `make build/test_decode_width` on each Mac and run `build/test_decode_width --model CHECKPOINT --backend ring 128 256 256/64` with the rank and hostfile variables.
 
 ### Compact ORPO tail
 
