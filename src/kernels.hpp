@@ -271,4 +271,117 @@ inline mx::array train_swiglu(const mx::array& gu) {
   return fn({gu})[0];
 }
 
+// Kernel 6: Differentiable Fused Residual Add + RMSNorm + BF16 Cast (custom_vjp).
+// Fuses `x_out = x + delta; h_out = bf16(rms_norm(x_out, w, 1e-6))` into ONE forward Metal dispatch
+// and ONE backward Metal dispatch (skipping frozen `dw` reduction) — eliminates ~312 dispatches/step!
+inline auto make_train_res_rmsnorm_bf16() {
+  const std::string fwd_src = R"(
+    constexpr uint TG = 256;
+    threadgroup float sdata[TG / 32];
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint base = row * D;
+
+    float ss = 0.0f;
+    for (uint c = tid; c < D; c += TG) {
+      float v = static_cast<float>(x[base + c]) + static_cast<float>(delta[base + c]);
+      x_out[base + c] = static_cast<To>(v);
+      ss += v * v;
+    }
+    float sg_s = simd_sum(ss);
+    if (lane == 0) sdata[sg] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float v = (lane < (TG / 32)) ? sdata[lane] : 0.0f;
+      float tot = simd_sum(v);
+      if (lane == 0) {
+        float ir = metal::rsqrt(tot / static_cast<float>(D) + 1e-6f);
+        sdata[0] = ir;
+        inv_rms[row] = ir;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ir = sdata[0];
+    for (uint c = tid; c < D; c += TG) {
+      float v = static_cast<float>(x_out[base + c]) * ir * static_cast<float>(w[c]);
+      h_out[base + c] = static_cast<bfloat16_t>(v);
+    }
+  )";
+  const std::string bwd_src = R"(
+    constexpr uint TG = 256;
+    threadgroup float sdata[TG / 32];
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint base = row * D;
+    float ir = inv_rms[row];
+
+    float local_dot = 0.0f;
+    for (uint c = tid; c < D; c += TG) {
+      float xv = static_cast<float>(x_out[base + c]);
+      float dh = static_cast<float>(dh_out[base + c]) * static_cast<float>(w[c]);
+      local_dot += dh * xv;
+    }
+    float sg_d = simd_sum(local_dot);
+    if (lane == 0) sdata[sg] = sg_d;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float v = (lane < (TG / 32)) ? sdata[lane] : 0.0f;
+      float tot = simd_sum(v);
+      if (lane == 0) sdata[0] = tot * ir * ir * ir / static_cast<float>(D);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float coeff = sdata[0];
+
+    for (uint c = tid; c < D; c += TG) {
+      float xv = static_cast<float>(x_out[base + c]);
+      float g = static_cast<float>(dx_out[base + c])
+              + static_cast<float>(dh_out[base + c]) * static_cast<float>(w[c]) * ir
+              - xv * coeff;
+      dx[base + c] = static_cast<Tx>(g);
+      ddelta[base + c] = static_cast<Td>(g);
+    }
+  )";
+  auto fwd = mx::fast::metal_kernel("train_res_rmsnorm_bf16_fwd", {"x", "delta", "w"}, {"x_out", "h_out", "inv_rms"}, fwd_src, "", true);
+  auto bwd = mx::fast::metal_kernel("train_res_rmsnorm_bf16_bwd", {"x_out", "w", "inv_rms", "dx_out", "dh_out"}, {"dx", "ddelta"}, bwd_src, "", true);
+
+  using Arrays = std::vector<mx::array>;
+  return mx::custom_vjp(
+      [fwd](const Arrays& inputs) {
+        const auto& x = inputs[0];
+        const auto& delta = inputs[1];
+        const auto& w = inputs[2];
+        int D = x.shape(-1);
+        int rows = static_cast<int>(x.size() / D);
+        mx::Dtype out_dt = (x.dtype() == mx::float32 || delta.dtype() == mx::float32) ? mx::float32 : x.dtype();
+        return fwd({x, delta, w}, {x.shape(), x.shape(), {rows}}, {out_dt, mx::bfloat16, mx::float32},
+                   {rows * 256, 1, 1}, {256, 1, 1},
+                   {{"To", out_dt}, {"D", D}}, std::nullopt, false, {});
+      },
+      [bwd](const Arrays& inputs, const Arrays& cotangents, const Arrays& outputs) {
+        const auto& x = inputs[0];
+        const auto& delta = inputs[1];
+        const auto& w = inputs[2];
+        int D = x.shape(-1);
+        int rows = static_cast<int>(x.size() / D);
+        auto grads = bwd(
+            {outputs[0], w, outputs[2], cotangents[0], cotangents[1]},
+            {x.shape(), delta.shape()},
+            {x.dtype(), delta.dtype()},
+            {rows * 256, 1, 1}, {256, 1, 1},
+            {{"Tx", x.dtype()}, {"Td", delta.dtype()}, {"D", D}}, std::nullopt, false, {});
+        return Arrays{grads[0], grads[1], mx::zeros_like(w)};
+      });
+}
+
+inline std::pair<mx::array, mx::array> train_res_rmsnorm_bf16(
+    const mx::array& x, const mx::array& delta, const mx::array& w) {
+  static const auto fn = make_train_res_rmsnorm_bf16();
+  auto outs = fn({x, delta, w});
+  return {outs[0], outs[1]};
+}
+
 }  // namespace mrl

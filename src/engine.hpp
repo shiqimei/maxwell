@@ -665,10 +665,35 @@ struct MiniCPM5Engine {
       auto match = mx::logical_and(mx::array_equal(y, y_ref), mx::array_equal(dgu, dgu_ref));
       train_ok &= match.item<bool>();
     }
+    bool train_res_ok = true;
+    {
+      mx::array rx = mx::random::normal({2, 4, D_MODEL}, mx::float32);
+      mx::array rd = mx::random::normal({2, 4, D_MODEL}, mx::bfloat16);
+      mx::array rw = mx::random::normal({D_MODEL}, mx::bfloat16);
+      mx::array dxo = mx::random::normal({2, 4, D_MODEL}, mx::float32);
+      mx::array dho = mx::random::normal({2, 4, D_MODEL}, mx::bfloat16);
+      auto ref_fn = [](const std::vector<mx::array>& in) -> std::vector<mx::array> {
+        mx::array xo = mx::add(in[0], in[1]);
+        mx::array ho = mx::astype(mx::fast::rms_norm(xo, in[2], RMS_EPS), mx::bfloat16);
+        return {xo, ho};
+      };
+      auto our_fn = [](const std::vector<mx::array>& in) -> std::vector<mx::array> {
+        auto [xo, ho] = train_res_rmsnorm_bf16(in[0], in[1], in[2]);
+        return {xo, ho};
+      };
+      auto [yo, go] = mx::vjp(our_fn, {rx, rd, rw}, {dxo, dho});
+      auto [yr, gr] = mx::vjp(ref_fn, {rx, rd, rw}, {dxo, dho});
+      mx::array ef = mx::max(mx::abs(mx::subtract(mx::astype(yo[1], mx::float32), mx::astype(yr[1], mx::float32))));
+      mx::array egx = mx::max(mx::abs(mx::subtract(go[0], gr[0])));
+      mx::array egd = mx::max(mx::abs(mx::subtract(mx::astype(go[1], mx::float32), mx::astype(gr[1], mx::float32))));
+      mx::eval({ef, egx, egd});
+      train_res_ok = (ef.item<float>() < 0.05f) && (egx.item<float>() < 0.05f) && (egd.item<float>() < 0.05f);
+    }
     bool lookup_ok = verify_lookup();
-    bool ok = train_ok && lookup_ok && (e1 < 0.05f) && (e2 < 0.05f) && (e3 < 0.05f) && (acc == 2) && (bon == 30);
+    bool ok = train_ok && train_res_ok && lookup_ok && (e1 < 0.05f) && (e2 < 0.05f) && (e3 < 0.05f) && (acc == 2) && (bon == 30);
     std::cout << "[Kernel Parity Audit] swiglu_err=" << e1 << " res_rmsnorm_err=" << e2
               << " train_swiglu_fwd_vjp=" << (train_ok ? "PASS" : "FAIL")
+              << " train_res_rms_vjp=" << (train_res_ok ? "PASS" : "FAIL")
               << " lookup_kv=" << (!is_q4 || q_bits != 4 ? "n/a" : (lookup_ok ? "PASS" : "FAIL"))
               << " qkv_rope_err=" << e3 << " spec_verify=(acc=" << acc << ",bonus=" << bon
               << ") -> " << (ok ? "PASS" : "FAIL") << "\n" << std::flush;
@@ -759,16 +784,13 @@ struct MiniCPM5Engine {
     // Differentiable ORPO tail: ONLY traces layers [lora_start .. N_LAYERS-1]!
     auto tail_orpo_fn = [&](const mx::array& x_prefix, const std::vector<mx::array>& p) -> std::vector<mx::array> {
       mx::array x = x_prefix;
-      // Narrow only the frozen block inputs. LoRA products promote the
-      // residual to FP32, keeping the head, loss and adapter updates in FP32.
-      auto block_input = [&](const mx::array& h) {
-        return opts.bf16_blocks ? mx::astype(h, mx::bfloat16) : h;
-      };
+      mx::array h = opts.bf16_blocks
+          ? mx::astype(mx::fast::rms_norm(x, layers[lora_start].in_norm, RMS_EPS), mx::bfloat16)
+          : mx::fast::rms_norm(x, layers[lora_start].in_norm, RMS_EPS);
       for (int i = lora_start; i < N_LAYERS; ++i) {
         const auto& LW = layers[i];
         int pi = i - lora_start;
-        mx::array h = mx::fast::rms_norm(x, LW.in_norm, RMS_EPS);
-        mx::array qkv = layout.expand_qkv(LW.w_qkv.forward(block_input(h)));
+        mx::array qkv = layout.expand_qkv(LW.w_qkv.forward(h));
         mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B_train, L, Q_DIM}), {B_train, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
         mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {B_train, L, Q_DIM + KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
         mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {B_train, L, Q_DIM + 2 * KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
@@ -778,11 +800,32 @@ struct MiniCPM5Engine {
         o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B_train, L, Q_DIM});
         o = layout.compact_attention(o);
         mx::array lora_delta = mx::matmul(mx::matmul(o, p[2 * pi]), p[2 * pi + 1]) * LORA_SCALE;
-        x = mx::add(x, mx::add(LW.w_o.forward(o), lora_delta));
+        mx::array attn_delta = mx::add(LW.w_o.forward(o), lora_delta);
 
-        mx::array h2 = mx::fast::rms_norm(x, LW.post_norm, RMS_EPS);
-        mx::array gu = LW.w_gate_up.forward(block_input(h2));
-        x = mx::add(x, LW.w_down.forward(train_swiglu(gu)));
+        mx::array h2{0};
+        if (opts.bf16_blocks) {
+          auto [x1, hn] = train_res_rmsnorm_bf16(x, attn_delta, LW.post_norm);
+          x = x1;
+          h2 = hn;
+        } else {
+          x = mx::add(x, attn_delta);
+          h2 = mx::fast::rms_norm(x, LW.post_norm, RMS_EPS);
+        }
+
+        mx::array gu = LW.w_gate_up.forward(h2);
+        mx::array mlp_delta = LW.w_down.forward(train_swiglu(gu));
+        if (i + 1 < N_LAYERS) {
+          if (opts.bf16_blocks) {
+            auto [x2, h_next] = train_res_rmsnorm_bf16(x, mlp_delta, layers[i + 1].in_norm);
+            x = x2;
+            h = h_next;
+          } else {
+            x = mx::add(x, mlp_delta);
+            h = mx::fast::rms_norm(x, layers[i + 1].in_norm, RMS_EPS);
+          }
+        } else {
+          x = mx::add(x, mlp_delta);
+        }
       }
       mx::array x_asst = layout.answers(x);
       auto normalized = mx::fast::rms_norm(x_asst, final_norm, RMS_EPS);
