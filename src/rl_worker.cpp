@@ -45,7 +45,7 @@ static std::vector<int> read_int_line() {
 }
 
 struct RLWorker {
-  static constexpr int LORA_START = 30;  // Top-12 reasoning-hub layers L30..41 (1.5MB LAN LoRA, ~5.5s 2-node RLOO!)
+  static constexpr int LORA_START = 34;  // Top-8 reasoning-hub layers L34..41 (1.0MB LAN LoRA, ~3.5s RLOO!)
   static constexpr int LORA_RANK = 16;
   static constexpr float LORA_SCALE = 2.0f / static_cast<float>(LORA_RANK);
   static constexpr int EOS1 = 1;
@@ -1256,7 +1256,7 @@ struct RLWorker {
     mx::array q_idx = mx::reshape(mx::arange(0, max_p, mx::int32), {1, 1, max_p, 1});
     mx::array k_idx = mx::reshape(mx::arange(0, max_p, mx::int32), {1, 1, 1, max_p});
     mx::array pref_ok = mx::logical_and(mx::less_equal(k_idx, q_idx), mx::greater_equal(k_idx, pad_arr));
-    mx::array pref_mask = mx::where(pref_ok, mx::array(0.0f, mx::bfloat16), mx::array(-1e9f, mx::bfloat16));
+    mx::array pref_mask = pref_ok;  // Native bool mask (half memory, zero mx::where!)
 
     // Pre-allocate static KV caches
     std::vector<mx::array> k_cache, v_cache;
