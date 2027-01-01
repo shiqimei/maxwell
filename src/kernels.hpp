@@ -3,6 +3,7 @@
 // Compiled JIT inside libmlx via mlx::core::fast::metal_kernel with ZERO Python overhead.
 
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include "mlx/mlx.h"
@@ -112,7 +113,7 @@ inline mx::fast::CustomKernelFunction make_spec_verify_kernel() {
 
 // Kernel 4: Fused QKV Split + Transpose + NeoX RoPE in ONE single Metal pass!
 // Replaces 3x slice + 3x reshape + 3x transpose + 2x rope (11 ops/layer * 42 = 462 ops/tok eliminated!)
-// Input: qkv (B, 1, 2560) = [Q(16*128) | K(2*128) | V(2*128)], pos_arr (1,) int32
+// Input: qkv (B, 1, 2560) = [Q(16*128) | K(2*128) | V(2*128)], pos_arr (1,) for a batch or (B,) for consecutive positions
 // Outputs: q_out (B, 16, 1, 128), k_out (B, 2, 1, 128), v_out (B, 2, 1, 128)
 inline mx::fast::CustomKernelFunction make_fused_qkv_rope_kernel() {
   const std::string src = R"(
@@ -129,7 +130,7 @@ inline mx::fast::CustomKernelFunction make_fused_qkv_rope_kernel() {
 
     if (head < 18u) {
       float inv_freq = metal::pow(5000000.0f, -2.0f * static_cast<float>(pair) / 128.0f);
-      float theta = static_cast<float>(pos_arr[0]) * inv_freq;
+      float theta = static_cast<float>(pos_arr[pos_arr_shape[0] == 1 ? 0u : b]) * inv_freq;
       float c = metal::cos(theta);
       float s = metal::sin(theta);
       float y0 = x0 * c - x1 * s;
@@ -160,6 +161,65 @@ inline mx::fast::CustomKernelFunction make_fused_qkv_rope_kernel() {
       /*ensure_row_contiguous=*/true);
 }
 
+
+// In verification a short block must use the same dot-product reduction as
+// single-token Q4 GEMV. The normal batched projection can round differently.
+// One SIMD group accumulates four output channels for two consecutive inputs.
+inline mx::array lookup_q4(const mx::array& x, const mx::array& packed,
+                           const mx::array& scales, const mx::array& biases, int group) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "lookup_q4_metal", {"activ", "packed", "scales", "biases"}, {"out"}, R"(
+    uint row = (thread_position_in_grid.y * 2 + simdgroup_index_in_threadgroup) * 4;
+    uint lane = thread_index_in_simdgroup;
+    uint start = threadgroup_position_in_grid.x * 2;
+    float sums[2][4] = {};
+    for (uint k = lane * 16; k < D; k += 512) {
+      ushort4 weights[4];
+      float scale[4], bias[4];
+      for (uint r = 0; r < 4; ++r) {
+        uint idx = (row + r) * D + k;
+        weights[r] = reinterpret_cast<const device ushort4*>(packed)[idx / 16];
+        scale[r] = scales[idx / G];
+        bias[r] = biases[idx / G];
+      }
+      for (uint i = 0; i < 2; ++i) {
+        uint a = min(start + i, uint(N - 1)) * D + k;
+        float v[16], sum = 0.0f;
+        for (uint j = 0; j < 16; ++j) v[j] = float(activ[a + j]);
+        // Compensate for the bit positions once, outside the output loop.
+        for (uint j = 0; j < 16; j += 4) {
+          sum += v[j] + v[j+1] + v[j+2] + v[j+3];
+          v[j+1] /= 16.0f;
+          v[j+2] /= 256.0f;
+          v[j+3] /= 4096.0f;
+        }
+        for (uint r = 0; r < 4; ++r) {
+          float product = 0;
+          for (uint j = 0; j < 4; ++j) {
+            uint w = weights[r][j];
+            product += v[4*j] * (w & 0xf) + v[4*j+1] * (w & 0xf0)
+                     + v[4*j+2] * (w & 0xf00) + v[4*j+3] * (w & 0xf000);
+          }
+          sums[i][r] += scale[r] * product + sum * bias[r];
+        }
+      }
+    }
+    for (uint i = 0; i < 2; ++i) {
+      for (uint r = 0; r < 4; ++r) {
+        float z = simd_sum(sums[i][r]);
+        if (!lane && start + i < N) out[(start + i) * O + row + r] = static_cast<T>(z);
+      }
+    }
+  )", "", true);
+  const int n = x.shape(0), d = x.shape(2), out = packed.shape(0);
+  if (n < 1 || x.shape(1) != 1 || d % 512 || out % 8 || (group != 64 && group != 128)
+      || packed.shape(1) != d / 8 || scales.shape(1) != d / group)
+    throw std::invalid_argument("Unsupported Q4 lookup projection shape");
+  return kernel({x, packed, scales, biases}, {{n, 1, out}}, {x.dtype()},
+                {64 * ((n + 1) / 2), out / 8, 1}, {64, 1, 1},
+                {{"T", x.dtype()}, {"N", n}, {"O", out}, {"D", d}, {"G", group}},
+                std::nullopt, false, {})[0];
+}
 
 // The differentiable tail needs the BF16 rounding points of MLX's elementwise
 // sigmoid and multiplications. The decode kernel uses FP32 intermediates.

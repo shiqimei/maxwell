@@ -7,7 +7,7 @@ TARGET := build/metal_rl_engine
 
 all: $(TARGET)
 
-$(TARGET): src/main.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
+$(TARGET): src/main.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp src/lookup.hpp src/lookup_policy.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) src/main.cpp $(LDFLAGS) -o $(TARGET)
 
@@ -65,3 +65,18 @@ test-orpo-mixed: build/test_orpo_pairs
 test-orpo-cache: build/test_orpo_pairs
 	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
 	./$< --model "$(MODEL)" --cache-train-all
+
+.PHONY: test-lookup
+test-lookup:
+	@mkdir -p build
+	$(CXX) -std=c++20 -Wall -Wextra -Isrc tests/lookup.cpp -o build/test_lookup
+	./build/test_lookup
+
+build/test_lookup_gpu: tests/lookup_gpu.cpp src/lookup.hpp src/lookup_policy.hpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+
+.PHONY: test-lookup-gpu
+test-lookup-gpu: build/test_lookup_gpu
+	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
+	./$< --model "$(MODEL)"

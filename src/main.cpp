@@ -7,6 +7,7 @@
 #include "batcher.hpp"
 #include "distributed.hpp"
 #include "engine.hpp"
+#include "lookup.hpp"
 
 int main(int argc, char** argv) {
   mlx::core::set_default_device(mlx::core::Device::gpu);
@@ -20,6 +21,7 @@ int main(int argc, char** argv) {
   int orpo_steps = 4;
   mrl::OrpoOptions orpo;
   std::string backend = "any";
+  std::string lookup_path;
   bool run_orpo = true;
   bool test_kernels = false;
   bool cache_gate_up = false;
@@ -31,6 +33,13 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+    else if (a == "--lookup-bench") {
+      if (++i >= argc || !*argv[i]) {
+        std::cerr << "Expected a prompt file after --lookup-bench\n";
+        return 2;
+      }
+      lookup_path = argv[i];
+    }
     else if (a == "--bf16") use_q4 = false;
     else if (a == "--q4") { use_q4 = true; q_bits = 4; }
     else if (a == "--q3") { use_q4 = true; q_bits = 3; }
@@ -78,6 +87,16 @@ int main(int argc, char** argv) {
     if (cluster.all_sum_scalar(pass ? 1 : 0) != cluster.world_size) return 1;
   }
 
+  if (!lookup_path.empty()) {
+    bool pass = false;
+    try {
+      pass = mrl::lookup::benchmark(eng, lookup_path, cluster.rank);
+    } catch (const std::exception& e) {
+      std::cerr << "[Rank " << cluster.rank << "] " << e.what() << "\n";
+    }
+    return cluster.all_sum_scalar(pass ? 1 : 0) == cluster.world_size ? 0 : 1;
+  }
+
   auto m1 = eng.bench_decode(1, 256, 64);
   auto mb = eng.bench_decode(local_b, 256, 64);
 
@@ -120,8 +139,10 @@ int main(int argc, char** argv) {
     constexpr int seq_len = 512;
     constexpr int prompt_len = seq_len / 2;
     const auto prompts = orpo.prompts;
-    if (orpo.bf16_blocks && cluster.rank == 0)
-      std::cout << "ORPO mixed precision: BF16 blocks, FP32 adapters and vocabulary projection\n" << std::flush;
+    if ((orpo.bf16_blocks || orpo.bf16_head) && cluster.rank == 0)
+      std::cout << "ORPO mixed precision, " << (orpo.bf16_blocks ? "BF16" : "standard")
+                << " blocks, FP32 adapters, " << (orpo.bf16_head ? "BF16" : "FP32")
+                << " vocabulary projection\n" << std::flush;
     double train_tok_s = eng.bench_distributed_orpo(cluster, seq_len, orpo_steps, lora_start, orpo);
     double flops = eng.work().orpo_flops(seq_len, seq_len - 1 - prompt_len, lora_start,
                                          eng.LORA_RANK, prompts == mrl::PromptMode::shared ? prompt_len : 0);

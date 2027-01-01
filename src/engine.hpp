@@ -263,28 +263,41 @@ struct MiniCPM5Engine {
   // Version-agnostic C++20 SDPA wrapper (supports both MLX 0.30/0.31 and MLX 0.33+ window_size overload!)
   template <typename Str>
   static mx::array sdpa_compat(
-      const mx::array& q, const mx::array& k, const mx::array& v, float scale, const Str& mask_mode) {
+      const mx::array& q, const mx::array& k, const mx::array& v, float scale, const Str& mask_mode,
+      bool force_fused = true) {
     if constexpr (requires { mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, std::nullopt, std::nullopt, true); }) {
-      return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, std::nullopt, std::nullopt, true);
+      return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, std::nullopt, std::nullopt, force_fused);
     } else {
       return mx::fast::scaled_dot_product_attention(q, k, v, scale, mask_mode);
     }
   }
 
+  // In consecutive mode rows are successive positions of one request.
+  // Keep each query's KV slice identical to a one-token decode, including
+  // after a rejected suffix was written to the cache in an earlier round.
+  template <bool Consecutive = false>
   mx::array decode_step(
       const mx::array& tok_ids,
       std::vector<mx::array>& k_cache,
       std::vector<mx::array>& v_cache,
       int pos) const {
     int B = tok_ids.shape(0);
-    int next_pos = pos + 1;
-    mx::array pos_arr = mx::array({pos}, mx::int32);
+    int next_pos = pos + (Consecutive ? B : 1);
+    mx::array pos_arr = Consecutive ? mx::arange(pos, next_pos, 1, mx::int32)
+                                    : mx::array({pos}, mx::int32);
+    auto project = [](const LinearWeight& w, const mx::array& x) {
+      if constexpr (Consecutive) {
+        if (!w.is_q || w.bits != 4) throw std::invalid_argument("Lookup requires Q4 weights");
+        return lookup_q4(x, w.w, w.scales, w.biases, w.group_size);
+      }
+      return w.forward(x);
+    };
     mx::array x = mx::reshape(mx::take(embed_w, tok_ids, 0), {B, 1, D_MODEL});
     mx::array h = mx::fast::rms_norm(x, layers[0].in_norm, RMS_EPS);
 
     for (int i = 0; i < N_LAYERS; ++i) {
       const auto& L = layers[i];
-      mx::array qkv = L.w_qkv.forward(h);
+      mx::array qkv = project(L.w_qkv, h);
       // 1-pass custom .metal fused QKV split + transpose + NeoX RoPE (-462 ops/token across 42L!)
       auto qkv_outs = qkv_rope_kernel(
           {qkv, pos_arr},
@@ -294,27 +307,43 @@ struct MiniCPM5Engine {
           {{"T", qkv.dtype()}}, std::nullopt, false, {});
       mx::array q = qkv_outs[0], k = qkv_outs[1], v = qkv_outs[2];
 
-      k_cache[i] = mx::slice_update(k_cache[i], k, {0, 0, pos, 0}, {B, N_KV, next_pos, HEAD_DIM});
-      v_cache[i] = mx::slice_update(v_cache[i], v, {0, 0, pos, 0}, {B, N_KV, next_pos, HEAD_DIM});
+      if constexpr (Consecutive) {
+        k = mx::transpose(k, {2, 1, 0, 3});
+        v = mx::transpose(v, {2, 1, 0, 3});
+      }
+      int requests = Consecutive ? 1 : B;
+      mx::Shape end{requests, N_KV, next_pos, HEAD_DIM};
+      k_cache[i] = mx::slice_update(k_cache[i], k, {0, 0, pos, 0}, end);
+      v_cache[i] = mx::slice_update(v_cache[i], v, {0, 0, pos, 0}, end);
 
-      mx::array o = sdpa_compat(
-          q,
-          mx::slice(k_cache[i], {0, 0, 0, 0}, {B, N_KV, next_pos, HEAD_DIM}),
-          mx::slice(v_cache[i], {0, 0, 0, 0}, {B, N_KV, next_pos, HEAD_DIM}),
-          ATTN_SCALE, "");
-      // At L=1, (B, N_HEADS, 1, HEAD_DIM) and (B, 1, N_HEADS, HEAD_DIM) are identical in memory.
-      mx::array attn_out = L.w_o.forward(mx::reshape(o, {B, 1, Q_DIM}));
+      auto attend = [&](const mx::array& query, int until) {
+        mx::Shape stop{requests, N_KV, until, HEAD_DIM};
+        return sdpa_compat(query, mx::slice(k_cache[i], {0, 0, 0, 0}, stop),
+                           mx::slice(v_cache[i], {0, 0, 0, 0}, stop), ATTN_SCALE, "");
+      };
+      auto o = [&]() {
+        if constexpr (!Consecutive) return attend(q, next_pos);
+        std::vector<mx::array> rows;
+        rows.reserve(B);
+        for (int t = 0; t < B; ++t) {
+          auto qt = mx::slice(q, {t, 0, 0, 0}, {t + 1, N_HEADS, 1, HEAD_DIM});
+          rows.push_back(attend(qt, pos + t + 1));
+        }
+        return mx::concatenate(rows, 0);
+      }();
+      // Each row is (N_HEADS, 1, HEAD_DIM), including consecutive queries.
+      mx::array attn_out = project(L.w_o, mx::reshape(o, {B, 1, Q_DIM}));
 
       auto [x1, h_mlp] = fused_res_rmsnorm(x, attn_out, L.post_norm);
       x = x1;
 
-      mx::array mlp_out = L.w_down.forward(fused_swiglu(L.w_gate_up.forward(h_mlp)));
+      mx::array mlp_out = project(L.w_down, fused_swiglu(project(L.w_gate_up, h_mlp)));
       const mx::array& next_w = (i + 1 < N_LAYERS) ? layers[i + 1].in_norm : final_norm;
       auto [x2, h_next] = fused_res_rmsnorm(x, mlp_out, next_w);
       x = x2;
       h = h_next;
     }
-    return mx::argmax(mx::squeeze(lm_head.forward(h), 1), -1);
+    return mx::argmax(mx::squeeze(project(lm_head, h), 1), -1);
   }
 
   ModelWork work() const {
@@ -371,14 +400,13 @@ struct MiniCPM5Engine {
     return {B, ms, tok_s, bw, work().decode_flops(mean_context)};
   }
 
-  // Multi-token parallel verify pass for GPU-side Speculative Decoding:
-  // Evaluates L = K+1 tokens in ONE weight read (reads Q4 weights ONCE for all K+1 tokens!).
-  // Returns target_argmax of shape (K+1,) int32.
+  // The cost microbenchmark scores the whole chunk. For prefill only the
+  // cached keys and values are needed, so skip the last block's tail and head.
   mx::array verify_chunk(
       const mx::array& chunk_ids,  // (1, L) int32
       std::vector<mx::array>& k_cache,
       std::vector<mx::array>& v_cache,
-      int pos) const {
+      int pos, bool prefill_only = false) const {
     int L = chunk_ids.shape(1);
     int next_pos = pos + L;
     mx::array x = mx::reshape(mx::take(embed_w, mx::reshape(chunk_ids, {L}), 0), {1, L, D_MODEL});
@@ -397,11 +425,12 @@ struct MiniCPM5Engine {
       k_cache[i] = mx::slice_update(k_cache[i], k, {0, 0, pos, 0}, {1, N_KV, next_pos, HEAD_DIM});
       v_cache[i] = mx::slice_update(v_cache[i], v, {0, 0, pos, 0}, {1, N_KV, next_pos, HEAD_DIM});
 
+      if (prefill_only && i == N_LAYERS - 1) return k_cache[i];
       mx::array o = sdpa_compat(
           q,
           mx::slice(k_cache[i], {0, 0, 0, 0}, {1, N_KV, next_pos, HEAD_DIM}),
           mx::slice(v_cache[i], {0, 0, 0, 0}, {1, N_KV, next_pos, HEAD_DIM}),
-          ATTN_SCALE, std::string("causal"));
+          ATTN_SCALE, std::string("causal"), !prefill_only);
       mx::array attn_out = LW.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, L, Q_DIM}));
       auto [x1, h_mlp] = fused_res_rmsnorm(x, attn_out, LW.post_norm);
       x = x1;
@@ -526,7 +555,7 @@ struct MiniCPM5Engine {
     double practical_tok_s = (0.75 * static_cast<double>(K + 1) * 1000.0) / cycle_ms;
     double prompt_lookup_tok_s = (0.80 * static_cast<double>(K + 1) * 1000.0) / verify_ms;  // zero-cost n-gram/prompt-lookup draft!
 
-    std::cout << "[Rank " << rank << "] GPU SpecDecode (K=" << K << ", verify " << (K + 1) << " tok in 1 read): "
+    std::cout << "[Rank " << rank << "] SpecDecode cost estimate (K=" << K << ", verify " << (K + 1) << " positions): "
               << "verify=" << std::fixed << std::setprecision(2) << verify_ms << " ms | "
               << "8L-draft(" << K << ")=" << draft_ms << " ms | "
               << "cycle=" << cycle_ms << " ms -> "
@@ -551,6 +580,35 @@ struct MiniCPM5Engine {
     }
     mx::eval(repacked);
     return elapsed_s(t0) * 1000.0;
+  }
+
+  // Compare every cached key/value and prediction with serial greedy decoding.
+  // Use nonzero positions and both odd and even verification lengths.
+  bool verify_lookup() const {
+    if (!is_q4 || q_bits != 4) return true;
+    std::vector<mx::array> keys, values;
+    for (int i = 0; i < N_LAYERS; ++i) {
+      mx::Shape shape{1, N_KV, 12, HEAD_DIM};
+      keys.push_back(mx::zeros(shape, mx::bfloat16));
+      values.push_back(mx::zeros(shape, mx::bfloat16));
+    }
+    auto serial_keys = keys, serial_values = values;
+    int pos = 0;
+    for (int n : {2, 3, 4}) {
+      auto ids = mx::arange(27 + pos, 27 + pos + n, 1, mx::int32);
+      std::vector<mx::array> expected;
+      for (int j = 0; j < n; ++j)
+        expected.push_back(decode_step(mx::slice(ids, {j}, {j + 1}), serial_keys, serial_values, pos + j));
+      auto got = decode_step<true>(ids, keys, values, pos);
+      auto same = mx::array_equal(got, mx::concatenate(expected, 0));
+      for (int i = 0; i < N_LAYERS; ++i) {
+        same = mx::logical_and(same, mx::array_equal(keys[i], serial_keys[i]));
+        same = mx::logical_and(same, mx::array_equal(values[i], serial_values[i]));
+      }
+      if (!same.item<bool>()) return false;
+      pos += n;
+    }
+    return true;
   }
 
   // Compare inference and training kernels with the corresponding MLX operations.
@@ -607,9 +665,11 @@ struct MiniCPM5Engine {
       auto match = mx::logical_and(mx::array_equal(y, y_ref), mx::array_equal(dgu, dgu_ref));
       train_ok &= match.item<bool>();
     }
-    bool ok = train_ok && (e1 < 0.05f) && (e2 < 0.05f) && (e3 < 0.05f) && (acc == 2) && (bon == 30);
+    bool lookup_ok = verify_lookup();
+    bool ok = train_ok && lookup_ok && (e1 < 0.05f) && (e2 < 0.05f) && (e3 < 0.05f) && (acc == 2) && (bon == 30);
     std::cout << "[Kernel Parity Audit] swiglu_err=" << e1 << " res_rmsnorm_err=" << e2
               << " train_swiglu_fwd_vjp=" << (train_ok ? "PASS" : "FAIL")
+              << " lookup_kv=" << (!is_q4 || q_bits != 4 ? "n/a" : (lookup_ok ? "PASS" : "FAIL"))
               << " qkv_rope_err=" << e3 << " spec_verify=(acc=" << acc << ",bonus=" << bon
               << ") -> " << (ok ? "PASS" : "FAIL") << "\n" << std::flush;
     return ok;

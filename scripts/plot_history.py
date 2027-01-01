@@ -22,7 +22,9 @@ def main():
         ("cluster_decode", "Cluster Aggregate Decode (tok/s)", "#38bdf8"),
         ("train_orpo", "Synchronized ORPO Train (tok/s)", "#f472b6"),
         ("spec_b1", "B=1 (speculative estimate from v4)", "#4ade80"),
+        ("lookup_b1", "B=1 prompt lookup (measured, Pro)", "#fbbf24"),
     ]
+    series = [s for s in series if any(r.get(s[0]) is not None for r in rows)]
     max_y = max(r[k] for r in rows for k, _, _ in series if r.get(k) is not None)
     # Round up nicely
     step_y = 500 if max_y > 1500 else 250

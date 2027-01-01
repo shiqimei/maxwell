@@ -13,9 +13,9 @@ enum class PromptMode { independent, paired, shared };
 struct OrpoOptions {
   PromptMode prompts = PromptMode::independent;
   bool bf16_blocks = false;
-  bool bf16_head = false;
   std::uint64_t seed = 20270170;
   int rank0_pairs = 3;
+  bool bf16_head = false;
 };
 
 struct OrpoStep {

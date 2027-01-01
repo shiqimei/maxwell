@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v17`)
+## Performance Progression (`v0` Baseline → `v17-L`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -27,6 +27,35 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v15`** | Shared prompts, BF16 blocks, 12 steps | `156.0 tok/s` | `832.0 tok/s` | `1,822.9 tok/s` | **`1,491.1 tok/s` Q4** |
 | **`v16`** | 2:1 ORPO, full cache on both ranks | `156.2 tok/s` | `825.0 tok/s` | `1,801.7 tok/s` | `1,571.9 tok/s` Q4 |
 | **`v17`** | **`--bf16-head` + `--cache-decode-all` + `L=1` zero-copy reshape** | `156.3 tok/s` | `714.9 tok/s` | **`1,818.8 tok/s`** (`620.6` Mini!) | **`1,642.5 tok/s` Q4 (`9.07` TFLOPS, `-1 GiB` RAM!)** |
+| **`v17-L`** | Measured prompt lookup, eight prompts | [See paired results](#measured-prompt-lookup) | — | — | — |
+
+### Measured prompt lookup
+
+With one request at a time, the M4 Pro delivered **108.9 → 130.0 tok/s (+19.4%)** and the M4 delivered **73.0 → 84.6 tok/s (+15.9%)**. Each Mac ran the same suite independently. Every output token and stopping condition matched ordinary greedy decoding on that device. The chart shows the measured M4 Pro rate in amber, separate from the green estimates that assume 80% yield.
+
+| Prompt | Output tokens | Accepted / proposed | Pro greedy → lookup (tok/s) | Mini greedy → lookup (tok/s) |
+|---|---:|---:|---:|---:|
+| edit | 66 | 45/48 | 41.1 → 65.6 | 73.0 → 139.0 |
+| code | 7 | 0/0 | 109.7 → 115.0 | 64.9 → 65.0 |
+| json | 119 | 35/51 | 147.8 → 173.6 | 72.7 → 87.5 |
+| explain | 128 | 6/22 | 134.4 → 134.4 | 74.2 → 74.2 |
+| notice | 61 | 41/45 | 133.0 → 221.7 | 72.8 → 135.5 |
+| weather | 45 | 0/3 | 128.5 → 127.8 | 71.7 → 70.4 |
+| planning | 128 | 7/28 | 136.3 → 133.1 | 73.2 → 73.8 |
+| count | 54 | 6/9 | 132.1 → 140.4 | 73.0 → 77.8 |
+
+The Pro ran slowly during the first edit case in both modes. The table includes all timings. The first four prompts guided tuning. On the four additional prompts alone the Pro reached 133.5 → 145.9 tok/s and the Mini reached 72.9 → 81.9 tok/s. Copy-heavy edits benefit most. A failed proposal costs time and open-ended answers can slow down. The seven-token code response was a refusal. This small suite measures decoding speed and parity, with no scoring of answer quality.
+
+```sh
+make test-lookup
+make test-lookup-gpu MODEL="$MODEL"
+make
+./build/metal_rl_engine --model "$MODEL" --q4 --g128 --test-kernels --lookup-bench benchmarks/lookup.ids
+```
+
+Run the command on each Mac with its local MiniCPM5-2B checkpoint. The [fixture](benchmarks/lookup.ids) contains a label and pretokenized chat input per line. The C++ loop matches the longest repeated suffix of 3–8 tokens in the last 4,096 committed tokens and proposes at most three following tokens. A Metal Q4 projection keeps the single-token reduction order. Each query attends only to its own prefix. Rejected KV entries are overwritten on the next call. `--test-kernels` compares predictions and all 42 layers of KV data against sequential decoding for chunks of two, three and four positions.
+
+Each prompt gets one untimed warmup per mode and four timed pairs in alternating order. Both paths prefill all but the final prompt token before timing. Timing includes proposal lookup, verification, host synchronization and the EOS check. Rates divide total delivered tokens by total decode time per mode (2,432 tokens per device per mode, up to 128 per request). The default synthetic benchmark uses a different context and synchronization schedule.
 
 ### Two training pairs on M4 Pro and one on M4
 
