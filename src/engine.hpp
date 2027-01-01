@@ -165,6 +165,17 @@ struct MiniCPM5Engine {
     return {outs[0], outs[1]};
   }
 
+  // Version-agnostic C++20 SDPA wrapper (supports both MLX 0.30/0.31 and MLX 0.33+ window_size overload!)
+  template <typename Str>
+  static mx::array sdpa_compat(
+      const mx::array& q, const mx::array& k, const mx::array& v, float scale, const Str& mask_mode) {
+    if constexpr (requires { mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, std::nullopt, std::nullopt, true); }) {
+      return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, std::nullopt, std::nullopt, true);
+    } else {
+      return mx::fast::scaled_dot_product_attention(q, k, v, scale, mask_mode);
+    }
+  }
+
   mx::array decode_step(
       const mx::array& tok_ids,
       std::vector<mx::array>& k_cache,
@@ -188,11 +199,11 @@ struct MiniCPM5Engine {
       k_cache[i] = mx::slice_update(k_cache[i], k, {0, 0, pos, 0}, {B, N_KV, next_pos, HEAD_DIM});
       v_cache[i] = mx::slice_update(v_cache[i], v, {0, 0, pos, 0}, {B, N_KV, next_pos, HEAD_DIM});
 
-      mx::array o = mx::fast::scaled_dot_product_attention(
+      mx::array o = sdpa_compat(
           q,
           mx::slice(k_cache[i], {0, 0, 0, 0}, {B, N_KV, next_pos, HEAD_DIM}),
           mx::slice(v_cache[i], {0, 0, 0, 0}, {B, N_KV, next_pos, HEAD_DIM}),
-          ATTN_SCALE, -1, "", std::nullopt, std::nullopt, /*force_fused=*/true);
+          ATTN_SCALE, "");
       mx::array attn_out = L.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B, 1, Q_DIM}));
 
       auto [x1, h_mlp] = fused_res_rmsnorm(x, attn_out, L.post_norm);
@@ -282,7 +293,7 @@ struct MiniCPM5Engine {
         mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {1, L, Q_DIM + 2 * KV_DIM}), {1, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
         q = mx::fast::rope(q, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
         k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
-        mx::array o = mx::fast::scaled_dot_product_attention(q, k, v, ATTN_SCALE, -1, "causal", std::nullopt, std::nullopt, true);
+        mx::array o = sdpa_compat(q, k, v, ATTN_SCALE, "causal");
         o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, L, Q_DIM});
         mx::array lora_delta = mx::matmul(mx::matmul(o, p[2 * i]), p[2 * i + 1]) * LORA_SCALE;
         x = mx::add(x, mx::add(LW.w_o.forward(o), lora_delta));
