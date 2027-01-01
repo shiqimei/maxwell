@@ -497,15 +497,17 @@ struct MiniCPM5Engine {
     return ok;
   }
 
-  // v8 Shattering the ORPO Training Wall:
-  //   1. Assistant-masked lm_head slicing (-50% logits FLOPs & memory, exact math!)
-  //   2. Coalesced 1-shot `all_sum` across all LoRA gradient tensors (1 LAN RTT instead of 84!)
-  //   3. Selective reasoning-hub backprop (`lora_start=16` skips frozen lexical layers L00-L15 via stop_gradient -> +50% train speed!)
-  double bench_distributed_orpo(const ClusterContext& cluster, int seq_len = 512, int n_steps = 4, int lora_start = 0) const {
+  // v9 Shattering BOTH Walls:
+  //   1. Frozen lexical prefix L00..L{lora_start-1} runs OUTSIDE value_and_grad using custom .metal fused kernels
+  //      (zero autograd tape overhead + zero saved activations for frozen layers!)
+  //   2. Assistant-masked lm_head slicing (-50% logits FLOPs & memory, exact math!)
+  //   3. Coalesced 1-shot `all_sum` across all LoRA gradient tensors (1 LAN RTT instead of 52!)
+  //   4. 3:1 Heterogeneous batching (Jarvis M4 Pro = 3 pairs B=6, Mac Mini M4 = 1 pair B=2 -> 4 pairs/step, zero straggler!)
+  double bench_distributed_orpo(const ClusterContext& cluster, int seq_len = 512, int n_steps = 4, int lora_start = 16) const {
     const int R = 16;
     const float LORA_SCALE = 2.0f / static_cast<float>(R);
     const float LR = 1.5e-5f;
-    const int local_pairs = (cluster.world_size > 1 && cluster.rank == 0) ? 2 : 1;
+    const int local_pairs = (cluster.world_size > 1 && cluster.rank == 0) ? 3 : 1;
     const int B_train = local_pairs * 2;
     const int total_pairs_per_step = static_cast<int>(cluster.all_sum_scalar(static_cast<double>(local_pairs)));
     const int prompt_len = seq_len / 2;
@@ -527,17 +529,45 @@ struct MiniCPM5Engine {
     mx::array batch_ids = mx::random::randint(10, 5000, {B_train, seq_len}, mx::int32);
     mx::eval(batch_ids);
 
-    auto batched_orpo_fn = [&](const std::vector<mx::array>& p) -> std::vector<mx::array> {
-      int L = seq_len - 1;
-      mx::array inp = mx::slice(batch_ids, {0, 0}, {B_train, L});
-      mx::array tgt_asst = mx::slice(batch_ids, {0, prompt_len + 1}, {B_train, L + 1});
-      mx::array x = mx::take(embed_w, inp, 0);
+    int L = seq_len - 1;
+    mx::array inp = mx::slice(batch_ids, {0, 0}, {B_train, L});
+    mx::array tgt_asst = mx::slice(batch_ids, {0, prompt_len + 1}, {B_train, L + 1});
 
-      for (int i = 0; i < N_LAYERS; ++i) {
-        if (i == lora_start && lora_start > 0) {
-          x = mx::stop_gradient(x);  // Freeze lexical layers L00..L{lora_start-1} -> zero backward compute!
-        }
+    // Helper: run frozen prefix L00..L{lora_start-1} completely OUTSIDE autograd using custom .metal fused kernels!
+    auto run_frozen_prefix = [&]() -> mx::array {
+      mx::array x = mx::take(embed_w, inp, 0);
+      if (lora_start <= 0) return x;
+      mx::array h = mx::fast::rms_norm(x, layers[0].in_norm, RMS_EPS);
+      for (int i = 0; i < lora_start; ++i) {
         const auto& LW = layers[i];
+        mx::array qkv = LW.w_qkv.forward(h);
+        mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B_train, L, Q_DIM}), {B_train, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
+        mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {B_train, L, Q_DIM + KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
+        mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {B_train, L, Q_DIM + 2 * KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
+        q = mx::fast::rope(q, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
+        k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
+        mx::array o = sdpa_compat(q, k, v, ATTN_SCALE, std::string("causal"));
+        mx::array attn_out = LW.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B_train, L, Q_DIM}));
+        auto [x1, h_mlp] = fused_res_rmsnorm(x, attn_out, LW.post_norm);
+        x = x1;
+        mx::array mlp_out = LW.w_down.forward(fused_swiglu(LW.w_gate_up.forward(h_mlp)));
+        if (i + 1 < lora_start) {
+          auto [x2, h_next] = fused_res_rmsnorm(x, mlp_out, layers[i + 1].in_norm);
+          x = x2;
+          h = h_next;
+        } else {
+          x = mx::add(x, mlp_out);
+        }
+      }
+      return x;
+    };
+
+    // Differentiable ORPO tail: ONLY traces layers [lora_start .. N_LAYERS-1]!
+    auto tail_orpo_fn = [&](const mx::array& x_prefix, const std::vector<mx::array>& p) -> std::vector<mx::array> {
+      mx::array x = x_prefix;
+      for (int i = lora_start; i < N_LAYERS; ++i) {
+        const auto& LW = layers[i];
+        int pi = i - lora_start;
         mx::array h = mx::fast::rms_norm(x, LW.in_norm, RMS_EPS);
         mx::array qkv = LW.w_qkv.forward(h);
         mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B_train, L, Q_DIM}), {B_train, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
@@ -547,13 +577,8 @@ struct MiniCPM5Engine {
         k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
         mx::array o = sdpa_compat(q, k, v, ATTN_SCALE, std::string("causal"));
         o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B_train, L, Q_DIM});
-        mx::array attn_out = LW.w_o.forward(o);
-        if (i >= lora_start) {
-          int pi = i - lora_start;
-          mx::array lora_delta = mx::matmul(mx::matmul(o, p[2 * pi]), p[2 * pi + 1]) * LORA_SCALE;
-          attn_out = mx::add(attn_out, lora_delta);
-        }
-        x = mx::add(x, attn_out);
+        mx::array lora_delta = mx::matmul(mx::matmul(o, p[2 * pi]), p[2 * pi + 1]) * LORA_SCALE;
+        x = mx::add(x, mx::add(LW.w_o.forward(o), lora_delta));
 
         mx::array h2 = mx::fast::rms_norm(x, LW.post_norm, RMS_EPS);
         mx::array gu = LW.w_gate_up.forward(h2);
@@ -576,17 +601,26 @@ struct MiniCPM5Engine {
       return {mx::sum(mx::negative(lpc) + 0.15f * or_loss)};
     };
 
-    auto vg = mx::value_and_grad(batched_orpo_fn, argnums);
     float inv_tot = 1.0f / static_cast<float>(total_pairs_per_step);
 
-    auto [v0, g0] = vg(params);
-    cluster.all_reduce_coalesced(g0, inv_tot);
-    for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * g0[i];
-    mx::eval(params);
-    mx::eval(v0);
+    // Warmup (includes full frozen prefix + autograd tail + coalesced all_sum!)
+    {
+      mx::array xp = run_frozen_prefix();
+      mx::eval(xp);
+      auto vg = mx::value_and_grad([&](const std::vector<mx::array>& p) { return tail_orpo_fn(xp, p); }, argnums);
+      auto [v0, g0] = vg(params);
+      cluster.all_reduce_coalesced(g0, inv_tot);
+      for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * g0[i];
+      mx::eval(params);
+      mx::eval(v0);
+    }
 
+    // Timed end-to-end steps (EVERY step runs full L00..L41 forward + L{lora_start}..L41 backward + coalesced all_sum!)
     auto t0 = Clock::now();
     for (int s = 0; s < n_steps; ++s) {
+      mx::array xp = run_frozen_prefix();
+      mx::eval(xp);  // Flushes prefix command buffer -> zero watchdog risk + frees prefix activations!
+      auto vg = mx::value_and_grad([&](const std::vector<mx::array>& p) { return tail_orpo_fn(xp, p); }, argnums);
       auto [vals, grads] = vg(params);
       cluster.all_reduce_coalesced(grads, inv_tot);
       for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * grads[i];
