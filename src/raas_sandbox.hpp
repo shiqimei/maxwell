@@ -152,9 +152,9 @@ inline ExecResult run_bash_posix(const std::string& work_dir, const std::string&
           ssize_t n = read(pfds[i].fd, buf, sizeof(buf));
           if (n > 0) {
             if (pfds[i].fd == out_pipe[0]) {
-              if (r.stdout_str.size() < 400) r.stdout_str.append(buf, std::min<size_t>(n, 400 - r.stdout_str.size()));
+              if (r.stdout_str.size() < 240) r.stdout_str.append(buf, std::min<size_t>(n, 240 - r.stdout_str.size()));
             } else {
-              if (r.stderr_str.size() < 240) r.stderr_str.append(buf, std::min<size_t>(n, 240 - r.stderr_str.size()));
+              if (r.stderr_str.size() < 160) r.stderr_str.append(buf, std::min<size_t>(n, 160 - r.stderr_str.size()));
             }
           } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
             if (pfds[i].fd == out_pipe[0]) out_open = false;

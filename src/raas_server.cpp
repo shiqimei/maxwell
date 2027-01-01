@@ -175,16 +175,18 @@ int main(int argc, char** argv) {
   std::string peer_host = "shiqi@192.168.1.132";
   std::string prompt_file = "/tmp/metal_rl_cluster/benchmarks/lookup.ids";
   bool bench_144 = false;
+  bool bench_pipeline = false;
   bool test_tok = false;
   int port = 0;
   int http_port = 0;
   int jarvis_slots = 32;
   int mini_slots = 12;
-  int tick_steps = 32;
+  int tick_steps = 24;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--bench-144") bench_144 = true;
+    else if (a == "--bench-pipeline") bench_pipeline = true;
     else if (a == "--test-tokenizer") test_tok = true;
     else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
     else if (a == "--http-port" && i + 1 < argc) http_port = std::stoi(argv[++i]);
@@ -213,7 +215,7 @@ int main(int argc, char** argv) {
     std::cout << "\nDECODE: " << tok.decode(ids, true) << "\n";
     return 0;
   }
-  if (!bench_144 && port == 0 && http_port == 0) bench_144 = true;
+  if (!bench_144 && !bench_pipeline && port == 0 && http_port == 0) bench_pipeline = true;
 
   const std::string SYS_PROMPT =
       "You are a scientific discovery agent.\n"
@@ -260,10 +262,10 @@ int main(int argc, char** argv) {
   std::vector<std::unique_ptr<RolloutNode>> node_owners;
   std::vector<RolloutNode*> nodes;
   std::mutex nodes_mu;
-  node_owners.push_back(std::make_unique<RolloutNode>(*jarvis, tq, rq, sb, tok, jarvis_slots, tick_steps, 1280));
+  node_owners.push_back(std::make_unique<RolloutNode>(*jarvis, tq, rq, sb, tok, jarvis_slots, tick_steps, 1600));
   nodes.push_back(node_owners.back().get());
   if (mini) {
-    node_owners.push_back(std::make_unique<RolloutNode>(*mini, tq, rq, sb, tok, mini_slots, tick_steps, 1280));
+    node_owners.push_back(std::make_unique<RolloutNode>(*mini, tq, rq, sb, tok, mini_slots, tick_steps, 1600));
     nodes.push_back(node_owners.back().get());
   }
   TrainerService trainer(*jarvis, mini.get(), nodes, peer_host);
@@ -305,7 +307,92 @@ int main(int argc, char** argv) {
     train_th.join();
   }
 
-  if (bench_144) {
+  if (bench_pipeline) {
+    // 5 Diverse Task Families x 12 groups x K=4 = 240 Continuous Rollouts + 5x KL-RLOO + 5x AuditGate!
+    // Primary North-Star Metric: Sustained Pipeline Throughput (rollouts/s & tok/s) under full multi-task overlap.
+    struct FamilySpec {
+      const char* name;
+      const char* desc;
+      const char* setup_cmd;
+    };
+    const FamilySpec families[5] = {
+        {"F1_numeric_law",
+         "Probe `./mystery <int>` with diverse integers, deduce the piecewise numeric law, and write `solve.py`.",
+         "printf '#!/bin/sh\\nx=$1; if [ $x -ge 8 ]; then echo $((3*x+5)); else echo $((2*x+1)); fi\\n' > mystery && chmod +x mystery"},
+        {"F2_string_xform",
+         "Probe `./mystery <word>` with diverse lowercase words, deduce the string transformation, and write `solve.py`.",
+         "printf '#!/bin/sh\\necho \"$1\" | rev | tr a-z A-Z\\n' > mystery && chmod +x mystery"},
+        {"F3_predicate",
+         "Probe `./mystery <int>` (prints ACCEPT or REJECT), find the exact boundary predicate, and write `solve.py`.",
+         "printf '#!/bin/sh\\nx=$1; if [ $x -ge 6 ] && [ $x -le 18 ] && [ $((x%2)) -eq 0 ]; then echo ACCEPT; else echo REJECT; fi\\n' > mystery && chmod +x mystery"},
+        {"F4_log_forensics",
+         "Inspect `./app.log` via bash, count unique ERROR codes, and write the integer count to `solve.py`.",
+         "printf 'INFO ok\\nERROR E101 disk\\nERROR E204 net\\nERROR E101 retry\\nWARN slow\\n' > app.log"},
+        {"F5_bug_fix_cli",
+         "Run `./buggy.py 5` via bash, diagnose the edge-case bug, and write a fixed `solve.py`.",
+         "printf '#!/usr/bin/env python3\\nimport sys\\nn=int(sys.argv[1]); print(n*n if n>0 else 0)\\n' > buggy.py && chmod +x buggy.py"},
+    };
+    const float temps[4] = {0.30f, 0.55f, 0.75f, 0.90f};
+    auto t_pipe = std::chrono::steady_clock::now();
+
+    std::vector<RolloutTask> all_tasks;
+    all_tasks.reserve(240);
+    for (int f = 0; f < 5; ++f) {
+      for (int g = 0; g < 12; ++g) {
+        std::string user_p = std::string("Working directory: `.`\n[") + families[f].name + " #" + std::to_string(g) + "]\n" + families[f].desc;
+        auto gp = tok.apply_chat_template(SYS_PROMPT, user_p);
+        for (int k = 0; k < 4; ++k) {
+          RolloutTask t;
+          t.task_id = std::string(families[f].name) + "_g" + std::to_string(g) + "_k" + std::to_string(k);
+          t.group_id = std::string(families[f].name) + "_g" + std::to_string(g);
+          t.priority = (f + 1) * 10;
+          t.temp = temps[k];
+          t.max_turns = 6;
+          t.max_new_t1 = 96;
+          t.max_new_tn = 128;
+          t.prompt_ids = gp;
+          t.setup_cmd = families[f].setup_cmd;
+          t.grade_cmd = "echo 1.0";
+          all_tasks.push_back(std::move(t));
+        }
+      }
+    }
+    tq.push_batch(std::move(all_tasks));
+    std::cout << "[Pipeline-C++20] Enqueued 240 rollouts (5 diverse task families x 48) into continuous TaskQueue!\n" << std::flush;
+
+    // Async AuditGate runs on Mini concurrently while Jarvis immediately resumes Rollout decoding!
+    std::future<AuditResult> pending_audit;
+    for (int stage = 1; stage <= 5; ++stage) {
+      auto tw = std::chrono::steady_clock::now();
+      auto groups = rq.pop_groups(12, 300000);
+      double wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+      if (pending_audit.valid()) (void)pending_audit.get();
+      auto st = trainer.train_rloo_round(groups);
+      double cum_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pipe).count();
+      double cum_rps = (stage * 48.0) / std::max(0.01, cum_s);
+      std::cout << "  [Pipeline S" << stage << "/5 " << families[stage - 1].name << "] collect=" << wait_s
+                << "s | train=" << st.train_s << "s (sync=" << st.sync_ms << "ms) | v" << st.policy_ver
+                << " | fresh=" << st.fresh_samples << " stale_drop=" << st.stale_dropped
+                << " | avg=" << cum_rps << " rollouts/s\n" << std::flush;
+      // Launch AuditGate asynchronously so Jarvis keeps decoding the next task family with ZERO stall!
+      std::string alabel = "s" + std::to_string(stage) + "_v" + std::to_string(st.policy_ver);
+      std::string lbytes = st.lora_bytes;
+      pending_audit = std::async(std::launch::async, [&auditor, alabel, lbytes]() {
+        return auditor.evaluate_and_gate(alabel, lbytes);
+      });
+    }
+    if (pending_audit.valid()) (void)pending_audit.get();
+    tq.close();
+    for (auto* n : nodes) n->stop();
+
+    double pipe_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pipe).count();
+    double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
+    double avg_rps = 240.0 / std::max(0.01, pipe_s);
+    std::cout << "\n=== PURE C++20 5-FAMILY CONTINUOUS PIPELINE COMPLETE ===\n";
+    std::cout << "  240 Rollouts (5 Families) + 5x KL-RLOO + 5x Async AuditGate: " << pipe_s << "s (Total incl. boot: " << total_s << "s)\n";
+    std::cout << "  >>> SUSTAINED PIPELINE THROUGHPUT: " << avg_rps << " rollouts/s <<<\n";
+    std::cout << "  Stats: " << make_stats_json(tq, rq, sb, nodes, trainer.policy_ver, pipe_s) << "\n" << std::flush;
+  } else if (bench_144) {
     auto t_stream = std::chrono::steady_clock::now();
     // Push 3 rounds x 12 groups x K=4 = 144 multi-turn tasks tokenized natively by pure C++20 BpeTokenizer!
     const float temps[4] = {0.30f, 0.55f, 0.75f, 0.90f};

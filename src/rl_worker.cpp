@@ -602,16 +602,23 @@ struct RLWorker {
     mx::eval(pool.v);
   }
 
+  int compact_cooldown_ = 0;
+
   void pool_ensure_cap(int needed) {
     if (needed <= pool.max_len) return;
-    // First try zero-allocation left-compaction when pool is already >= 1024 cols!
-    if (pool.max_len >= 1024) {
+    // Only compact left when we have meaningful slack (>= 256 cols) to reclaim — avoids thrashing!
+    if (pool.max_len >= 1280 && compact_cooldown_ == 0) {
+      int old_max = 0;
+      for (int s = 0; s < pool.max_slots; ++s) old_max = std::max(old_max, pool.wptr[s]);
       compact_pool_left();
-      int max_w = 0;
-      for (int s = 0; s < pool.max_slots; ++s) max_w = std::max(max_w, pool.wptr[s]);
-      if (max_w + 192 <= pool.max_len) return;
+      int new_max = 0;
+      for (int s = 0; s < pool.max_slots; ++s) new_max = std::max(new_max, pool.wptr[s]);
+      if (new_max + 256 <= pool.max_len) return;
+      if (old_max - new_max < 256) compact_cooldown_ = 16;  // grow instead of thrashing!
+    } else if (compact_cooldown_ > 0) {
+      compact_cooldown_--;
     }
-    int extra = (needed + 384) - pool.max_len;
+    int extra = (needed + 512) - pool.max_len;
     pool.vm = mx::concatenate({pool.vm, mx::zeros({pool.max_slots, 1, 1, extra}, mx::bool_)}, 3);
     for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
       pool.k[i] = mx::concatenate({pool.k[i], mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
@@ -867,15 +874,38 @@ struct RLWorker {
                       mx::astype(mx::random::categorical(mx::multiply(mx::astype(logits0, mx::float32), mx::reshape(inv_arr, {ng, 1}))), mx::int32),
                       greedy);
       mx::eval(tok0);
-      mx::eval(pool.vm);
-      mx::eval(pool.k);
-      mx::eval(pool.v);
       const int* ptr = tok0.data<int>();
       for (int k = 0; k < ng; ++k) finish_first_tok(gslots[k], ptr[k]);
     };
 
     run_group(new_idx, true);
-    run_group(cont_idx, false);
+    // Automatic 2-Bucket Prefill on continuing Turn t+1 deltas when max_d >> med_d (eliminates 3x padding waste!)
+    bool did_2b = false;
+    if (cont_idx.size() >= 6) {
+      std::vector<int> clens;
+      clens.reserve(cont_idx.size());
+      for (int j : cont_idx) clens.push_back(static_cast<int>(deltas[j].size()));
+      std::sort(clens.begin(), clens.end());
+      int med = clens[clens.size() / 2];
+      int mx_d = clens.back();
+      if (mx_d - med >= 16) {
+        std::vector<int> short_g, long_g;
+        for (int j : cont_idx) {
+          if (static_cast<int>(deltas[j].size()) <= med + 6) short_g.push_back(j);
+          else long_g.push_back(j);
+        }
+        if (!short_g.empty() && !long_g.empty()) {
+          run_group(short_g, false);
+          run_group(long_g, false);
+          did_2b = true;
+        }
+      }
+    }
+    if (!did_2b) run_group(cont_idx, false);
+    // Single fused eval of pool KV once per POOL_PREFILL (eliminates 2-3x redundant 2.2GB KV barriers!)
+    mx::eval(pool.vm);
+    mx::eval(pool.k);
+    mx::eval(pool.v);
     return mrl::elapsed_s(t0) * 1000.0;
   }
 
