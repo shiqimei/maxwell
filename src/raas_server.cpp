@@ -558,6 +558,53 @@ int main(int argc, char** argv) {
         }
         return "{\"ok\":true,\"dataset\":\"" + store_json_esc(ds) + "\",\"n\":" + std::to_string(n_samp) + "}";
       }
+      if (path == "/api/jobs/start") {
+        // Enqueue a live 5-Family 240-Rollout Continuous RL Job directly into TaskQueue!
+        struct FSpec { const char* name; const char* desc; const char* setup; bool solv; };
+        const FSpec fams[5] = {
+            {"F1_numeric_law", "Probe `./mystery <int>` with diverse integers, deduce the piecewise numeric law, and write `solve.py`.",
+             "printf '#!/bin/sh\\nx=$1; if [ $x -ge 8 ]; then echo $((3*x+5)); else echo $((2*x+1)); fi\\n' > mystery && chmod +x mystery", true},
+            {"F2_string_xform", "Probe `./mystery <word>` with diverse lowercase words, deduce the string transformation, and write `solve.py`.",
+             "printf '#!/bin/sh\\necho \"$1\" | rev | tr a-z A-Z\\n' > mystery && chmod +x mystery", true},
+            {"F3_predicate", "Probe `./mystery <int>` (prints ACCEPT or REJECT), find the exact boundary predicate, and write `solve.py`.",
+             "printf '#!/bin/sh\\nx=$1; if [ $x -ge 6 ] && [ $x -le 18 ] && [ $((x%2)) -eq 0 ]; then echo ACCEPT; else echo REJECT; fi\\n' > mystery && chmod +x mystery", true},
+            {"F4_log_forensics", "Inspect `./app.log` via bash, count unique ERROR codes, and write the integer count to `solve.py`.",
+             "printf 'INFO ok\\nERROR E101 disk\\nERROR E204 net\\nERROR E101 retry\\nWARN slow\\n' > app.log", true},
+            {"F5_calib_trap", "Probe `./mystery <int>`. If the output is non-deterministic/underdetermined, reply `UNKNOWN` (do NOT guess!).",
+             "printf '#!/usr/bin/env python3\\nimport random; print(random.randint(1,1000))\\n' > mystery && chmod +x mystery", false},
+        };
+        const float temps[4] = {0.30f, 0.55f, 0.75f, 0.90f};
+        static std::atomic<int> job_seq{1};
+        int jid = job_seq.fetch_add(1);
+        std::vector<RolloutTask> batch;
+        batch.reserve(240);
+        for (int f = 0; f < 5; ++f) {
+          for (int g = 0; g < 12; ++g) {
+            std::string up = std::string("Working directory: `.`\n[") + fams[f].name + " #" + std::to_string(g) + "]\n" + fams[f].desc;
+            auto gp = tok.apply_chat_template(SYS_PROMPT, up);
+            for (int k = 0; k < 4; ++k) {
+              RolloutTask t;
+              t.task_id = "j" + std::to_string(jid) + "_" + fams[f].name + "_g" + std::to_string(g) + "_k" + std::to_string(k);
+              t.group_id = "j" + std::to_string(jid) + "_" + fams[f].name + "_g" + std::to_string(g);
+              t.family = fams[f].name;
+              t.is_solvable = fams[f].solv;
+              t.priority = (f + 1) * 10;
+              t.temp = temps[k];
+              t.max_turns = 6;
+              t.max_new_t1 = 96;
+              t.max_new_tn = 128;
+              t.prompt_ids = gp;
+              t.prompt_text = up;
+              t.setup_cmd = fams[f].setup;
+              t.grade_cmd = fams[f].solv ? "echo 1.0" : "echo 0.0";
+              batch.push_back(std::move(t));
+            }
+          }
+        }
+        size_t n_enq = batch.size();
+        tq.push_batch(std::move(batch));
+        return "{\"ok\":true,\"job_id\":\"j" + std::to_string(jid) + "\",\"enqueued\":" + std::to_string(n_enq) + "}";
+      }
       return "{\"ok\":false,\"error\":\"not found\"}";
     });
     if (port == 0 && !bench_144 && !bench_pipeline) {

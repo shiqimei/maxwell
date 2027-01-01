@@ -416,8 +416,10 @@ class OpenAIHttpServer {
       }
     }
 
-    if (first_line.find("POST /api/evals/run") == 0 && post_api_cb_) {
-      std::string out = post_api_cb_("/api/evals/run", body);
+    if ((first_line.find("POST /api/evals/run") == 0 || first_line.find("POST /api/jobs/start") == 0) && post_api_cb_) {
+      size_t sp = first_line.find(' ', 5);
+      std::string p = (sp != std::string::npos) ? first_line.substr(5, sp - 5) : "/api/evals/run";
+      std::string out = post_api_cb_(p, body);
       send_http(cfd, "200 OK", "application/json", out);
       close(cfd);
       return;
