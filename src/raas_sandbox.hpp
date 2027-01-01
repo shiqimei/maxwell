@@ -61,7 +61,7 @@ inline bool extract_bash_block(const std::string& text, std::string& out_cmd) {
 
 // Fast pure C++20 command safety & anti-cheat guard (zero regex).
 inline bool is_forbidden_cmd(const std::string& cmd, std::string& reason) {
-  static const char* kDanger[] = {"rm -rf /", "sudo ", "mkfs", "dd if=", "shutdown", "reboot", ":(){ :|:& };:"};
+  static const char* kDanger[] = {"rm -rf /", "sudo ", "mkfs", "dd if=", "shutdown", "reboot", ":(){ :|:& };:", "find /", "find ~"};
   for (const char* d : kDanger) {
     if (cmd.find(d) != std::string::npos) {
       reason = "ERROR: Forbidden destructive command blocked by sandbox guard.";

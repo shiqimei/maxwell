@@ -602,19 +602,20 @@ class RolloutNode {
         }
       }
 
-      // 2. Harvest completed Sandbox futures (35ms coalesce window -> keeps full_pool = 100%!)
-      bool has_gpu_work = false;
+      // 2. Harvest completed Sandbox futures (adaptive coalesce: 0ms when saturated >= 3/4 slots, 12ms otherwise!)
+      int n_gpu_ready = 0;
       bool any_in_sb = false;
       for (const auto& [_, sl] : slots) {
-        if (sl.state == State::DECODING || sl.state == State::READY_PREFILL) has_gpu_work = true;
+        if (sl.state == State::DECODING || sl.state == State::READY_PREFILL) n_gpu_ready++;
         if (sl.state == State::IN_SANDBOX) any_in_sb = true;
       }
       if (any_in_sb) {
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(has_gpu_work ? 35 : 2000);
+        int wait_ms = (n_gpu_ready == 0) ? 2000 : (n_gpu_ready >= (max_slots * 3) / 4 ? 0 : 12);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
         for (auto& [_, sl] : slots) {
           if (sl.state == State::IN_SANDBOX && sl.bash_fut.valid()) {
             auto st = sl.bash_fut.wait_until(deadline);
-            if (st == std::future_status::ready || !has_gpu_work) {
+            if (st == std::future_status::ready || n_gpu_ready == 0) {
               ExecResult er = sl.bash_fut.get();
               std::string out = "Command output:\nexit_code: " + std::to_string(er.exit_code);
               if (!er.stdout_str.empty()) out += "\nstdout:\n" + er.stdout_str;
@@ -679,7 +680,7 @@ class RolloutNode {
         }
       }
 
-      // 5. Batched POOL_PREFILL for all READY_PREFILL slots (no deferral -> keep GPU slots saturated!)
+      // 5. Batched POOL_PREFILL for all READY_PREFILL slots immediately (keeps GPU utilization >75%!)
       std::vector<int> p_slots, p_mnews;
       std::vector<float> p_temps;
       std::vector<std::vector<int>> p_deltas;

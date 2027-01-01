@@ -19,7 +19,7 @@ flowchart LR
 
 | Metric | Current Best | Target / Guardrail |
 |---|---:|---|
-| **Sustained Pipeline Throughput** (`--bench-pipeline --tick 16`, 5 families × 48 = 240 rollouts + 5× KL-RLOO + 5× Async `AuditGate`) | **`1.89 rollouts/s`** (`127.17s`, `40,856` gtok = `321.3 tok/s`) | **Primary North-Star** (push higher!) |
+| **Sustained Pipeline Throughput** (`--bench-pipeline --tick 16`, 5 families × 48 = 240 rollouts + 5× KL-RLOO + 5× Async `AuditGate`) | **`1.92 rollouts/s`** (`125.19s`, `39,918` gtok = `318.9 tok/s`) | **Primary North-Star** (push higher!) |
 | **144-Rollout Real-Text RaaS** (`--bench-144 --tick 16`, 760 bash + 3× RLOO + 3× `AuditGate`) | **`80.18s`** (`1.80 rollouts/s`) | `< 84s` |
 | **Heterogeneous GPU Utilization** (`Jarvis 32` + `Mini 12` auto-balanced) | **`76.6%` / `81.8%`** (`166` vs `74` eps) | `> 85%` |
 | **Zero-`scp` Binary LoRA LAN Sync** (`GET/PUT/AVG_LORA_BIN`, `1.0 MB`) | **`5.96 ms`** (`5.96–15.6 ms`) | `< 15 ms` |
@@ -42,7 +42,8 @@ Full logs: [`benchmarks/e2e_history.jsonl`](benchmarks/e2e_history.jsonl) (E2E &
 | `e2e-v21–v22` | 100% Pure C++20 RaaS (`metal_raas_server`), `0.09s` BPE Tokenizer, Staleness Gate (`<=1`), `AuditGate` (`0.71s`) | `76.1s` / 144 eps, `99.9%` auto-balance |
 | `e2e-v23` | OpenAI Responses RFC (`/v1/responses`), real `pi` tool calls, 560-tok Prefix-KV warm, `6.8ms` binary LoRA, `compact_pool_left()` | Real `pi` E2E **`1.03s`**, binary sync **17× faster** |
 | `e2e-v24` | 5-Family 240-Rollout Continuous Pipeline (`--bench-pipeline --tick 16`) + Async `AuditGate` | `1.77 rollouts/s` (`135.72s`, `252.6 tok/s`) |
-| **`e2e-v25`** | **Zero-Copy Full-Pool Decode + O(1) Where-Scatter + SlotPool `SYS_PROMPT` Prefix-KV + Batched `K=4` RLOO** | **`1.89 rollouts/s`** (`127.17s`, **`321.3 tok/s`**, `5.96ms` sync) |
+| `e2e-v25` | Zero-Copy Full-Pool Decode + O(1) Where-Scatter + SlotPool `SYS_PROMPT` Prefix-KV + Batched `K=4` RLOO | `1.89 rollouts/s` (`127.17s`, `321.3 tok/s`, `5.96ms` sync) |
+| **`e2e-v26`** | **`BpeTokenizer` `\t` Fix + `std::move` KV Donation + 1-Pass RLOO + Adaptive Sandbox Coalesce** | **`1.92 rollouts/s`** (`125.19s`, **`5.95ms`** sync, 5/5 Audit PASS) |
 
 ## Quickstart
 

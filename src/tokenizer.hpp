@@ -371,9 +371,9 @@ class BpeTokenizer {
       else if (c == '\r' || c == '\n') {
         while (i < n && (seg[i] == '\r' || seg[i] == '\n')) i++;
       }
-      // 5. Spaces
+      // 5. Spaces & tabs
       else if (is_ws(c)) {
-        while (i < n && seg[i] == ' ') i++;
+        while (i < n && (seg[i] == ' ' || seg[i] == '\t' || seg[i] == '\v' || seg[i] == '\f')) i++;
         if (i < n && (seg[i] == '\r' || seg[i] == '\n')) {
           while (i < n && (seg[i] == '\r' || seg[i] == '\n')) i++;
         } else if (i - start > 1 && i < n && !is_ws(static_cast<unsigned char>(seg[i]))) {
@@ -391,6 +391,7 @@ class BpeTokenizer {
         }
         while (i < n && (seg[i] == '\r' || seg[i] == '\n')) i++;
       }
+      if (i == start) i++;  // Strict progress guarantee on any byte sequence
       bpe_encode_piece(seg, start, i, out);
     }
   }

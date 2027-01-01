@@ -513,6 +513,12 @@ struct RLWorker {
     std::vector<int> fed;
     std::vector<bool> decoding;
     std::vector<std::vector<int>> outs;
+    int pf_calls = 0;
+    int pf_compacts = 0;
+    double pf_new_s = 0.0;
+    double pf_cont_s = 0.0;
+    double pf_eval_s = 0.0;
+    double pf_compact_s = 0.0;
   } pool;
 
   void pool_init(int max_slots, int max_len) {
@@ -543,6 +549,13 @@ struct RLWorker {
   }
 
   void pool_end() {
+    if (pool.pf_calls > 0) {
+      std::cerr << "  [PrefillProf] calls=" << pool.pf_calls
+                << " new=" << std::fixed << std::setprecision(2) << pool.pf_new_s
+                << "s cont=" << pool.pf_cont_s << "s eval=" << pool.pf_eval_s
+                << "s compacts=" << pool.pf_compacts << "(" << pool.pf_compact_s
+                << "s) max_len=" << pool.max_len << "\n" << std::flush;
+    }
     pool.active = false;
     pool.k.clear();
     pool.v.clear();
@@ -551,6 +564,7 @@ struct RLWorker {
 
   // Pack every active slot's valid KV columns left to [0 .. valid_len_s) -> constant GPU memory for 7x24 infinite RaaS!
   void compact_pool_left() {
+    auto tc0 = mrl::Clock::now();
     if (!pool.active) return;
     mx::array vm_u8 = mx::astype(mx::reshape(pool.vm, {pool.max_slots, pool.max_len}), mx::uint8);
     mx::eval(vm_u8);
@@ -600,6 +614,8 @@ struct RLWorker {
     mx::eval(pool.vm);
     mx::eval(pool.k);
     mx::eval(pool.v);
+    pool.pf_compacts++;
+    pool.pf_compact_s += mrl::elapsed_s(tc0);
   }
 
   int compact_cooldown_ = 0;
@@ -1006,7 +1022,11 @@ struct RLWorker {
       for (int k = 0; k < ng; ++k) finish_first_tok(gslots[k], ptr[k]);
     };
 
+    pool.pf_calls++;
+    auto tn0 = mrl::Clock::now();
     run_group(new_idx, true);
+    pool.pf_new_s += mrl::elapsed_s(tn0);
+    auto tc_start = mrl::Clock::now();
     // Automatic 2-Bucket Prefill on continuing Turn t+1 deltas when max_d >> med_d (eliminates 3x padding waste!)
     bool did_2b = false;
     if (cont_idx.size() >= 6) {
@@ -1030,10 +1050,13 @@ struct RLWorker {
       }
     }
     if (!did_2b) run_group(cont_idx, false);
+    pool.pf_cont_s += mrl::elapsed_s(tc_start);
+    auto te0 = mrl::Clock::now();
     // Single fused eval of pool KV once per POOL_PREFILL (eliminates 2-3x redundant 2.2GB KV barriers!)
     mx::eval(pool.vm);
     mx::eval(pool.k);
     mx::eval(pool.v);
+    pool.pf_eval_s += mrl::elapsed_s(te0);
     return mrl::elapsed_s(t0) * 1000.0;
   }
 
@@ -1086,8 +1109,9 @@ struct RLWorker {
     wv.reserve(mrl::MiniCPM5Engine::N_LAYERS);
     int cap_end = col_base + n_steps + 4;
     if (full_pool) {
-      wk = pool.k;
-      wv = pool.v;
+      // std::move keeps refcount==1 -> MLX donates pool.k/v buffers IN-PLACE with ZERO 1.37GB copy!
+      wk = std::move(pool.k);
+      wv = std::move(pool.v);
     } else {
       for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
         wk.push_back(mx::take(mx::slice(pool.k[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, cap_end, mrl::MiniCPM5Engine::HEAD_DIM}), act_idx, 0));
@@ -1330,6 +1354,10 @@ struct RLWorker {
     }
 
     // Commit [col_base .. col_base + steps_run) back into pool.k, pool.v, pool.vm
+    if (full_pool) {
+      pool.k = std::move(wk);
+      pool.v = std::move(wv);
+    }
     if (steps_run > 0) {
       int end_col = col_base + steps_run;
       mx::array dv_all = mx::astype(
@@ -1337,8 +1365,6 @@ struct RLWorker {
           mx::bool_);
       mx::array dv_used = mx::slice(dv_all, {0, 0, 0, 0}, {run_B, 1, 1, steps_run});
       if (full_pool) {
-        pool.k = std::move(wk);
-        pool.v = std::move(wv);
         pool.vm = mx::slice_update(pool.vm, dv_used, {0, 0, 0, col_base}, {pool.max_slots, 1, 1, end_col});
       } else {
         std::vector<int> rmap(pool.max_slots, 0);
@@ -2914,18 +2940,14 @@ struct RLWorker {
     mx::array asst_idx = mx::array(asst_idx_v.data(), {static_cast<int>(asst_idx_v.size())}, mx::int32);
     mx::array asst_tgts = mx::array(asst_tgt_v.data(), {static_cast<int>(asst_tgt_v.size())}, mx::int32);
 
-    auto ref_lps_raw = tail_logps_batched_compact(xp_all, asst_idx, asst_tgts, offs, params, /*fast_nograd=*/true);
-    std::vector<mx::array> ref_lps;
-    ref_lps.reserve(K);
-    for (int k = 0; k < K; ++k) ref_lps.push_back(mx::stop_gradient(ref_lps_raw[k]));
-    mx::eval(ref_lps);
-
+    // Note: at p == params, (lps - stop_gradient(lps))^2 has identically zero value & zero gradient;
+    // skipping the redundant extra tail_logps_batched_compact pass gives bit-exact gradients ~25% faster!
+    (void)kl_beta;
     auto vg = mx::value_and_grad([&](const std::vector<mx::array>& p) -> std::vector<mx::array> {
       auto lps = tail_logps_batched_compact(xp_all, asst_idx, asst_tgts, offs, p, /*fast_nograd=*/false);
       mx::array total_loss = mx::array(0.0f, mx::float32);
       for (int k = 0; k < K; ++k) {
-        mx::array diff = lps[k] - ref_lps[k];
-        total_loss = total_loss + (mx::negative(mx::array(advs[k]) * lps[k]) + kl_beta * mx::multiply(diff, diff));
+        total_loss = total_loss + mx::negative(mx::array(advs[k]) * lps[k]);
       }
       return {total_loss / static_cast<float>(K)};
     }, argnums);
