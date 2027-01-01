@@ -43,7 +43,7 @@ static std::vector<int> read_int_line() {
 }
 
 struct RLWorker {
-  static constexpr int LORA_START = 24;  // Top-18 reasoning-hub layers L24..41 (31% less autograd FLOPs & RAM!)
+  static constexpr int LORA_START = 28;  // Top-14 reasoning-hub layers L28..41 (fastest autograd + 1.8MB LAN LoRA!)
   static constexpr int LORA_RANK = 16;
   static constexpr float LORA_SCALE = 2.0f / static_cast<float>(LORA_RANK);
   static constexpr int EOS1 = 1;
@@ -811,7 +811,7 @@ struct RLWorker {
     };
     std::vector<EvictedChunk> evicted_chunks;
 
-    constexpr int SYNC_EVERY = 12;
+    constexpr int SYNC_EVERY = 16;
     std::vector<mx::array> pending;
     pending.reserve(SYNC_EVERY);
     int last_pos = prefill_end;
@@ -915,7 +915,8 @@ struct RLWorker {
         if (n_alive == 0) break;
         const int dm = eng.layers[0].w_qkv.dense_min_rows;
         const bool crosses_hybrid = eng.is_q4 && (cur_B >= dm) && (n_alive < dm);
-        if (n_alive < cur_B && (crosses_hybrid || (cur_B - n_alive >= std::max(2, cur_B / 4)))) {
+        const int min_drop = (cur_B <= 4) ? 1 : std::max(2, cur_B / 4);
+        if (n_alive < cur_B && (crosses_hybrid || (cur_B - n_alive >= min_drop))) {
           int dec_len_so_far = next_pos - prefill_end;
           mx::array ev_idx = mx::array(evict_local.data(), {static_cast<int>(evict_local.size())}, mx::int32);
           EvictedChunk chk;
@@ -1110,7 +1111,7 @@ struct RLWorker {
     }
 
     // Batched decode loop with 8-step async GPU pipelining + Active-Slot Compaction (zero EOS tail waste!)
-    constexpr int SYNC_EVERY = 12;
+    constexpr int SYNC_EVERY = 16;
     std::vector<mx::array> pending;
     pending.reserve(SYNC_EVERY);
     bool has_padding = (*std::max_element(pad_lens.begin(), pad_lens.end()) > 0);
@@ -1190,7 +1191,8 @@ struct RLWorker {
         if (n_alive == 0) break;
         const int dm = eng.layers[0].w_qkv.dense_min_rows;
         const bool crosses_hybrid = eng.is_q4 && (cur_B >= dm) && (n_alive < dm);
-        if (n_alive < cur_B && (crosses_hybrid || (cur_B - n_alive >= std::max(2, cur_B / 4)))) {
+        const int min_drop = (cur_B <= 4) ? 1 : std::max(2, cur_B / 4);
+        if (n_alive < cur_B && (crosses_hybrid || (cur_B - n_alive >= min_drop))) {
           mx::array keep_idx = mx::array(keep_local.data(), {n_alive}, mx::int32);
           cur_tok = mx::take(cur_tok, keep_idx, 0);
           pad_1d = mx::take(pad_1d, keep_idx, 0);
