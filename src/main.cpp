@@ -18,7 +18,7 @@ int main(int argc, char** argv) {
   int batch = 128;
   int lora_start = 16;
   int orpo_steps = 4;
-  mrl::PromptMode prompts = mrl::PromptMode::independent;
+  mrl::OrpoOptions orpo;
   std::string backend = "any";
   bool run_orpo = true;
   bool test_kernels = false;
@@ -46,8 +46,9 @@ int main(int argc, char** argv) {
     }
     else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
     else if (a == "--no-orpo") run_orpo = false;
-    else if (a == "--paired-prompts") prompts = mrl::PromptMode::paired;
-    else if (a == "--share-prompts") prompts = mrl::PromptMode::shared;
+    else if (a == "--paired-prompts") orpo.prompts = mrl::PromptMode::paired;
+    else if (a == "--share-prompts") orpo.prompts = mrl::PromptMode::shared;
+    else if (a == "--bf16-blocks") orpo.bf16_blocks = true;
     else if (a == "--cache-train") cache_train = true;
     else if (a == "--cache-gate-up") cache_gate_up = true;
     else if (a == "--cache-head") cache_head = true;
@@ -107,7 +108,10 @@ int main(int argc, char** argv) {
     mlx::core::reset_peak_memory();
     constexpr int seq_len = 512;
     constexpr int prompt_len = seq_len / 2;
-    double train_tok_s = eng.bench_distributed_orpo(cluster, seq_len, orpo_steps, lora_start, prompts);
+    const auto prompts = orpo.prompts;
+    if (orpo.bf16_blocks && cluster.rank == 0)
+      std::cout << "ORPO mixed precision: BF16 blocks, FP32 adapters and vocabulary projection\n" << std::flush;
+    double train_tok_s = eng.bench_distributed_orpo(cluster, seq_len, orpo_steps, lora_start, orpo);
     double flops = eng.work().orpo_flops(seq_len, seq_len - 1 - prompt_len, lora_start,
                                          eng.LORA_RANK, prompts == mrl::PromptMode::shared ? prompt_len : 0);
     std::cout << "[Rank " << cluster.rank << "] ORPO peak active memory: " << std::fixed

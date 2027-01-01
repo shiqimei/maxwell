@@ -601,6 +601,13 @@ struct MiniCPM5Engine {
   double bench_distributed_orpo(
       const ClusterContext& cluster, int seq_len = 512, int n_steps = 4, int lora_start = 16,
       PromptMode mode = PromptMode::independent, std::vector<OrpoStep>* audit = nullptr) const {
+    return bench_distributed_orpo(cluster, seq_len, n_steps, lora_start, OrpoOptions{mode}, audit);
+  }
+
+  double bench_distributed_orpo(
+      const ClusterContext& cluster, int seq_len, int n_steps, int lora_start,
+      OrpoOptions opts, std::vector<OrpoStep>* audit = nullptr) const {
+    const auto mode = opts.prompts;
     const int R = LORA_RANK;
     const float LORA_SCALE = 2.0f / static_cast<float>(R);
     const float LR = 1.5e-5f;
@@ -610,19 +617,20 @@ struct MiniCPM5Engine {
     const int prompt_len = seq_len / 2;
     const int active_layers = N_LAYERS - lora_start;
 
-    mx::random::seed(20270170);
+    mx::random::seed(opts.seed);
     std::vector<mx::array> params;
     std::vector<int> argnums;
     params.reserve(active_layers * 2);
     for (int i = 0; i < active_layers; ++i) {
       params.push_back(mx::random::normal({D_MODEL, R}, mx::bfloat16) * 0.01f);
-      params.push_back(mx::zeros({R, D_MODEL}, mx::bfloat16));
+      params.push_back(mx::zeros({R, D_MODEL}, opts.bf16_blocks ? mx::float32 : mx::bfloat16));
+      if (opts.bf16_blocks) params[2 * i] = mx::astype(params[2 * i], mx::float32);
       argnums.push_back(2 * i);
       argnums.push_back(2 * i + 1);
     }
     mx::eval(params);
 
-    mx::random::seed(20270170 + cluster.rank * 997);
+    mx::random::seed(opts.seed + cluster.rank * 997);
     mx::array batch_ids = mx::random::randint(10, 5000, {B_train, seq_len}, mx::int32);
     // Only the synthetic generator creates matching prompts. The packing
     // code below validates its inputs and never edits a provided example.
@@ -670,11 +678,16 @@ struct MiniCPM5Engine {
     // Differentiable ORPO tail: ONLY traces layers [lora_start .. N_LAYERS-1]!
     auto tail_orpo_fn = [&](const mx::array& x_prefix, const std::vector<mx::array>& p) -> std::vector<mx::array> {
       mx::array x = x_prefix;
+      // Narrow only the frozen block inputs. LoRA products promote the
+      // residual to FP32, keeping the head, loss and adapter updates in FP32.
+      auto block_input = [&](const mx::array& h) {
+        return opts.bf16_blocks ? mx::astype(h, mx::bfloat16) : h;
+      };
       for (int i = lora_start; i < N_LAYERS; ++i) {
         const auto& LW = layers[i];
         int pi = i - lora_start;
         mx::array h = mx::fast::rms_norm(x, LW.in_norm, RMS_EPS);
-        mx::array qkv = layout.expand_qkv(LW.w_qkv.forward(h));
+        mx::array qkv = layout.expand_qkv(LW.w_qkv.forward(block_input(h)));
         mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B_train, L, Q_DIM}), {B_train, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
         mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {B_train, L, Q_DIM + KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
         mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {B_train, L, Q_DIM + 2 * KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
@@ -687,7 +700,7 @@ struct MiniCPM5Engine {
         x = mx::add(x, mx::add(LW.w_o.forward(o), lora_delta));
 
         mx::array h2 = mx::fast::rms_norm(x, LW.post_norm, RMS_EPS);
-        mx::array gu = LW.w_gate_up.forward(h2);
+        mx::array gu = LW.w_gate_up.forward(block_input(h2));
         x = mx::add(x, LW.w_down.forward(train_swiglu(gu)));
       }
       mx::array x_asst = layout.answers(x);

@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v14`)
+## Performance Progression (`v0` Baseline → `v15`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -24,6 +24,15 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v13`** | Q4 `g128` + cached vocabulary projection | `156.0 tok/s` | `826.0 tok/s` | `1,800.6 tok/s` | `1,031.6 tok/s` Q4 |
 | **`v13-12`** | Same configuration, 12 timed ORPO steps | `156.6 tok/s` | `709.8 tok/s` | `1,823.3 tok/s` | `1,030.7 tok/s` Q4 |
 | **`v14`** | Same-pair ORPO comparison, 4 steps | — | — | — | **`1,339.1 tok/s` Q4** |
+| **`v15`** | Shared prompts, BF16 blocks, 12 steps | `156.0 tok/s` | `832.0 tok/s` | `1,822.9 tok/s` | **`1,491.1 tok/s` Q4** |
+
+### Optional mixed precision for ORPO
+
+Add `--share-prompts --bf16-blocks` to the v13-12 command below. This keeps attention and feed-forward activations in BF16 while using FP32 for the adapters, residual accumulation in the trainable tail, vocabulary projection and loss. Without the new flag, the previous precision settings apply.
+
+On 12 timed steps, shared-prompt training reached **1,491.1 input tok/s** (1.456 pairs/s, or 1,118.4 tok/s counting each prompt once), up from 1,292.2 for v14 over 12 steps. Peak active memory fell from 21,533 to 13,254 MiB on M4 Pro and from 9,918 to 6,141 MiB on M4.
+
+Run `make test-orpo-mixed MODEL=/path/to/model.safetensors` or add `--bf16-blocks` to the distributed test below. Across three seeds with four timed steps each, throughput rose by 9.7%, 12.6% and 14.8%. Maximum gradient relative L2 error was 0.004862, minimum cosine similarity was 0.999988 and maximum absolute loss difference was 0.00284. This measures short-term numerical differences on synthetic pairs. Convergence on real data remains untested.
 
 ### Shared prompts for ORPO
 

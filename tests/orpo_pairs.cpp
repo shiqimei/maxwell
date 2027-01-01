@@ -30,37 +30,65 @@ static mx::array flatten(const OrpoStep& step) {
   return mx::concatenate(parts, 0);
 }
 
-int main(int argc, char** argv) {
-  if (argc < 3 || std::string(argv[1]) != "--model")
-    throw std::invalid_argument("expected --model CHECKPOINT [--backend ring]");
-  mx::set_default_device(mx::Device::gpu);
-  check_layout();
-  auto cluster = ClusterContext::init(argc == 5 ? argv[4] : "any");
-  MiniCPM5Engine engine(argv[2], true, cluster.rank, 128, 4);
-  engine.cache_batch_weights(cluster.rank == 0);
-  if (cluster.all_sum_scalar(engine.verify_custom_kernels()) != cluster.world_size) return 1;
-
+static bool compare(MiniCPM5Engine& engine, const ClusterContext& cluster,
+                    bool mixed, std::uint64_t seed, bool reverse) {
   constexpr int steps = 4;
-  auto run = [&](PromptMode mode) {
+  auto run = [&](OrpoOptions options) {
     std::vector<OrpoStep> saved;
     mx::reset_peak_memory();
-    double speed = engine.bench_distributed_orpo(cluster, 512, steps, 16, mode, &saved);
-    std::cout << "rank " << cluster.rank << (mode == PromptMode::shared ? " shared " : " paired ")
+    double speed = engine.bench_distributed_orpo(cluster, 512, steps, 16, options, &saved);
+    std::cout << std::fixed << std::setprecision(3) << "rank " << cluster.rank << " seed " << seed
+              << (options.prompts == PromptMode::shared ? " shared" : " paired")
+              << (options.bf16_blocks ? " BF16 blocks " : " standard ")
               << speed << " input tok/s, peak " << mx::get_peak_memory()/1048576.0 << " MiB\n" << std::flush;
     return saved;
   };
-  auto ref = run(PromptMode::paired);
-  auto shared = run(PromptMode::shared);
-  bool ok = ref.size() == steps && shared.size() == steps;
+  OrpoOptions reference{mixed ? PromptMode::shared : PromptMode::paired, false, seed};
+  OrpoOptions candidate{PromptMode::shared, mixed, seed};
+  auto ref = run(reverse ? candidate : reference);
+  auto trial = run(reverse ? reference : candidate);
+  if (reverse) std::swap(ref, trial);
+  bool ok = ref.size() == steps && trial.size() == steps;
   for (int i = 0; i < steps && ok; ++i) {
-    auto a = flatten(ref[i]), b = flatten(shared[i]);
-    auto rel = mx::sqrt(mx::sum(mx::square(a - b)) / mx::sum(mx::square(a)));
-    auto loss_error = mx::abs(ref[i].loss - shared[i].loss);
-    ok = (mx::isfinite(rel) && mx::isfinite(loss_error) &&
-          (rel < 2e-5f) && (loss_error < 5e-5f)).item<bool>();
-    std::cout << std::scientific << std::setprecision(6) << "rank " << cluster.rank
+    auto a = flatten(ref[i]), b = flatten(trial[i]);
+    auto norm = [](const mx::array& x) { return mx::sqrt(mx::sum(mx::square(x))); };
+    auto rel = norm(a - b) / norm(a);
+    auto cosine = mx::sum(a * b) / (norm(a) * norm(b));
+    auto loss_error = mx::abs(ref[i].loss - trial[i].loss);
+    // Sharing only changes the order of reductions. BF16 block products
+    // also round activations and their cotangents.
+    ok = (mx::isfinite(rel) && mx::isfinite(loss_error) && mx::isfinite(cosine) &&
+          (rel < (mixed ? 0.01f : 2e-5f)) && (loss_error < (mixed ? 0.02f : 5e-5f)) &&
+          (cosine > 0.99995f)).item<bool>();
+    if (mixed) {
+      for (const auto& grad : trial[i].gradients) ok &= grad.dtype() == mx::float32;
+      ok &= trial[i].loss.dtype() == mx::float32;
+    }
+    std::cout << std::scientific << std::setprecision(8) << "rank " << cluster.rank
               << " step " << i << " gradient rel L2 " << rel.item<float>()
-              << " loss abs " << loss_error.item<float>() << std::endl;
+              << " cosine " << cosine.item<float>() << " loss abs " << loss_error.item<float>() << std::endl;
   }
-  return cluster.all_sum_scalar(ok) == cluster.world_size ? 0 : 1;
+  return cluster.all_sum_scalar(ok) == cluster.world_size;
+}
+
+int main(int argc, char** argv) {
+  if (argc < 3 || std::string(argv[1]) != "--model")
+    throw std::invalid_argument("expected --model CHECKPOINT [--backend ring] [--bf16-blocks]");
+  std::string backend = "any";
+  bool mixed = false;
+  for (int i = 3; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--backend" && i+1 < argc) backend = argv[++i];
+    else if (arg == "--bf16-blocks") mixed = true;
+    else throw std::invalid_argument("unexpected argument " + arg);
+  }
+  mx::set_default_device(mx::Device::gpu);
+  check_layout();
+  auto cluster = ClusterContext::init(backend);
+  MiniCPM5Engine engine(argv[2], true, cluster.rank, 128, 4);
+  engine.cache_batch_weights(cluster.rank == 0);
+  if (cluster.all_sum_scalar(engine.verify_custom_kernels()) != cluster.world_size) return 1;
+  if (!compare(engine, cluster, mixed, 20270170, false)) return 1;
+  if (mixed && !compare(engine, cluster, true, 7319, true)) return 1;
+  if (mixed && !compare(engine, cluster, true, 616, false)) return 1;
 }

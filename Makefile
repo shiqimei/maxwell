@@ -55,3 +55,8 @@ build/test_orpo_pairs: tests/orpo_pairs.cpp src/engine.hpp src/orpo_pairs.hpp sr
 test-orpo-pairs: build/test_orpo_pairs
 	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
 	./$< --model "$(MODEL)"
+
+.PHONY: test-orpo-mixed
+test-orpo-mixed: build/test_orpo_pairs
+	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
+	./$< --model "$(MODEL)" --bf16-blocks

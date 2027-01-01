@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 #include "mlx/mlx.h"
@@ -8,6 +9,12 @@ namespace mrl {
 namespace mx = mlx::core;
 
 enum class PromptMode { independent, paired, shared };
+
+struct OrpoOptions {
+  PromptMode prompts = PromptMode::independent;
+  bool bf16_blocks = false;
+  std::uint64_t seed = 20270170;
+};
 
 struct OrpoStep {
   mx::array loss;
