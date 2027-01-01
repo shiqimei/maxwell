@@ -47,10 +47,21 @@ int main(int argc, char** argv) {
               << std::flush;
   }
 
+  // GPU-Side Speculative Decoding (K=4 draft + 5-token parallel verify + spec_verify_metal kernel!)
+  eng.bench_speculative_decode(cluster.rank, /*K=*/4, /*rounds=*/16);
+
+  // Hot Q4 LoRA Merge & Re-Quantize latency (0 inference overhead after RL step!)
+  if (use_q4) {
+    double repack_ms = eng.bench_q4_repack();
+    std::cout << "[Rank " << cluster.rank << "] Hot Q4 LoRA Merge & Re-Quantize (42L W_o): "
+              << std::fixed << std::setprecision(1) << repack_ms << " ms\n"
+              << std::flush;
+  }
+
   if (run_orpo) {
     double train_tok_s = eng.bench_distributed_orpo(cluster, /*seq_len=*/512, /*n_steps=*/4);
     if (cluster.rank == 0) {
-      std::cout << "==> CLUSTER SYNCHRONIZED ORPO TRAINING (" << cluster.world_size << " nodes, all_sum): "
+      std::cout << "==> CLUSTER 2:1 HETEROGENEOUS ORPO TRAINING (" << cluster.world_size << " nodes, all_sum): "
                 << std::fixed << std::setprecision(1) << train_tok_s << " train tok/s\n"
                 << std::flush;
     }

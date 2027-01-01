@@ -82,4 +82,32 @@ inline mx::fast::CustomKernelFunction make_fused_res_rmsnorm_kernel() {
       /*ensure_row_contiguous=*/true);
 }
 
+// Kernel 3: GPU-Side Speculative Decoding Verify & First-Mismatch Locator (Zero CPU intervention!)
+// Compares draft_toks[0..K-1] against target_argmax[0..K-1] on GPU, computes:
+//   - n_accept[0]: number of consecutive accepted draft tokens in [0..K]
+//   - bonus_tok[0]: target_argmax[n_accept] (the exact corrected/bonus next token!)
+inline mx::fast::CustomKernelFunction make_spec_verify_kernel() {
+  const std::string src = R"(
+    uint tid = thread_position_in_grid.x;
+    if (tid > 0) return;
+    int acc = 0;
+    for (int i = 0; i < K; ++i) {
+      if (draft_toks[i] == target_toks[i]) {
+        acc++;
+      } else {
+        break;
+      }
+    }
+    n_accept[0] = acc;
+    bonus_tok[0] = target_toks[acc];
+  )";
+  return mx::fast::metal_kernel(
+      "spec_verify_metal",
+      {"draft_toks", "target_toks"},
+      {"n_accept", "bonus_tok"},
+      src,
+      "",
+      /*ensure_row_contiguous=*/true);
+}
+
 }  // namespace mrl

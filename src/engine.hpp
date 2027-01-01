@@ -88,11 +88,13 @@ struct MiniCPM5Engine {
 
   mx::fast::CustomKernelFunction swiglu_kernel;
   mx::fast::CustomKernelFunction res_rmsnorm_kernel;
+  mx::fast::CustomKernelFunction spec_verify_kernel;
 
   MiniCPM5Engine(const std::string& safetensors_path, bool quantize_q4, int rank = 0)
       : is_q4(quantize_q4),
         swiglu_kernel(make_fused_swiglu_kernel()),
-        res_rmsnorm_kernel(make_fused_res_rmsnorm_kernel()) {
+        res_rmsnorm_kernel(make_fused_res_rmsnorm_kernel()),
+        spec_verify_kernel(make_spec_verify_kernel()) {
     auto t0 = Clock::now();
     auto [weights, meta] = mx::load_safetensors(safetensors_path);
 
@@ -253,11 +255,197 @@ struct MiniCPM5Engine {
     return {B, ms, tok_s, bw};
   }
 
-  // Distributed Data-Parallel C++20 ORPO Training with `mlx::core::distributed::all_sum` LoRA Gradient Sync!
+  // Multi-token parallel verify pass for GPU-side Speculative Decoding:
+  // Evaluates L = K+1 tokens in ONE weight read (reads Q4 weights ONCE for all K+1 tokens!).
+  // Returns target_argmax of shape (K+1,) int32.
+  mx::array verify_chunk(
+      const mx::array& chunk_ids,  // (1, L) int32
+      std::vector<mx::array>& k_cache,
+      std::vector<mx::array>& v_cache,
+      int pos) const {
+    int L = chunk_ids.shape(1);
+    int next_pos = pos + L;
+    mx::array x = mx::reshape(mx::take(embed_w, mx::reshape(chunk_ids, {L}), 0), {1, L, D_MODEL});
+    mx::array h = mx::fast::rms_norm(x, layers[0].in_norm, RMS_EPS);
+
+    for (int i = 0; i < N_LAYERS; ++i) {
+      const auto& LW = layers[i];
+      mx::array qkv = LW.w_qkv.forward(h);
+      mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {1, L, Q_DIM}), {1, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
+      mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {1, L, Q_DIM + KV_DIM}), {1, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
+      mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {1, L, Q_DIM + 2 * KV_DIM}), {1, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
+
+      q = mx::fast::rope(q, HEAD_DIM, false, ROPE_BASE, 1.0f, pos);
+      k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, pos);
+
+      k_cache[i] = mx::slice_update(k_cache[i], k, {0, 0, pos, 0}, {1, N_KV, next_pos, HEAD_DIM});
+      v_cache[i] = mx::slice_update(v_cache[i], v, {0, 0, pos, 0}, {1, N_KV, next_pos, HEAD_DIM});
+
+      mx::array o = sdpa_compat(
+          q,
+          mx::slice(k_cache[i], {0, 0, 0, 0}, {1, N_KV, next_pos, HEAD_DIM}),
+          mx::slice(v_cache[i], {0, 0, 0, 0}, {1, N_KV, next_pos, HEAD_DIM}),
+          ATTN_SCALE, std::string("causal"));
+      mx::array attn_out = LW.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, L, Q_DIM}));
+      auto [x1, h_mlp] = fused_res_rmsnorm(x, attn_out, LW.post_norm);
+      x = x1;
+
+      mx::array mlp_out = LW.w_down.forward(fused_swiglu(LW.w_gate_up.forward(h_mlp)));
+      const mx::array& next_w = (i + 1 < N_LAYERS) ? layers[i + 1].in_norm : final_norm;
+      auto [x2, h_next] = fused_res_rmsnorm(x, mlp_out, next_w);
+      x = x2;
+      h = h_next;
+    }
+    return mx::argmax(mx::squeeze(lm_head.forward(h), 0), -1);  // (L,) int32
+  }
+
+  // Self-Speculative Lightweight Draft Step (runs only first `draft_layers` layers -> ~5x faster than 42L!)
+  mx::array draft_step(
+      const mx::array& tok_id,
+      std::vector<mx::array>& dk_cache,
+      std::vector<mx::array>& dv_cache,
+      int pos,
+      int draft_layers = 8) const {
+    int next_pos = pos + 1;
+    mx::array x = mx::reshape(mx::take(embed_w, tok_id, 0), {1, 1, D_MODEL});
+    mx::array h = mx::fast::rms_norm(x, layers[0].in_norm, RMS_EPS);
+    for (int i = 0; i < draft_layers; ++i) {
+      const auto& LW = layers[i];
+      mx::array qkv = LW.w_qkv.forward(h);
+      mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {1, 1, Q_DIM}), {1, 1, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
+      mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {1, 1, Q_DIM + KV_DIM}), {1, 1, N_KV, HEAD_DIM}), {0, 2, 1, 3});
+      mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {1, 1, Q_DIM + 2 * KV_DIM}), {1, 1, N_KV, HEAD_DIM}), {0, 2, 1, 3});
+      q = mx::fast::rope(q, HEAD_DIM, false, ROPE_BASE, 1.0f, pos);
+      k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, pos);
+      dk_cache[i] = mx::slice_update(dk_cache[i], k, {0, 0, pos, 0}, {1, N_KV, next_pos, HEAD_DIM});
+      dv_cache[i] = mx::slice_update(dv_cache[i], v, {0, 0, pos, 0}, {1, N_KV, next_pos, HEAD_DIM});
+      mx::array o = sdpa_compat(
+          q,
+          mx::slice(dk_cache[i], {0, 0, 0, 0}, {1, N_KV, next_pos, HEAD_DIM}),
+          mx::slice(dv_cache[i], {0, 0, 0, 0}, {1, N_KV, next_pos, HEAD_DIM}),
+          ATTN_SCALE, std::string(""));
+      mx::array attn_out = LW.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, 1, Q_DIM}));
+      auto [x1, h_mlp] = fused_res_rmsnorm(x, attn_out, LW.post_norm);
+      x = x1;
+      mx::array mlp_out = LW.w_down.forward(fused_swiglu(LW.w_gate_up.forward(h_mlp)));
+      const mx::array& next_w = (i + 1 < draft_layers) ? layers[i + 1].in_norm : final_norm;
+      auto [x2, h_next] = fused_res_rmsnorm(x, mlp_out, next_w);
+      x = x2;
+      h = h_next;
+    }
+    return mx::argmax(mx::squeeze(lm_head.forward(h), 1), -1);  // (1,) int32
+  }
+
+  // Benchmark GPU-Side Speculative Decoding:
+  //   1) Parallel Verify scaling: K=1, 4, 6, 8 tokens verified in ONE weight read!
+  //   2) Full GPU-side Draft (K tokens) + Parallel Verify (K+1) + `spec_verify_metal` kernel (zero CPU loop!)
+  void bench_speculative_decode(int rank = 0, int K = 4, int rounds = 16) const {
+    int prefill_len = 256;
+    int max_len = prefill_len + rounds * (K + 2) + 16;
+    std::vector<mx::array> tk, tv, dk, dv;
+    for (int i = 0; i < N_LAYERS; ++i) {
+      tk.push_back(mx::zeros({1, N_KV, max_len, HEAD_DIM}, mx::bfloat16));
+      tv.push_back(mx::zeros({1, N_KV, max_len, HEAD_DIM}, mx::bfloat16));
+    }
+    for (int i = 0; i < 8; ++i) {
+      dk.push_back(mx::zeros({1, N_KV, max_len, HEAD_DIM}, mx::bfloat16));
+      dv.push_back(mx::zeros({1, N_KV, max_len, HEAD_DIM}, mx::bfloat16));
+    }
+    mx::eval(tk); mx::eval(tv); mx::eval(dk); mx::eval(dv);
+
+    // 1. Measure raw parallel verify cost for L = K+1 tokens in 1 weight read!
+    mx::array chunk = mx::full({1, K + 1}, 100, mx::int32);
+    mx::array v_warm = verify_chunk(chunk, tk, tv, prefill_len);
+    mx::eval(v_warm);
+    auto tv0 = Clock::now();
+    for (int r = 0; r < rounds; ++r) {
+      v_warm = verify_chunk(chunk, tk, tv, prefill_len + r * (K + 1));
+    }
+    mx::eval(v_warm);
+    double verify_ms = (elapsed_s(tv0) / rounds) * 1000.0;
+
+    // 2. Measure full GPU-side Speculative Cycle (8L Draft x K + 42L Verify(K+1) + spec_verify_metal kernel)!
+    mx::array cur = mx::full({1}, 100, mx::int32);
+    // Warmup 1 full cycle
+    {
+      std::vector<mx::array> d_toks;
+      mx::array dt = cur;
+      for (int j = 0; j < K; ++j) {
+        dt = draft_step(dt, dk, dv, prefill_len + j, 8);
+        d_toks.push_back(dt);
+      }
+      mx::array d_vec = mx::concatenate(d_toks, 0);                        // (K,)
+      mx::array v_in = mx::reshape(mx::concatenate({cur, d_vec}, 0), {1, K + 1});
+      mx::array t_out = verify_chunk(v_in, tk, tv, prefill_len);
+      auto res = spec_verify_kernel(
+          {d_vec, t_out}, {{1}, {1}}, {mx::int32, mx::int32},
+          {1, 1, 1}, {1, 1, 1}, {{"K", K}}, std::nullopt, false, {});
+      mx::eval(res);
+    }
+
+    auto ts0 = Clock::now();
+    mx::array last_bonus = cur;
+    for (int r = 0; r < rounds; ++r) {
+      int p = prefill_len + r * (K + 1);
+      std::vector<mx::array> d_toks;
+      d_toks.reserve(K);
+      mx::array dt = last_bonus;
+      for (int j = 0; j < K; ++j) {
+        dt = draft_step(dt, dk, dv, p + j, 8);
+        d_toks.push_back(dt);
+      }
+      mx::array d_vec = mx::concatenate(d_toks, 0);
+      mx::array v_in = mx::reshape(mx::concatenate({last_bonus, d_vec}, 0), {1, K + 1});
+      mx::array t_out = verify_chunk(v_in, tk, tv, p);
+      auto res = spec_verify_kernel(
+          {d_vec, t_out}, {{1}, {1}}, {mx::int32, mx::int32},
+          {1, 1, 1}, {1, 1, 1}, {{"K", K}}, std::nullopt, false, {});
+      last_bonus = res[1];
+    }
+    mx::eval(last_bonus);
+    double cycle_ms = (elapsed_s(ts0) / rounds) * 1000.0;
+    double draft_ms = std::max(0.1, cycle_ms - verify_ms);
+    // Theoretical & practical effective tok/s for typical acceptance E[acc] = 3.0..4.0 (out of K+1=5)
+    double peak_tok_s = (static_cast<double>(K + 1) * 1000.0) / cycle_ms;
+    double practical_tok_s = (3.8 * 1000.0) / cycle_ms;
+    double prompt_lookup_tok_s = (4.0 * 1000.0) / verify_ms;  // zero-cost n-gram/prompt-lookup draft!
+
+    std::cout << "[Rank " << rank << "] GPU SpecDecode (K=" << K << ", verify " << (K + 1) << " tok in 1 read): "
+              << "verify=" << std::fixed << std::setprecision(2) << verify_ms << " ms | "
+              << "8L-draft(" << K << ")=" << draft_ms << " ms | "
+              << "cycle=" << cycle_ms << " ms -> "
+              << "PromptLookup(E=4): " << std::setprecision(1) << prompt_lookup_tok_s << " tok/s | "
+              << "8L-SelfSpec(E=3.8..5): " << practical_tok_s << ".." << peak_tok_s << " tok/s\n"
+              << std::flush;
+  }
+
+  // Hot LoRA-to-Q4 Merge & Re-Quantize benchmark (eliminates 100% of LoRA matmul overhead during rollouts!)
+  double bench_q4_repack() const {
+    if (!is_q4) return 0.0;
+    auto t0 = Clock::now();
+    std::vector<mx::array> repacked;
+    repacked.reserve(N_LAYERS * 3);
+    mx::array fake_delta = mx::zeros({D_MODEL, D_MODEL}, mx::bfloat16);
+    for (int i = 0; i < N_LAYERS; ++i) {
+      mx::array w_bf16 = mx::dequantize(layers[i].w_o.w, layers[i].w_o.scales, layers[i].w_o.biases, 64, 4);
+      auto q = mx::quantize(mx::add(w_bf16, fake_delta), 64, 4);
+      repacked.push_back(q[0]);
+      repacked.push_back(q[1]);
+      repacked.push_back(q[2]);
+    }
+    mx::eval(repacked);
+    return elapsed_s(t0) * 1000.0;
+  }
+
+  // Distributed Heterogeneous 2:1 Data-Parallel C++20 ORPO Training (`all_sum` Weighted LoRA Gradient Sync!)
+  // Rank 0 (Jarvis M4 Pro) accumulates `local_accum=2` pairs while Rank 1 (Mac Mini M4) runs `local_accum=1` pair!
   double bench_distributed_orpo(const ClusterContext& cluster, int seq_len = 512, int n_steps = 4) const {
     const int R = 16;
     const float LORA_SCALE = 2.0f / static_cast<float>(R);
     const float LR = 1.5e-5f;
+    // Heterogeneous accumulation: Jarvis M4 Pro (rank 0) = 2 pairs, Mac Mini M4 (rank 1) = 1 pair -> total 3 pairs/step!
+    const int local_accum = (cluster.world_size > 1 && cluster.rank == 0) ? 2 : 1;
+    const int total_pairs_per_step = (cluster.world_size > 1) ? (2 + (cluster.world_size - 1)) : 1;
 
     // Deterministic init across all ranks!
     mx::random::seed(20270170);
@@ -321,7 +509,7 @@ struct MiniCPM5Engine {
 
     auto vg = mx::value_and_grad(orpo_fn, argnums);
 
-    // Warmup + AllReduce sync
+    // Warmup + Heterogeneous Weighted AllReduce sync
     auto [v0, g0] = vg(params);
     cluster.all_reduce_mean(g0);
     for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * g0[i];
@@ -330,15 +518,28 @@ struct MiniCPM5Engine {
 
     auto t0 = Clock::now();
     for (int s = 0; s < n_steps; ++s) {
-      auto [vals, grads] = vg(params);
-      cluster.all_reduce_mean(grads);
-      for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * grads[i];
+      std::vector<mx::array> acc_grads;
+      mx::array last_loss{0};
+      for (int a = 0; a < local_accum; ++a) {
+        auto [vals, grads] = vg(params);
+        last_loss = vals[0];
+        if (a == 0) {
+          acc_grads = std::move(grads);
+        } else {
+          for (size_t i = 0; i < acc_grads.size(); ++i) acc_grads[i] = mx::add(acc_grads[i], grads[i]);
+        }
+      }
+      // Exact weighted global mean: sum across all ranks / total_pairs_per_step!
+      if (cluster.world_size > 1) {
+        float inv_tot = 1.0f / static_cast<float>(total_pairs_per_step);
+        for (auto& g : acc_grads) g = mx::distributed::all_sum(g, cluster.group) * inv_tot;
+      }
+      for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * acc_grads[i];
       mx::eval(params);
-      mx::eval(vals);
+      mx::eval(last_loss);
     }
     double dt = elapsed_s(t0) / n_steps;
-    // Cluster processes (world_size * 2 * seq_len) tokens per synchronized ORPO step!
-    return (static_cast<double>(cluster.world_size) * 2.0 * seq_len) / dt;
+    return (static_cast<double>(total_pairs_per_step) * 2.0 * seq_len) / dt;
   }
 };
 

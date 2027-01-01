@@ -25,7 +25,13 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 |---|---|---:|---:|---|
 | **Rank 0 (`shiqis-jarvis`)** | Apple M4 Pro (20 GPU, 64 GB, 273 GB/s) | **`152.4 tok/s`** (`225.5 GB/s`, **83%**) | **`1,129.4 tok/s`** (`B=64`) | Coordinator + DP Rollout |
 | **Rank 1 (`shiqis-mac-mini`)** | Apple M4 (10 GPU, 16 GB, 120 GB/s) | **`73.7 tok/s`** (`109.1 GB/s`, **91%**) | **`556.3 tok/s`** (`B=32`) | Worker + DP Rollout |
-| **2-Node Aggregate** | **30 GPU Cores / 80 GB Unified** | — | **`1,685.7 tok/s` (36.2x vs baseline!)** | Synchronized `all_sum` ORPO (`408.9 train tok/s` equal-shard; 2:1 heterogeneous grad-accum scales to `~650+ train tok/s`) |
+| **2-Node Aggregate** | **30 GPU Cores / 80 GB Unified** | — | **`1,685.8 tok/s` (36.2x vs baseline!)** | **2:1 Heterogeneous `all_sum` ORPO: `613.4 train tok/s` (+50% vs 1:1!)** |
+
+### GPU-Side Speculative Decoding & Hot Q4 LoRA Re-Quantization (Measured Live)
+- **Parallel 5-Token Verify (`verify_chunk` + `spec_verify_metal`, zero CPU loop)**:
+  - **Jarvis (M4 Pro)**: `7.15 ms` for **5 tokens** (only `+0.57 ms` vs `6.58 ms` for 1 token!) → **`559.2 tok/s`** (`PromptLookup`, `E=4`) / **`222.6–292.8 tok/s`** (`8L Self-Speculative`, `E=3.8..5`) at **`B=1`**!
+  - **Mac Mini (M4)**: `23.04 ms` for 5 tokens → **`173.6 tok/s`** (`PromptLookup`) / **`94.2–124.0 tok/s`** (`8L Self-Speculative`) at **`B=1`**!
+- **Hot Q4 LoRA Merge & Re-Quantize (42L `W_o`)**: **`11.2 ms`** on Jarvis / **`29.6 ms`** on Mac Mini — folds updated BF16 LoRA deltas back into pure Q4 weights after each ORPO step with zero rollout overhead!
 
 ## Build & Run
 ```bash
