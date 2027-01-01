@@ -1,4 +1,4 @@
-# Maxwell (`metal-rl-engine`)
+# Maxwell
 
 > *Sorting high-entropy rollouts into low-entropy cognition — at the Metal physical limit.*
 
@@ -51,17 +51,20 @@ Full logs: [`benchmarks/e2e_history.jsonl`](benchmarks/e2e_history.jsonl) (E2E &
 ## Quickstart
 
 ```sh
-# 1. Build pure C++20 binaries (Jarvis M4 Pro & Mac Mini M4)
-make build/metal_rl_worker build/metal_raas_server
+# 1. Build pure C++20 Maxwell binaries (Jarvis M4 Pro & Mac Mini M4)
+make
 
 # 2. Run 5-family 240-rollout continuous pipeline benchmark (North-Star Metric)
-./build/metal_raas_server --bench-pipeline --tick 16
+./build/maxwell --bench-pipeline --tick 16
 
-# 3. Start live RaaS daemon: TCP TaskQueue (:9100) + OpenAI /v1/responses HTTP (:9102 for Pi agent)
-./build/metal_raas_server --port 9100 --http-port 9102 --tick 16
+# 3. Start live Maxwell RaaS daemon: TCP TaskQueue (:9100) + OpenAI /v1/responses HTTP (:9102 for Pi agent)
+./build/maxwell --port 9100 --http-port 9102 --tick 16
 
-# 4. Hot-plug another LAN Mac running `metal_rl_worker --listen 9101`
+# 4. Hot-plug another LAN Mac running `maxwell-worker --listen 9101`
 echo "ADD_WORKER mac3 192.168.1.140 9101 16" | nc 127.0.0.1 9100
+
+# 5. Run kernel numerical parity & micro-benchmarks
+./build/maxwell-bench <model.safetensors> --test-kernels
 ```
 
 ## Pure C++20 Source Layout (`src/`)
@@ -74,4 +77,4 @@ echo "ADD_WORKER mac3 192.168.1.140 9101 16" | nc 127.0.0.1 9100
 - [`src/raas_service.hpp`](src/raas_service.hpp) — Heterogeneous `RolloutNode` (real multi-turn text loop) & `TrainerService` (Staleness `<=1` + 2-node KL-RLOO `L34..41`)
 - [`src/raas_audit.hpp`](src/raas_audit.hpp) — `AuditService` (`GEN_CACHED` zero-regression gate + `<10ms` in-RAM LoRA rollback)
 - [`src/raas_http.hpp`](src/raas_http.hpp) — OpenAI Responses RFC (`/v1/responses`) & `/v1/chat/completions` SSE server with automatic Prefix-KV pre-warming for `pi` agent
-- [`src/raas_server.cpp`](src/raas_server.cpp) — Main `metal_raas_server` entry point (`--bench-pipeline`, `--bench-144`, `--port`, `--http-port`)
+- [`src/raas_server.cpp`](src/raas_server.cpp) — Main `maxwell` entry point (`--bench-pipeline`, `--bench-144`, `--port`, `--http-port`)

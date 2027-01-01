@@ -3,24 +3,34 @@ MLX_ROOT ?= /tmp/mlx_exp65/lib/python3.12/site-packages/mlx
 CXXFLAGS := -std=c++20 -O3 -mcpu=apple-m4 -ffast-math -Isrc -I$(MLX_ROOT)/include
 LDFLAGS := -L$(MLX_ROOT)/lib -Wl,-rpath,$(MLX_ROOT)/lib -Wl,-rpath,@executable_path/lib -lmlx
 
-TARGET := build/metal_rl_engine
+TARGET := build/maxwell-bench
 
-all: $(TARGET)
+all: build/maxwell build/maxwell-worker build/maxwell-bench
 
-$(TARGET): src/main.cpp src/decode_batches.hpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp src/lookup.hpp src/lookup_policy.hpp
+build/maxwell-bench: src/main.cpp src/decode_batches.hpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp src/lookup.hpp src/lookup_policy.hpp
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) src/main.cpp $(LDFLAGS) -o $(TARGET)
+	$(CXX) $(CXXFLAGS) src/main.cpp $(LDFLAGS) -o $@
 
-build/metal_rl_worker: src/rl_worker.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp src/lookup.hpp src/lookup_policy.hpp
+build/maxwell-worker: src/rl_worker.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp src/lookup.hpp src/lookup_policy.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) src/rl_worker.cpp $(LDFLAGS) -o $@
 
-build/metal_raas_server: src/raas_server.cpp src/raas_queue.hpp src/raas_sandbox.hpp src/raas_service.hpp src/raas_audit.hpp src/raas_http.hpp src/tokenizer.hpp
+build/maxwell: src/raas_server.cpp src/raas_queue.hpp src/raas_sandbox.hpp src/raas_service.hpp src/raas_audit.hpp src/raas_http.hpp src/tokenizer.hpp
 	@mkdir -p build
 	$(CXX) -std=c++20 -O3 -mcpu=apple-m4 -pthread -Isrc src/raas_server.cpp -o $@
 
+# Legacy binary aliases for backward compatibility
+build/metal_rl_engine: build/maxwell-bench
+	ln -sf maxwell-bench $@
+
+build/metal_rl_worker: build/maxwell-worker
+	ln -sf maxwell-worker $@
+
+build/metal_raas_server: build/maxwell
+	ln -sf maxwell $@
+
 .PHONY: test-worker
-test-worker: build/metal_rl_worker
+test-worker: build/maxwell-worker
 	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
 	bash tests/worker_rpc.sh ./$< "$(MODEL)" benchmarks/lookup.ids
 	bash tests/worker_sampling.sh ./$< "$(MODEL)" benchmarks/lookup.ids

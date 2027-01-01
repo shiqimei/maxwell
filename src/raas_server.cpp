@@ -167,7 +167,7 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
 }
 
 int main(int argc, char** argv) {
-  std::string worker_bin = "/tmp/metal_rl_cluster/build/metal_rl_worker";
+  std::string worker_bin = "/tmp/maxwell/build/maxwell-worker";
   std::string model_jarvis = "/Users/shiqi/models/MiniCPM5-2B/model-00000-of-00001.safetensors";
   std::string model_mini = "/tmp/metal_rl_cluster/model-00000-of-00001.safetensors";
   std::string medusa_jarvis = "/Users/shiqi/models/MiniCPM5-2B/medusa3_heads.safetensors";
@@ -248,7 +248,7 @@ int main(int argc, char** argv) {
   auto mini = peer_host.empty() ? nullptr : fm.get();
 
   double boot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
-  std::cout << "[RaaS-C++20] Cluster READY in " << std::fixed << std::setprecision(2) << boot_s
+  std::cout << "[Maxwell] Cluster READY in " << std::fixed << std::setprecision(2) << boot_s
             << "s (Jarvis " << jarvis_slots << "-slot pool"
             << (mini ? (" + Mini " + std::to_string(mini_slots) + "-slot pool") : "")
             << ", tick=" << tick_steps << ")\n" << std::flush;
@@ -369,7 +369,7 @@ int main(int argc, char** argv) {
       }
     }
     tq.push_batch(std::move(all_tasks));
-    std::cout << "[Pipeline-C++20] Enqueued 240 rollouts (5 diverse task families x 48) into continuous TaskQueue!\n" << std::flush;
+    std::cout << "[Maxwell] Enqueued 240 rollouts (5 diverse task families x 48) into continuous TaskQueue!\n" << std::flush;
 
     // Async AuditGate runs on Mini concurrently while Jarvis immediately resumes Rollout decoding!
     std::future<AuditResult> pending_audit;
@@ -399,7 +399,7 @@ int main(int argc, char** argv) {
     double pipe_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pipe).count();
     double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
     double avg_rps = 240.0 / std::max(0.01, pipe_s);
-    std::cout << "\n=== PURE C++20 5-FAMILY CONTINUOUS PIPELINE COMPLETE ===\n";
+    std::cout << "\n=== MAXWELL 5-FAMILY CONTINUOUS PIPELINE COMPLETE ===\n";
     std::cout << "  240 Rollouts (5 Families) + 5x KL-RLOO + 5x Async AuditGate: " << pipe_s << "s (Total incl. boot: " << total_s << "s)\n";
     std::cout << "  >>> SUSTAINED PIPELINE THROUGHPUT: " << avg_rps << " rollouts/s <<<\n";
     std::cout << "  Stats: " << make_stats_json(tq, rq, sb, nodes, trainer.policy_ver, pipe_s) << "\n" << std::flush;
