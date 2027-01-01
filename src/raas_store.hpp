@@ -69,7 +69,18 @@ struct FrontierTelemetry {
 };
 
 class FlightRecorder {
+  struct TrialRecord {
+    int64_t ts_ms = 0;
+    size_t n_toks = 0;
+    size_t n_steps = 0;     // transcript length, even when steps were evicted from RAM
+    int64_t file_off = -1;  // byte offset of this trial's line in trajectories.jsonl
+    EpisodeResult ep;
+  };
+
  public:
+  static constexpr size_t kMaxTrials = 20000;     // trial summaries kept in RAM
+  static constexpr size_t kMaxTranscripts = 600;  // newest trials whose full steps stay in RAM
+
   explicit FlightRecorder(std::string dir = "") : dir_(std::move(dir)) {
     if (!dir_.empty()) {
       std::error_code ec;
@@ -711,15 +722,6 @@ class FlightRecorder {
     }
   }
 
-  struct TrialRecord {
-    int64_t ts_ms = 0;
-    size_t n_toks = 0;
-    size_t n_steps = 0;     // transcript length, even when steps were evicted from RAM
-    int64_t file_off = -1;  // byte offset of this trial's line in trajectories.jsonl
-    EpisodeResult ep;
-  };
-  static constexpr size_t kMaxTrials = 20000;     // trial summaries kept in RAM
-  static constexpr size_t kMaxTranscripts = 600;  // newest trials whose full steps stay in RAM
   std::string dir_;
   std::string traj_path_;
   std::string train_path_;
