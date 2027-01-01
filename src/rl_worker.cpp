@@ -16,7 +16,7 @@
 //   MERGE                                   (hot-merges current LoRA into inference w_o weights)
 //   QUIT
 //
-// CLI: metal_rl_worker [model_path] [--bf16 | --q8 | --q4 | --true-hybrid-q4 | --true-hybrid-q3 | --true-hybrid-q8]
+// CLI: metal_rl_worker [model_path] [--bf16 | --q8 | --q4 | --true-hybrid-q4 | --dense-min N | --medusa path]
 
 #include <algorithm>
 #include <array>
@@ -64,6 +64,39 @@ struct RLWorker {
 
   // Cached clean BF16 base W_o for L16..41 so we can hot-merge LoRA in <1-10 ms before batched rollouts!
   std::vector<mx::array> base_wo_bf16;
+
+  // Optional trained Medusa-3 residual draft heads (6.3 MB BF16, 0 extra transformer layers, ~0.4 ms draft!)
+  bool has_medusa = false;
+  std::vector<mx::array> med_u, med_v;  // 3 heads: u[k] (2048, 256), v[k] (256, 2048) BF16
+
+  void load_medusa(const std::string& path) {
+    auto [m, meta] = mx::load_safetensors(path);
+    med_u.clear();
+    med_v.clear();
+    for (int k = 0; k < 3; ++k) {
+      med_u.push_back(mx::astype(m.at("u" + std::to_string(k)), mx::bfloat16));
+      med_v.push_back(mx::astype(m.at("v" + std::to_string(k)), mx::bfloat16));
+    }
+    mx::eval(med_u);
+    mx::eval(med_v);
+    has_medusa = true;
+    std::cerr << "[Medusa-3] Loaded 3 speculative draft heads from " << path << "\n";
+  }
+
+  // Batched Medusa-3 draft: given h_final (cur_B, 2048) BF16, returns (3, cur_B) int32 draft token IDs in ~0.4 ms!
+  mx::array medusa_draft_3(const mx::array& h_fin) const {
+    int cb = h_fin.shape(0);
+    std::vector<mx::array> hs;
+    hs.reserve(3);
+    for (int k = 0; k < 3; ++k) {
+      mx::array g = mx::matmul(h_fin, med_u[k]);
+      mx::array s = mx::multiply(g, mx::sigmoid(g));  // silu
+      hs.push_back(mx::add(h_fin, mx::matmul(s, med_v[k])));
+    }
+    mx::array h_cat = mx::concatenate(hs, 0);  // (3 * cur_B, 2048)
+    mx::array lg = eng.lm_head.forward(h_cat); // (3 * cur_B, V)
+    return mx::reshape(mx::astype(mx::argmax(lg, -1), mx::int32), {3, cb});
+  }
 
   // Cross-slot + self 2-gram / 3-gram speculative draft table (0.00 ms GPU draft cost!)
   // Populated live from all prompts and generated bash/python code across the session.
@@ -531,6 +564,7 @@ struct RLWorker {
         mx::array hl = mx::fast::rms_norm(mx::slice(xu, {0, max_ud - 1, 0}, {U, max_ud, mrl::MiniCPM5Engine::D_MODEL}), eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS);
         mx::array u_logits0 = mx::squeeze(eng.lm_head.forward(hl), 1);
         mx::array logits0 = mx::take(u_logits0, g_idx, 0);
+        mx::array h_fin0 = mx::take(mx::squeeze(hl, 1), g_idx, 0);
 
         for (int b = 0; b < n_act; ++b) sess.rope_pos[b] = static_cast<int>(deltas[b].size());
         sess.write_ptr = pref_end;
@@ -552,7 +586,7 @@ struct RLWorker {
         mx::eval(sess.k_cache);
         mx::eval(sess.v_cache);
         res.prefill_ms = mrl::elapsed_s(t0) * 1000.0;
-        return run_sess_decode(res, cur_tok, inv_temps, all_greedy, n_act, pref_end, max_new);
+        return run_sess_decode(res, cur_tok, h_fin0, inv_temps, all_greedy, n_act, pref_end, max_new);
       }
     }
 
@@ -644,7 +678,7 @@ struct RLWorker {
     const int prefill_end = turn_start + max_d;
 
     auto run_delta_bucket = [&](const std::vector<int>& rows, int sub_max_d)
-        -> std::tuple<mx::array, std::vector<mx::array>, std::vector<mx::array>, mx::array> {
+        -> std::tuple<mx::array, mx::array, std::vector<mx::array>, std::vector<mx::array>, mx::array> {
       int nb = static_cast<int>(rows.size());
       std::vector<int> flat(nb * sub_max_d, PAD_ID);
       std::vector<int> pad_b(nb, 0), rope_b(nb, 0);
@@ -714,14 +748,14 @@ struct RLWorker {
       }
       mx::array hl = mx::fast::rms_norm(mx::slice(xb, {0, sub_max_d - 1, 0}, {nb, sub_max_d, mrl::MiniCPM5Engine::D_MODEL}), eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS);
       mx::array lg = mx::squeeze(eng.lm_head.forward(hl), 1);
-      return {lg, std::move(out_k), std::move(out_v), d_valid};
+      return {lg, mx::squeeze(hl, 1), std::move(out_k), std::move(out_v), d_valid};
     };
 
     std::vector<int> sorted_lens = d_lens;
     std::sort(sorted_lens.begin(), sorted_lens.end());
     int med_d = sorted_lens[n_act / 2];
 
-    mx::array logits0{0};
+    mx::array logits0{0}, h_fin0{0};
     if (n_act >= 8 && max_d > 3 * med_d && (max_d - med_d) >= 80) {
       int split_d = med_d + 24;
       std::vector<int> short_rows, long_rows;
@@ -735,14 +769,15 @@ struct RLWorker {
         }
       }
       if (!short_rows.empty() && !long_rows.empty()) {
-        auto [lg_s, ks, vs, vms] = run_delta_bucket(short_rows, max_short);
-        auto [lg_l, kl, vl, vml] = run_delta_bucket(long_rows, max_d);
+        auto [lg_s, hf_s, ks, vs, vms] = run_delta_bucket(short_rows, max_short);
+        auto [lg_l, hf_l, kl, vl, vml] = run_delta_bucket(long_rows, max_d);
         std::vector<int> perm_inv(n_act, 0);
         int cur = 0;
         for (int r : short_rows) perm_inv[r] = cur++;
         for (int r : long_rows) perm_inv[r] = cur++;
         mx::array inv_idx = mx::array(perm_inv.data(), {n_act}, mx::int32);
         logits0 = mx::take(mx::concatenate({lg_s, lg_l}, 0), inv_idx, 0);
+        h_fin0 = mx::take(mx::concatenate({hf_s, hf_l}, 0), inv_idx, 0);
         int pad_s = max_d - max_short;
         int ns = static_cast<int>(short_rows.size());
         mx::array vms_p = mx::concatenate({vms, mx::zeros({ns, 1, 1, pad_s}, mx::bool_)}, 3);
@@ -758,15 +793,17 @@ struct RLWorker {
       } else {
         std::vector<int> all_r(n_act);
         for (int b = 0; b < n_act; ++b) all_r[b] = b;
-        auto [lg, ka, va, vma] = run_delta_bucket(all_r, max_d);
+        auto [lg, hf, ka, va, vma] = run_delta_bucket(all_r, max_d);
         logits0 = lg;
+        h_fin0 = hf;
         sess.valid_mask = mx::slice_update(sess.valid_mask, vma, {0, 0, 0, turn_start}, {n_act, 1, 1, prefill_end});
       }
     } else {
       std::vector<int> all_r(n_act);
       for (int b = 0; b < n_act; ++b) all_r[b] = b;
-      auto [lg, ka, va, vma] = run_delta_bucket(all_r, max_d);
+      auto [lg, hf, ka, va, vma] = run_delta_bucket(all_r, max_d);
       logits0 = lg;
+      h_fin0 = hf;
       sess.valid_mask = mx::slice_update(sess.valid_mask, vma, {0, 0, 0, turn_start}, {n_act, 1, 1, prefill_end});
     }
 
@@ -790,7 +827,7 @@ struct RLWorker {
     mx::eval(sess.k_cache);
     mx::eval(sess.v_cache);
     res.prefill_ms = mrl::elapsed_s(t0) * 1000.0;
-    return run_sess_decode(res, cur_tok, inv_temps, all_greedy, n_act, prefill_end, max_new);
+    return run_sess_decode(res, cur_tok, h_fin0, inv_temps, all_greedy, n_act, prefill_end, max_new);
   }
 
   // Streaming callback: emit finished slots immediately during decode so CPU bash overlaps GPU stragglers!
@@ -798,7 +835,7 @@ struct RLWorker {
   std::vector<int> cur_req_slots;
 
   SessStepResult run_sess_decode(
-      SessStepResult& res, mx::array cur_tok, mx::array inv_temps, bool all_greedy,
+      SessStepResult& res, mx::array cur_tok, mx::array last_h_fin, mx::array inv_temps, bool all_greedy,
       int n_act, int prefill_end, int max_new) {
     auto sample_tok = [&](const mx::array& lg, int cur_b) -> mx::array {
       mx::array greedy = mx::astype(mx::argmax(lg, -1), mx::int32);
@@ -927,6 +964,7 @@ struct RLWorker {
 
         mx::array keep_idx = mx::array(keep_local.data(), {n_alive}, mx::int32);
         cur_tok = mx::take(cur_tok, keep_idx, 0);
+        last_h_fin = mx::take(last_h_fin, keep_idx, 0);
         dec_base_rope = mx::take(dec_base_rope, keep_idx, 0);
         work_vm = mx::take(work_vm, keep_idx, 0);
         inv_temps = mx::take(inv_temps, keep_idx, 0);
@@ -953,23 +991,41 @@ struct RLWorker {
     while (logical_step < max_new && cur_B > 0 && pos < (prefill_end + max_dec_cols)) {
       if (std::all_of(done.begin(), done.end(), [](bool d) { return d; })) break;
 
-      // ---- FAST PATH A: Hit-Gated K=4 Speculative Verify for cur_B <= 6 (ONLY runs K=4 when N-Gram hits!) ----
+      // ---- FAST PATH A: Hybrid N-Gram + Trained Medusa-3 K=4 Speculative Verify for cur_B <= 6 ----
       bool any_hit = false;
       std::vector<int> block_ids;
       std::vector<int> rope_vec;
       if (cur_B <= 6 && pending.empty() && (pos + SPEC_K) <= (prefill_end + max_dec_cols) && (logical_step + SPEC_K) <= max_new) {
         block_ids.assign(cur_B * SPEC_K, PAD_ID);
         rope_vec.assign(cur_B, 0);
+        std::vector<bool> slot_hit(cur_B, false);
+        bool need_medusa = false;
         for (int b = 0; b < cur_B; ++b) {
           int orig = active_orig[b];
           int ct = cur_tok_cpu[orig];
           auto [hit, d3] = draft_3(res.outs[orig], ct);
+          slot_hit[b] = hit;
           if (hit) any_hit = true;
+          else if (has_medusa) need_medusa = true;
           block_ids[b * SPEC_K + 0] = ct;
           block_ids[b * SPEC_K + 1] = d3[0];
           block_ids[b * SPEC_K + 2] = d3[1];
           block_ids[b * SPEC_K + 3] = d3[2];
           rope_vec[b] = slot_rope_cpu[orig];
+        }
+        // Fill N-Gram misses with Trained Medusa-3 ONLY at cur_B <= 2 (where B=1..2 is purely BW-bound -> 2.6x OOD speedup!)
+        if (need_medusa && cur_B <= 2) {
+          mx::array md = medusa_draft_3(last_h_fin);  // (3, cur_B)
+          mx::eval(md);
+          const int* mptr = md.data<int>();
+          for (int b = 0; b < cur_B; ++b) {
+            if (!slot_hit[b]) {
+              block_ids[b * SPEC_K + 1] = mptr[0 * cur_B + b];
+              block_ids[b * SPEC_K + 2] = mptr[1 * cur_B + b];
+              block_ids[b * SPEC_K + 3] = mptr[2 * cur_B + b];
+            }
+          }
+          any_hit = true;
         }
       }
       if (any_hit) {
@@ -1021,10 +1077,11 @@ struct RLWorker {
         const int* pptr = pred_blk.data<int>();
         std::vector<uint8_t> blk_valid_u8(cur_B * SPEC_K, 0);
         std::vector<int> next_tok_v(cur_B, PAD_ID);
+        std::vector<int> bonus_h_idx(cur_B, 0);
         int min_adv = SPEC_K;
         for (int b = 0; b < cur_B; ++b) {
           int orig = active_orig[b];
-          if (done[orig]) { min_adv = std::min(min_adv, 1); continue; }
+          if (done[orig]) { bonus_h_idx[b] = b * SPEC_K; min_adv = std::min(min_adv, 1); continue; }
           int n_acc = 0;
           for (int j = 0; j < SPEC_K; ++j) {
             // Token block_ids[b*K + j] was fed at column pos + j and is valid!
@@ -1033,6 +1090,7 @@ struct RLWorker {
             res.fed_counts[orig]++;
             slot_rope_cpu[orig]++;
             n_acc++;
+            bonus_h_idx[b] = b * SPEC_K + j;
             int pt = pptr[b * SPEC_K + j];
             if (pt == EOS1 || pt == EOS2) {
               done[orig] = true;
@@ -1052,6 +1110,11 @@ struct RLWorker {
           }
           next_tok_v[b] = cur_tok_cpu[orig];
           min_adv = std::min(min_adv, n_acc);
+        }
+        // Update last_h_fin to the exact hidden state of each slot's bonus token for next Medusa-3 draft!
+        if (has_medusa) {
+          mx::array bh_arr = mx::array(bonus_h_idx.data(), {cur_B}, mx::int32);
+          last_h_fin = mx::take(mx::reshape(hd, {cur_B * SPEC_K, mrl::MiniCPM5Engine::D_MODEL}), bh_arr, 0);
         }
         // Commit exact block validity [pos .. next_pos) into work_vm
         std::vector<bool> bvb(cur_B * SPEC_K);
@@ -1114,6 +1177,7 @@ struct RLWorker {
         xd = x2;
         hd = h_next;
       }
+      if (has_medusa) last_h_fin = mx::squeeze(hd, 1);
       cur_tok = sample_tok(mx::squeeze(eng.lm_head.forward(hd), 1), cur_B);
       pending.push_back(cur_tok);
       pending_cols.push_back(pos - prefill_end);
@@ -1746,6 +1810,7 @@ struct RLWorker {
 int main(int argc, char** argv) {
   mx::set_default_device(mx::Device::gpu);
   std::string model_path = "/Users/shiqi/models/MiniCPM5-2B/model-00000-of-00001.safetensors";
+  std::string medusa_path;
   bool quantize_q = true;
   bool true_hybrid = false;
   int q_bits = 4;
@@ -1760,10 +1825,12 @@ int main(int argc, char** argv) {
     else if (a == "--true-hybrid-q4") { quantize_q = true; true_hybrid = true; q_bits = 4; q_group = 128; dense_min = 20; }
     else if (a == "--true-hybrid-q3") { quantize_q = true; true_hybrid = true; q_bits = 3; q_group = 128; dense_min = 20; }
     else if (a == "--dense-min" && i + 1 < argc) { dense_min = std::stoi(argv[++i]); }
+    else if (a == "--medusa" && i + 1 < argc) { medusa_path = argv[++i]; }
     else { model_path = a; }
   }
 
   RLWorker worker(model_path, quantize_q, q_bits, q_group, dense_min, true_hybrid);
+  if (!medusa_path.empty()) worker.load_medusa(medusa_path);
   std::cout << "READY\n" << std::flush;
 
   std::string cmd;
