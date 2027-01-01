@@ -6,7 +6,7 @@ set -euo pipefail
 JARVIS_IP="192.168.1.159"
 MINI_IP="192.168.1.132"
 PORT="32323"
-WORK_DIR="/tmp/metal_rl_cluster"
+WORK_DIR="${WORK_DIR:-/tmp/metal_rl_cluster}"
 MODEL_PATH="/Users/shiqi/models/MiniCPM5-2B/model-00000-of-00001.safetensors"
 
 # Generate MLX ring hostfile (`["ip:port", ...]`)

@@ -85,3 +85,12 @@ test-lookup-gpu: build/test_lookup_gpu
 test-orpo-attention: build/test_orpo_pairs
 	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
 	./$< --model "$(MODEL)" --share-attention
+
+build/test_gqa_mma: tests/gqa_mma.cpp src/engine.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+
+.PHONY: test-gqa-mma
+test-gqa-mma: build/test_gqa_mma
+	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
+	./$< "$(MODEL)"

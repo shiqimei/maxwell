@@ -29,6 +29,7 @@ int main(int argc, char** argv) {
   bool cache_head = false;
   bool cache_train = false;
   bool cache_train_all = false;
+  bool gqa_fold = true;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -72,6 +73,7 @@ int main(int argc, char** argv) {
     else if (a == "--cache-decode-all") cache_decode_all = true;
     else if (a == "--cache-head") cache_head = true;
     else if (a == "--test-kernels") test_kernels = true;
+    else if (a == "--no-gqa-fold") gqa_fold = false;
   }
 
   if (orpo.share_attention && orpo.prompts != mrl::PromptMode::shared) {
@@ -86,6 +88,7 @@ int main(int argc, char** argv) {
   int local_b = (cluster.world_size > 1 && cluster.rank == 1) ? std::max(1, batch / 2) : batch;
 
   mrl::MiniCPM5Engine eng(model_path, use_q4, cluster.rank, q4_group, q_bits);
+  eng.gqa_fold = gqa_fold;
 
   if (cache_decode_all) eng.cache_batch_weights(/*full=*/true, /*include_head=*/cache_head);
   else if (cache_gate_up) eng.cache_gate_up();

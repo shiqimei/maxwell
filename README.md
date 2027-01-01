@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v19`)
+## Performance Progression (`v0` Baseline → `v20`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -30,6 +30,17 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v17-L`** | Measured prompt lookup, eight prompts | [See paired results](#measured-prompt-lookup) | — | — | — |
 | **`v18`** | **6th `.metal` kernel `train_res_rmsnorm_bf16` (`custom_vjp`, `-312` dispatches/step)** | `154.6 tok/s` (`77.0` Mini) | **`833.2 tok/s`** (`7.68 ms`) | **`1,825.9 tok/s` (`8.40` TFLOPS, Mini `625.8`!)** | **`1,653.1 tok/s` Q4 (`9.12` TFLOPS, `<10 GiB` RAM!)** |
 | **`v19`** | Shared causal attention for preference pairs | `156.2 tok/s` | `715.1 tok/s` | `1,822.2 tok/s` | **`1,701.7 tok/s` Q4** |
+| **`v20`** | GQA query fold onto MMA attention | `156.0 tok/s` | `714.9 tok/s` | **`1,949.3 tok/s`** (`657.8` Mini) | `1,695.9 tok/s` Q4 |
+
+### Batched decode attention on the matrix kernel
+
+At `B=128` the decode step spent 17.6 ms in scaled dot-product attention. It streamed 1.6 GB of keys and values at about 90 GB/s. MLX picks its one-pass vector kernel for a single query row, and that kernel is latency-bound at this shape.
+
+MiniCPM5 has 16 query heads and 2 KV heads, so heads `8g..8g+7` all attend to KV head `g`. Batched `decode_step` now reshapes `q (B,16,1,128)` to `(B,2,8,128)` and appends one zero row. With 9 query rows MLX dispatches its simdgroup-MMA attention kernel. Each KV block is read once for all 8 heads. The zero row is sliced away, and the remaining `(B,2,8,128)` output is already in `(B,1,2048)` head order. All 8 rows share one decode position, so no mask is needed. Isolated attention drops from 17.6 to 9.0 ms per step.
+
+Without the padding row the fold gives no speedup, because 8 rows still use the vector kernel. The path applies for `B>=2` once the cache holds more than 8 positions. `B=1` decode, lookup, draft and verify are unchanged. `--no-gqa-fold` restores the previous path.
+
+The result is not bit-exact. `make test-gqa-mma MODEL=...` feeds both paths the same tokens at `B=128` for 48 steps. The next token matches for 99.32% of positions, and the attention output differs by 5.85e-5 relative L2. In paired cluster runs on this base the median went from 1,799.2 to 1,949.4 tok/s. Earlier paired runs on `v17` gave 1,820.9 to 1,949.9 tok/s. Rank 0 gains about 7.5% and the Mac Mini about 5.8%.
 
 ### Shared prompt attention
 
