@@ -44,8 +44,9 @@ int main(int argc, char** argv) {
   mrl::MiniCPM5Engine eng(model_path, use_q4, cluster.rank, q4_group, q_bits);
 
   if (cache_gate_up) eng.cache_gate_up();
-  if (test_kernels && cluster.rank == 0) {
-    if (!eng.verify_custom_kernels()) return 1;
+  if (test_kernels) {
+    bool pass = eng.verify_custom_kernels();
+    if (cluster.all_sum_scalar(pass ? 1 : 0) != cluster.world_size) return 1;
   }
 
   auto m1 = eng.bench_decode(1, 256, 64);
@@ -77,7 +78,10 @@ int main(int argc, char** argv) {
     // Rank 0 runs three pairs and has 64 GB. Leave the 16 GB worker on
     // the smaller cache. Prepare once before warmup, outside timed steps.
     if (cache_train) eng.cache_batch_weights(/*full=*/cluster.rank == 0);
+    mlx::core::reset_peak_memory();
     double train_tok_s = eng.bench_distributed_orpo(cluster, /*seq_len=*/512, /*n_steps=*/4, lora_start);
+    std::cout << "[Rank " << cluster.rank << "] ORPO peak active memory: " << std::fixed
+              << std::setprecision(1) << mlx::core::get_peak_memory() / 1048576.0 << " MiB\n" << std::flush;
     if (cluster.rank == 0) {
       std::cout << "==> CLUSTER HETEROGENEOUS ORPO TRAINING (" << cluster.world_size
                 << " nodes, L" << lora_start << "..41, all_sum): "

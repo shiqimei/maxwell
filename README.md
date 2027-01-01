@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v11`)
+## Performance Progression (`v0` Baseline → `v12`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -20,6 +20,13 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v9`** | **Pre-Tape Frozen `L00..15` + 3:1 `B=6/2` ORPO + Q3 `g128`** | **`177.1 tok/s` (94% M4 Pro BW!)** | **`824.2 tok/s` Q3 / `789.3` Q4 (8L: `387.7`!)** | **`1,778.1 tok/s` (`B=128/64` sweet spot)** | **`891.7 tok/s` Q3 / `862.6` Q4 (11.9x!)** |
 | **`v10`** | Q4 `g128` + cached gate/up | `155.9 tok/s` | `816.8 tok/s` | **`1,807.4 tok/s`** | **`923.7 tok/s` Q4** |
 | **`v11`** | Q4 `g128` + rank 0 training cache | `156.3 tok/s` | `710.1 tok/s` | `1,807.9 tok/s` | **`972.9 tok/s` Q4** |
+| **`v12`** | Q4 `g128` + fused SwiGLU backward | `156.2 tok/s` | `719.1 tok/s` | `1,807.7 tok/s` | **`1,038.0 tok/s` Q4** |
+
+### Fused SwiGLU for the ORPO tail
+
+Use the same flags as v11. The trainable layers now recompute the sigmoid inside a Metal backward kernel and write both input gradients together. `--test-kernels` checks the training output and gradients against MLX for BF16, FP16 and FP32 on every rank. The benchmark prints peak active MLX memory for the training phase, including resident weights.
+
+The chart records a single four-step benchmark. In a paired four-step run with the same seeds, the reference and fused paths reached 978.2 and 992.3 input tok/s. Peak active memory fell from 24,633 to 22,227 MiB on M4 Pro and 11,069 to 10,201 MiB on M4. The final synchronized LoRA gradients matched exactly in that comparison.
 
 ### Rank 0 training cache
 

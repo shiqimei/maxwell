@@ -491,7 +491,7 @@ struct MiniCPM5Engine {
     return elapsed_s(t0) * 1000.0;
   }
 
-  // Automated numerical parity verification for ALL 4 custom .metal kernels vs reference MLX ops!
+  // Compare inference and training kernels with the corresponding MLX operations.
   bool verify_custom_kernels() const {
     mx::random::seed(42);
     // 1. fused_swiglu_metal vs reference silu(g)*u
@@ -531,8 +531,23 @@ struct MiniCPM5Engine {
     mx::eval({err_swi, err_rms, err_rope, sv[0], sv[1]});
     float e1 = err_swi.item<float>(), e2 = err_rms.item<float>(), e3 = err_rope.item<float>();
     int acc = sv[0].item<int>(), bon = sv[1].item<int>();
-    bool ok = (e1 < 0.05f) && (e2 < 0.05f) && (e3 < 0.05f) && (acc == 2) && (bon == 30);
+    // The trainable path preserves the reference rounding at each product.
+    auto reference = [](const mx::array& packed) {
+      auto parts = mx::split(packed, 2, -1);
+      return (parts[0] * mx::sigmoid(parts[0])) * parts[1];
+    };
+    bool train_ok = true;
+    for (auto dtype : {mx::bfloat16, mx::float16, mx::float32}) {
+      auto packed = mx::random::normal({2, 3, 2 * D_FF}, dtype);
+      auto dy = mx::random::normal({2, 3, D_FF}, dtype);
+      auto [y, dgu] = mx::vjp(train_swiglu, packed, dy);
+      auto [y_ref, dgu_ref] = mx::vjp(reference, packed, dy);
+      auto match = mx::logical_and(mx::array_equal(y, y_ref), mx::array_equal(dgu, dgu_ref));
+      train_ok &= match.item<bool>();
+    }
+    bool ok = train_ok && (e1 < 0.05f) && (e2 < 0.05f) && (e3 < 0.05f) && (acc == 2) && (bon == 30);
     std::cout << "[Kernel Parity Audit] swiglu_err=" << e1 << " res_rmsnorm_err=" << e2
+              << " train_swiglu_fwd_vjp=" << (train_ok ? "PASS" : "FAIL")
               << " qkv_rope_err=" << e3 << " spec_verify=(acc=" << acc << ",bonus=" << bon
               << ") -> " << (ok ? "PASS" : "FAIL") << "\n" << std::flush;
     return ok;
@@ -623,9 +638,7 @@ struct MiniCPM5Engine {
 
         mx::array h2 = mx::fast::rms_norm(x, LW.post_norm, RMS_EPS);
         mx::array gu = LW.w_gate_up.forward(h2);
-        mx::array g = mx::slice(gu, {0, 0, 0}, {B_train, L, D_FF});
-        mx::array u = mx::slice(gu, {0, 0, D_FF}, {B_train, L, 2 * D_FF});
-        x = mx::add(x, LW.w_down.forward(mx::multiply(mx::multiply(g, mx::sigmoid(g)), u)));
+        x = mx::add(x, LW.w_down.forward(train_swiglu(gu)));
       }
       mx::array x_asst = mx::slice(x, {0, prompt_len, 0}, {B_train, L, D_MODEL});
       mx::array logits = lm_head.forward(mx::fast::rms_norm(x_asst, final_norm, RMS_EPS));

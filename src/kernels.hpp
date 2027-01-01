@@ -160,4 +160,55 @@ inline mx::fast::CustomKernelFunction make_fused_qkv_rope_kernel() {
       /*ensure_row_contiguous=*/true);
 }
 
+
+// The differentiable tail needs the BF16 rounding points of MLX's elementwise
+// sigmoid and multiplications. The decode kernel uses FP32 intermediates.
+inline auto make_train_swiglu() {
+  const std::string common = R"(
+    uint t = thread_position_in_grid.x;
+    uint i = (t / H) * (2 * H) + t % H;
+    T g = gu[i];
+    T u = gu[i + H];
+    auto low = 1 / (1 + metal::precise::exp(metal::abs(g)));
+    T s = static_cast<T>((g < 0) ? low : 1 - low);
+    T silu = static_cast<T>(g * s);
+  )";
+  auto fwd = mx::fast::metal_kernel("train_swiglu_fwd", {"gu"}, {"out"}, common + R"(
+    out[t] = static_cast<T>(silu * u);
+  )", "", true);
+  auto bwd = mx::fast::metal_kernel("train_swiglu_bwd", {"gu", "dy"}, {"dgu"}, common + R"(
+    T d_silu = static_cast<T>(dy[t] * u);
+    T ds = static_cast<T>(d_silu * g);
+    T sp = static_cast<T>(s * static_cast<T>(T(1) - s));
+    T direct = static_cast<T>(d_silu * s);
+    T through_s = static_cast<T>(ds * sp);
+    dgu[i] = static_cast<T>(direct + through_s);
+    dgu[i + H] = static_cast<T>(dy[t] * silu);
+  )", "", true);
+  using Arrays = std::vector<mx::array>;
+  return mx::custom_vjp(
+      [fwd](const Arrays& inputs) {
+        auto& gu = inputs[0];
+        auto shape = gu.shape();
+        shape.back() /= 2;
+        return fwd({gu}, {shape}, {gu.dtype()},
+                   {int(gu.size() / 2), 1, 1}, {256, 1, 1},
+                   {{"T", gu.dtype()}, {"H", shape.back()}}, std::nullopt, false, {});
+      },
+      [bwd](const Arrays& inputs, const Arrays& cotangents, const Arrays&) {
+        auto& gu = inputs[0];
+        return bwd({gu, cotangents[0]}, {gu.shape()}, {gu.dtype()},
+                   {int(gu.size() / 2), 1, 1}, {256, 1, 1},
+                   {{"T", gu.dtype()}, {"H", gu.shape(-1) / 2}}, std::nullopt, false, {});
+      });
+}
+
+
+// The backward pass writes both halves of d[gate,up] in a single dispatch
+// and recomputes sigmoid locally instead of retaining its activation buffer.
+inline mx::array train_swiglu(const mx::array& gu) {
+  static const auto fn = make_train_swiglu();
+  return fn({gu})[0];
+}
+
 }  // namespace mrl
