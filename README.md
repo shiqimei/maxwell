@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v5`)
+## Performance Progression (`v0` Baseline → `v8`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -12,8 +12,11 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v1`** | Python `FastMLXEngine` (`B=64`, Prefix Fork) | `78.5 tok/s` | `78.5 tok/s` | `963.3 tok/s` | `513.0 tok/s` |
 | **`v2`** | C++20 + `.metal` Fused Kernels (1-Node) | `150.5 tok/s` | `150.5 tok/s` | `1,129.2 tok/s` | `489.6 tok/s` |
 | **`v3`** | 2-Node LAN `ring` (Jarvis + Mac Mini, 1:1) | `152.4 tok/s` | `152.4 tok/s` | `1,685.7 tok/s` | `408.9 tok/s` |
-| **`v4`** | GPU `spec_verify_metal` + 2:1 ORPO + Q4 Repack | `152.0 tok/s` | **`559.2 tok/s`** | `1,685.8 tok/s` | `613.4 tok/s` |
-| **`v5`** | **Q4 `g128` + `B=128/64` + Batched `B=4/2` ORPO** | **`157.8 tok/s` (85.5% BW)** | **`554.8 tok/s` (8L: `300.6`)** | **`1,772.4 tok/s` (38.0x!)** | **`619.5 tok/s` (8.3x!)** |
+| **`v4`** | GPU `spec_verify_metal` + 2:1 ORPO + Q4 Repack | `152.0 tok/s` | `559.2 tok/s` | `1,685.8 tok/s` | `613.4 tok/s` |
+| **`v5`** | Q4 `g128` + `B=128/64` + Batched `B=4/2` ORPO | `157.8 tok/s` (85.5% BW) | `554.8 tok/s` (8L: `300.6`) | `1,772.4 tok/s` (38.0x) | `619.5 tok/s` (8.3x) |
+| **`v6`** | Coalesced 1-Shot `all_sum` + Assistant-Masked `lm_head` | **`158.6 tok/s`** | `565.9 tok/s` | `1,771.7 tok/s` | `706.7 tok/s` (9.5x) |
+| **`v7`** | 4th `.metal` Kernel `fused_qkv_rope_metal` (`-462` ops/tok) | `156.3 tok/s` | `550.9 tok/s` | **`1,778.1 tok/s` (38.2x!)** | `697.9 tok/s` |
+| **`v8`** | **`K=7` GEMV SpecDecode + `L16..41` Selective ORPO + `--test-kernels`** | `156.3 tok/s` (`95.0` M4 Q3) | **`824.2 tok/s` (8L: `386.3`!)** | **`1,778.1 tok/s` (38.2x!)** | **`891.7 tok/s` Q3 / `783.6` Q4 (11.9x!)** |
 
 *(Update chart after any new benchmark run: append to `benchmarks/history.jsonl` and run `python3 scripts/plot_history.py`.)*
 

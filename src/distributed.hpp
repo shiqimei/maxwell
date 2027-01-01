@@ -27,13 +27,34 @@ struct ClusterContext {
     return ctx;
   }
 
+  // Coalesced single-shot AllReduce: packs all LoRA gradients into ONE contiguous 1D buffer
+  // so 84 LoRA tensors traverse the LAN ring in 1 round-trip instead of 84!
+  void all_reduce_coalesced(std::vector<mx::array>& grads, float scale) const {
+    if (world_size <= 1 || grads.empty()) return;
+    std::vector<mx::array> flat;
+    std::vector<mx::Shape> shapes;
+    mx::Shape split_pts;
+    flat.reserve(grads.size());
+    shapes.reserve(grads.size());
+    int acc = 0;
+    for (size_t i = 0; i < grads.size(); ++i) {
+      shapes.push_back(grads[i].shape());
+      flat.push_back(mx::reshape(grads[i], {-1}));
+      acc += static_cast<int>(grads[i].size());
+      if (i + 1 < grads.size()) split_pts.push_back(acc);
+    }
+    mx::array packed = mx::concatenate(flat, 0);
+    mx::array reduced = mx::distributed::all_sum(packed, group) * scale;
+    auto parts = mx::split(reduced, split_pts, 0);
+    for (size_t i = 0; i < grads.size(); ++i) {
+      grads[i] = mx::reshape(parts[i], shapes[i]);
+    }
+  }
+
   // Average a list of LoRA gradient tensors across all nodes in-place!
   void all_reduce_mean(std::vector<mx::array>& grads) const {
     if (world_size <= 1) return;
-    float inv_n = 1.0f / static_cast<float>(world_size);
-    for (auto& g : grads) {
-      g = mx::distributed::all_sum(g, group) * inv_n;
-    }
+    all_reduce_coalesced(grads, 1.0f / static_cast<float>(world_size));
   }
 
   // Sum a scalar metric (e.g., aggregate tok/s across Jarvis + Mac Mini)

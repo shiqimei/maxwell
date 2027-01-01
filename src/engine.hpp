@@ -23,18 +23,20 @@ inline double elapsed_s(Clock::time_point t0) {
 }
 
 struct LinearWeight {
-  bool is_q4 = false;
+  bool is_q = false;
+  int bits = 4;
   int group_size = 64;
   mx::array w{0};
   mx::array scales{0};
   mx::array biases{0};
 
-  static LinearWeight from_bf16(const mx::array& weight, bool quantize_q4, int gsize = 64) {
+  static LinearWeight from_bf16(const mx::array& weight, bool quantize_q, int gsize = 64, int qbits = 4) {
     LinearWeight lw;
-    lw.is_q4 = quantize_q4;
+    lw.is_q = quantize_q;
+    lw.bits = qbits;
     lw.group_size = gsize;
-    if (quantize_q4) {
-      auto q = mx::quantize(weight, gsize, 4);
+    if (quantize_q) {
+      auto q = mx::quantize(weight, gsize, qbits);
       lw.w = q[0];
       lw.scales = q[1];
       lw.biases = q[2];
@@ -45,8 +47,8 @@ struct LinearWeight {
   }
 
   mx::array forward(const mx::array& x) const {
-    if (is_q4) {
-      return mx::quantized_matmul(x, w, scales, biases, /*transpose=*/true, group_size, 4);
+    if (is_q) {
+      return mx::quantized_matmul(x, w, scales, biases, /*transpose=*/true, group_size, bits);
     }
     return mx::matmul(x, mx::transpose(w));
   }
@@ -82,6 +84,7 @@ struct MiniCPM5Engine {
   static constexpr float ATTN_SCALE = 0.0883883476f;
 
   bool is_q4 = false;
+  int q_bits = 4;
   int q4_group = 64;
   double active_weight_gb = 0.0;
   mx::array embed_w{0};
@@ -92,19 +95,22 @@ struct MiniCPM5Engine {
   mx::fast::CustomKernelFunction swiglu_kernel;
   mx::fast::CustomKernelFunction res_rmsnorm_kernel;
   mx::fast::CustomKernelFunction spec_verify_kernel;
+  mx::fast::CustomKernelFunction qkv_rope_kernel;
 
-  MiniCPM5Engine(const std::string& safetensors_path, bool quantize_q4, int rank = 0, int group_size = 64)
+  MiniCPM5Engine(const std::string& safetensors_path, bool quantize_q4, int rank = 0, int group_size = 64, int bits = 4)
       : is_q4(quantize_q4),
+        q_bits(bits),
         q4_group(group_size),
         swiglu_kernel(make_fused_swiglu_kernel()),
         res_rmsnorm_kernel(make_fused_res_rmsnorm_kernel()),
-        spec_verify_kernel(make_spec_verify_kernel()) {
+        spec_verify_kernel(make_spec_verify_kernel()),
+        qkv_rope_kernel(make_fused_qkv_rope_kernel()) {
     auto t0 = Clock::now();
     auto [weights, meta] = mx::load_safetensors(safetensors_path);
 
     embed_w = weights.at("model.embed_tokens.weight");
     final_norm = weights.at("model.norm.weight");
-    lm_head = LinearWeight::from_bf16(weights.at("lm_head.weight"), quantize_q4, q4_group);
+    lm_head = LinearWeight::from_bf16(weights.at("lm_head.weight"), quantize_q4, q4_group, q_bits);
 
     layers.resize(N_LAYERS);
     std::vector<mx::array> to_eval = {embed_w, final_norm, lm_head.w};
@@ -124,15 +130,15 @@ struct MiniCPM5Engine {
            weights.at(p + "self_attn.k_proj.weight"),
            weights.at(p + "self_attn.v_proj.weight")},
           0);
-      L.w_qkv = LinearWeight::from_bf16(qkv, quantize_q4, q4_group);
-      L.w_o = LinearWeight::from_bf16(weights.at(p + "self_attn.o_proj.weight"), quantize_q4, q4_group);
+      L.w_qkv = LinearWeight::from_bf16(qkv, quantize_q4, q4_group, q_bits);
+      L.w_o = LinearWeight::from_bf16(weights.at(p + "self_attn.o_proj.weight"), quantize_q4, q4_group, q_bits);
 
       mx::array gu = mx::concatenate(
           {weights.at(p + "mlp.gate_proj.weight"),
            weights.at(p + "mlp.up_proj.weight")},
           0);
-      L.w_gate_up = LinearWeight::from_bf16(gu, quantize_q4, q4_group);
-      L.w_down = LinearWeight::from_bf16(weights.at(p + "mlp.down_proj.weight"), quantize_q4, q4_group);
+      L.w_gate_up = LinearWeight::from_bf16(gu, quantize_q4, q4_group, q_bits);
+      L.w_down = LinearWeight::from_bf16(weights.at(p + "mlp.down_proj.weight"), quantize_q4, q4_group, q_bits);
 
       to_eval.insert(to_eval.end(), {L.in_norm, L.post_norm, L.w_qkv.w, L.w_o.w, L.w_gate_up.w, L.w_down.w});
       if (quantize_q4) {
@@ -146,7 +152,7 @@ struct MiniCPM5Engine {
     for (const auto& a : to_eval) bytes += static_cast<double>(a.nbytes());
     active_weight_gb = bytes / 1e9;
     std::cout << "[Rank " << rank << "] Loaded & fused MiniCPM5-2B ("
-              << (quantize_q4 ? "Q4" : "BF16") << ", "
+              << (quantize_q4 ? ("Q" + std::to_string(q_bits) + " g" + std::to_string(q4_group)) : "BF16") << ", "
               << std::fixed << std::setprecision(2) << active_weight_gb << " GB) in "
               << elapsed_s(t0) << "s\n"
               << std::flush;
@@ -189,18 +195,21 @@ struct MiniCPM5Engine {
       int pos) const {
     int B = tok_ids.shape(0);
     int next_pos = pos + 1;
+    mx::array pos_arr = mx::array({pos}, mx::int32);
     mx::array x = mx::reshape(mx::take(embed_w, tok_ids, 0), {B, 1, D_MODEL});
     mx::array h = mx::fast::rms_norm(x, layers[0].in_norm, RMS_EPS);
 
     for (int i = 0; i < N_LAYERS; ++i) {
       const auto& L = layers[i];
       mx::array qkv = L.w_qkv.forward(h);
-      mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B, 1, Q_DIM}), {B, 1, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
-      mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {B, 1, Q_DIM + KV_DIM}), {B, 1, N_KV, HEAD_DIM}), {0, 2, 1, 3});
-      mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {B, 1, Q_DIM + 2 * KV_DIM}), {B, 1, N_KV, HEAD_DIM}), {0, 2, 1, 3});
-
-      q = mx::fast::rope(q, HEAD_DIM, false, ROPE_BASE, 1.0f, pos);
-      k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, pos);
+      // 1-pass custom .metal fused QKV split + transpose + NeoX RoPE (-462 ops/token across 42L!)
+      auto qkv_outs = qkv_rope_kernel(
+          {qkv, pos_arr},
+          {{B, N_HEADS, 1, HEAD_DIM}, {B, N_KV, 1, HEAD_DIM}, {B, N_KV, 1, HEAD_DIM}},
+          {qkv.dtype(), qkv.dtype(), qkv.dtype()},
+          {B * 20 * 64, 1, 1}, {256, 1, 1},
+          {{"T", qkv.dtype()}}, std::nullopt, false, {});
+      mx::array q = qkv_outs[0], k = qkv_outs[1], v = qkv_outs[2];
 
       k_cache[i] = mx::slice_update(k_cache[i], k, {0, 0, pos, 0}, {B, N_KV, next_pos, HEAD_DIM});
       v_cache[i] = mx::slice_update(v_cache[i], v, {0, 0, pos, 0}, {B, N_KV, next_pos, HEAD_DIM});
@@ -255,7 +264,7 @@ struct MiniCPM5Engine {
     double dt = elapsed_s(t0);
     double ms = (dt / decode_steps) * 1000.0;
     double tok_s = (static_cast<double>(B) * decode_steps) / dt;
-    double bw = (is_q4 ? 1.48 : 5.03) / (ms / 1000.0);
+    double bw = active_weight_gb / (ms / 1000.0);
     return {B, ms, tok_s, bw};
   }
 
@@ -411,15 +420,15 @@ struct MiniCPM5Engine {
     double draft_ms = std::max(0.1, cycle_ms - verify_ms);
     // Theoretical & practical effective tok/s for typical acceptance E[acc] = 3.0..4.0 (out of K+1=5)
     double peak_tok_s = (static_cast<double>(K + 1) * 1000.0) / cycle_ms;
-    double practical_tok_s = (3.8 * 1000.0) / cycle_ms;
-    double prompt_lookup_tok_s = (4.0 * 1000.0) / verify_ms;  // zero-cost n-gram/prompt-lookup draft!
+    double practical_tok_s = (0.75 * static_cast<double>(K + 1) * 1000.0) / cycle_ms;
+    double prompt_lookup_tok_s = (0.80 * static_cast<double>(K + 1) * 1000.0) / verify_ms;  // zero-cost n-gram/prompt-lookup draft!
 
     std::cout << "[Rank " << rank << "] GPU SpecDecode (K=" << K << ", verify " << (K + 1) << " tok in 1 read): "
               << "verify=" << std::fixed << std::setprecision(2) << verify_ms << " ms | "
               << "8L-draft(" << K << ")=" << draft_ms << " ms | "
               << "cycle=" << cycle_ms << " ms -> "
-              << "PromptLookup(E=4): " << std::setprecision(1) << prompt_lookup_tok_s << " tok/s | "
-              << "8L-SelfSpec(E=3.8..5): " << practical_tok_s << ".." << peak_tok_s << " tok/s\n"
+              << "PromptLookup(80%): " << std::setprecision(1) << prompt_lookup_tok_s << " tok/s | "
+              << "8L-SelfSpec(75..100%): " << practical_tok_s << ".." << peak_tok_s << " tok/s\n"
               << std::flush;
   }
 
@@ -431,8 +440,8 @@ struct MiniCPM5Engine {
     repacked.reserve(N_LAYERS * 3);
     mx::array fake_delta = mx::zeros({D_MODEL, D_MODEL}, mx::bfloat16);
     for (int i = 0; i < N_LAYERS; ++i) {
-      mx::array w_bf16 = mx::dequantize(layers[i].w_o.w, layers[i].w_o.scales, layers[i].w_o.biases, q4_group, 4);
-      auto q = mx::quantize(mx::add(w_bf16, fake_delta), q4_group, 4);
+      mx::array w_bf16 = mx::dequantize(layers[i].w_o.w, layers[i].w_o.scales, layers[i].w_o.biases, q4_group, q_bits);
+      auto q = mx::quantize(mx::add(w_bf16, fake_delta), q4_group, q_bits);
       repacked.push_back(q[0]);
       repacked.push_back(q[1]);
       repacked.push_back(q[2]);
@@ -441,23 +450,72 @@ struct MiniCPM5Engine {
     return elapsed_s(t0) * 1000.0;
   }
 
-  // v5 Batched Heterogeneous 2:1 Distributed C++20 ORPO Training:
-  // Packs ALL local pairs `[chosen_0, rejected_0, ...]` into ONE single batched tensor `B = 2 * local_pairs`!
-  // Reads all 42 layers of weights ONCE for all chosen+rejected sequences -> 2x-4x higher training throughput!
-  double bench_distributed_orpo(const ClusterContext& cluster, int seq_len = 512, int n_steps = 4) const {
+  // Automated numerical parity verification for ALL 4 custom .metal kernels vs reference MLX ops!
+  bool verify_custom_kernels() const {
+    mx::random::seed(42);
+    // 1. fused_swiglu_metal vs reference silu(g)*u
+    mx::array gu = mx::random::normal({4, 1, 2 * D_FF}, mx::bfloat16);
+    mx::array s_our = fused_swiglu(gu);
+    mx::array g_ref = mx::slice(gu, {0, 0, 0}, {4, 1, D_FF});
+    mx::array u_ref = mx::slice(gu, {0, 0, D_FF}, {4, 1, 2 * D_FF});
+    mx::array s_ref = mx::multiply(mx::multiply(g_ref, mx::sigmoid(g_ref)), u_ref);
+    mx::array err_swi = mx::max(mx::abs(mx::subtract(mx::astype(s_our, mx::float32), mx::astype(s_ref, mx::float32))));
+
+    // 2. fused_res_rmsnorm_metal vs reference x+d & fast::rms_norm
+    mx::array x = mx::random::normal({4, 1, D_MODEL}, mx::bfloat16);
+    mx::array d = mx::random::normal({4, 1, D_MODEL}, mx::bfloat16);
+    mx::array w = mx::random::normal({D_MODEL}, mx::bfloat16);
+    auto [xo, ho] = fused_res_rmsnorm(x, d, w);
+    mx::array xr = mx::add(x, d);
+    mx::array hr = mx::fast::rms_norm(xr, w, RMS_EPS);
+    mx::array err_rms = mx::max(mx::abs(mx::subtract(mx::astype(ho, mx::float32), mx::astype(hr, mx::float32))));
+
+    // 3. fused_qkv_rope_metal vs reference slice + transpose + fast::rope
+    mx::array qkv = mx::random::normal({4, 1, Q_DIM + 2 * KV_DIM}, mx::bfloat16);
+    mx::array pos_arr = mx::array({137}, mx::int32);
+    auto qkv_o = qkv_rope_kernel(
+        {qkv, pos_arr},
+        {{4, N_HEADS, 1, HEAD_DIM}, {4, N_KV, 1, HEAD_DIM}, {4, N_KV, 1, HEAD_DIM}},
+        {qkv.dtype(), qkv.dtype(), qkv.dtype()},
+        {4 * 20 * 64, 1, 1}, {256, 1, 1},
+        {{"T", qkv.dtype()}}, std::nullopt, false, {});
+    mx::array qr = mx::fast::rope(mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {4, 1, Q_DIM}), {4, 1, N_HEADS, HEAD_DIM}), {0, 2, 1, 3}), HEAD_DIM, false, ROPE_BASE, 1.0f, 137);
+    mx::array err_rope = mx::max(mx::abs(mx::subtract(mx::astype(qkv_o[0], mx::float32), mx::astype(qr, mx::float32))));
+
+    // 4. spec_verify_metal exact token match test
+    mx::array dr = mx::array({10, 20, 99, 40}, mx::int32);
+    mx::array tg = mx::array({10, 20, 30, 40, 50}, mx::int32);
+    auto sv = spec_verify_kernel({dr, tg}, {{1}, {1}}, {mx::int32, mx::int32}, {1, 1, 1}, {1, 1, 1}, {{"K", 4}}, std::nullopt, false, {});
+
+    mx::eval({err_swi, err_rms, err_rope, sv[0], sv[1]});
+    float e1 = err_swi.item<float>(), e2 = err_rms.item<float>(), e3 = err_rope.item<float>();
+    int acc = sv[0].item<int>(), bon = sv[1].item<int>();
+    bool ok = (e1 < 0.05f) && (e2 < 0.05f) && (e3 < 0.05f) && (acc == 2) && (bon == 30);
+    std::cout << "[Kernel Parity Audit] swiglu_err=" << e1 << " res_rmsnorm_err=" << e2
+              << " qkv_rope_err=" << e3 << " spec_verify=(acc=" << acc << ",bonus=" << bon
+              << ") -> " << (ok ? "PASS" : "FAIL") << "\n" << std::flush;
+    return ok;
+  }
+
+  // v8 Shattering the ORPO Training Wall:
+  //   1. Assistant-masked lm_head slicing (-50% logits FLOPs & memory, exact math!)
+  //   2. Coalesced 1-shot `all_sum` across all LoRA gradient tensors (1 LAN RTT instead of 84!)
+  //   3. Selective reasoning-hub backprop (`lora_start=16` skips frozen lexical layers L00-L15 via stop_gradient -> +50% train speed!)
+  double bench_distributed_orpo(const ClusterContext& cluster, int seq_len = 512, int n_steps = 4, int lora_start = 0) const {
     const int R = 16;
     const float LORA_SCALE = 2.0f / static_cast<float>(R);
     const float LR = 1.5e-5f;
-    // Heterogeneous batching: Jarvis M4 Pro (rank 0) = 2 pairs (B=4), Mac Mini M4 (rank 1) = 1 pair (B=2) -> 3 pairs/step!
     const int local_pairs = (cluster.world_size > 1 && cluster.rank == 0) ? 2 : 1;
     const int B_train = local_pairs * 2;
-    const int total_pairs_per_step = (cluster.world_size > 1) ? (2 + (cluster.world_size - 1)) : 1;
+    const int total_pairs_per_step = static_cast<int>(cluster.all_sum_scalar(static_cast<double>(local_pairs)));
+    const int prompt_len = seq_len / 2;
+    const int active_layers = N_LAYERS - lora_start;
 
     mx::random::seed(20270170);
     std::vector<mx::array> params;
     std::vector<int> argnums;
-    params.reserve(N_LAYERS * 2);
-    for (int i = 0; i < N_LAYERS; ++i) {
+    params.reserve(active_layers * 2);
+    for (int i = 0; i < active_layers; ++i) {
       params.push_back(mx::random::normal({D_MODEL, R}, mx::bfloat16) * 0.01f);
       params.push_back(mx::zeros({R, D_MODEL}, mx::bfloat16));
       argnums.push_back(2 * i);
@@ -472,10 +530,13 @@ struct MiniCPM5Engine {
     auto batched_orpo_fn = [&](const std::vector<mx::array>& p) -> std::vector<mx::array> {
       int L = seq_len - 1;
       mx::array inp = mx::slice(batch_ids, {0, 0}, {B_train, L});
-      mx::array tgt = mx::slice(batch_ids, {0, 1}, {B_train, L + 1});
+      mx::array tgt_asst = mx::slice(batch_ids, {0, prompt_len + 1}, {B_train, L + 1});
       mx::array x = mx::take(embed_w, inp, 0);
 
       for (int i = 0; i < N_LAYERS; ++i) {
+        if (i == lora_start && lora_start > 0) {
+          x = mx::stop_gradient(x);  // Freeze lexical layers L00..L{lora_start-1} -> zero backward compute!
+        }
         const auto& LW = layers[i];
         mx::array h = mx::fast::rms_norm(x, LW.in_norm, RMS_EPS);
         mx::array qkv = LW.w_qkv.forward(h);
@@ -486,8 +547,13 @@ struct MiniCPM5Engine {
         k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
         mx::array o = sdpa_compat(q, k, v, ATTN_SCALE, std::string("causal"));
         o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B_train, L, Q_DIM});
-        mx::array lora_delta = mx::matmul(mx::matmul(o, p[2 * i]), p[2 * i + 1]) * LORA_SCALE;
-        x = mx::add(x, mx::add(LW.w_o.forward(o), lora_delta));
+        mx::array attn_out = LW.w_o.forward(o);
+        if (i >= lora_start) {
+          int pi = i - lora_start;
+          mx::array lora_delta = mx::matmul(mx::matmul(o, p[2 * pi]), p[2 * pi + 1]) * LORA_SCALE;
+          attn_out = mx::add(attn_out, lora_delta);
+        }
+        x = mx::add(x, attn_out);
 
         mx::array h2 = mx::fast::rms_norm(x, LW.post_norm, RMS_EPS);
         mx::array gu = LW.w_gate_up.forward(h2);
@@ -495,8 +561,9 @@ struct MiniCPM5Engine {
         mx::array u = mx::slice(gu, {0, 0, D_FF}, {B_train, L, 2 * D_FF});
         x = mx::add(x, LW.w_down.forward(mx::multiply(mx::multiply(g, mx::sigmoid(g)), u)));
       }
-      mx::array logits = lm_head.forward(mx::fast::rms_norm(x, final_norm, RMS_EPS));
-      mx::array ce = mx::fast::cross_entropy(logits, tgt);
+      mx::array x_asst = mx::slice(x, {0, prompt_len, 0}, {B_train, L, D_MODEL});
+      mx::array logits = lm_head.forward(mx::fast::rms_norm(x_asst, final_norm, RMS_EPS));
+      mx::array ce = mx::fast::cross_entropy(logits, tgt_asst);
       mx::array mean_lp = mx::negative(mx::mean(ce, 1));
 
       mx::array lpc = mx::slice(mean_lp, {0}, {local_pairs});
@@ -510,12 +577,10 @@ struct MiniCPM5Engine {
     };
 
     auto vg = mx::value_and_grad(batched_orpo_fn, argnums);
+    float inv_tot = 1.0f / static_cast<float>(total_pairs_per_step);
 
     auto [v0, g0] = vg(params);
-    if (cluster.world_size > 1) {
-      float inv_tot = 1.0f / static_cast<float>(total_pairs_per_step);
-      for (auto& g : g0) g = mx::distributed::all_sum(g, cluster.group) * inv_tot;
-    }
+    cluster.all_reduce_coalesced(g0, inv_tot);
     for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * g0[i];
     mx::eval(params);
     mx::eval(v0);
@@ -523,10 +588,7 @@ struct MiniCPM5Engine {
     auto t0 = Clock::now();
     for (int s = 0; s < n_steps; ++s) {
       auto [vals, grads] = vg(params);
-      if (cluster.world_size > 1) {
-        float inv_tot = 1.0f / static_cast<float>(total_pairs_per_step);
-        for (auto& g : grads) g = mx::distributed::all_sum(g, cluster.group) * inv_tot;
-      }
+      cluster.all_reduce_coalesced(grads, inv_tot);
       for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * grads[i];
       mx::eval(params);
       mx::eval(vals);

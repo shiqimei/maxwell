@@ -110,4 +110,54 @@ inline mx::fast::CustomKernelFunction make_spec_verify_kernel() {
       /*ensure_row_contiguous=*/true);
 }
 
+// Kernel 4: Fused QKV Split + Transpose + NeoX RoPE in ONE single Metal pass!
+// Replaces 3x slice + 3x reshape + 3x transpose + 2x rope (11 ops/layer * 42 = 462 ops/tok eliminated!)
+// Input: qkv (B, 1, 2560) = [Q(16*128) | K(2*128) | V(2*128)], pos_arr (1,) int32
+// Outputs: q_out (B, 16, 1, 128), k_out (B, 2, 1, 128), v_out (B, 2, 1, 128)
+inline mx::fast::CustomKernelFunction make_fused_qkv_rope_kernel() {
+  const std::string src = R"(
+    // Grid = B * 20 * 64 threads (heads 0..15 = Q, 16..17 = K, 18..19 = V; 64 pairs per head)
+    uint tid = thread_position_in_grid.x;
+    uint pair = tid & 63u;
+    uint rem = tid >> 6;
+    uint head = rem % 20u;
+    uint b = rem / 20u;
+
+    uint in_base = b * 2560u + head * 128u;
+    float x0 = static_cast<float>(qkv[in_base + pair]);
+    float x1 = static_cast<float>(qkv[in_base + pair + 64u]);
+
+    if (head < 18u) {
+      float inv_freq = metal::pow(5000000.0f, -2.0f * static_cast<float>(pair) / 128.0f);
+      float theta = static_cast<float>(pos_arr[0]) * inv_freq;
+      float c = metal::cos(theta);
+      float s = metal::sin(theta);
+      float y0 = x0 * c - x1 * s;
+      float y1 = x1 * c + x0 * s;
+      if (head < 16u) {
+        uint out_base = (b * 16u + head) * 128u;
+        q_out[out_base + pair] = static_cast<T>(y0);
+        q_out[out_base + pair + 64u] = static_cast<T>(y1);
+      } else {
+        uint kh = head - 16u;
+        uint out_base = (b * 2u + kh) * 128u;
+        k_out[out_base + pair] = static_cast<T>(y0);
+        k_out[out_base + pair + 64u] = static_cast<T>(y1);
+      }
+    } else {
+      uint vh = head - 18u;
+      uint out_base = (b * 2u + vh) * 128u;
+      v_out[out_base + pair] = static_cast<T>(x0);
+      v_out[out_base + pair + 64u] = static_cast<T>(x1);
+    }
+  )";
+  return mx::fast::metal_kernel(
+      "fused_qkv_rope_metal",
+      {"qkv", "pos_arr"},
+      {"q_out", "k_out", "v_out"},
+      src,
+      "",
+      /*ensure_row_contiguous=*/true);
+}
+
 }  // namespace mrl
