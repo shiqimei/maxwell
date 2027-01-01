@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v17-L`)
+## Performance Progression (`v0` Baseline → `v18`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -28,6 +28,7 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v16`** | 2:1 ORPO, full cache on both ranks | `156.2 tok/s` | `825.0 tok/s` | `1,801.7 tok/s` | `1,571.9 tok/s` Q4 |
 | **`v17`** | **`--bf16-head` + `--cache-decode-all` + `L=1` zero-copy reshape** | `156.3 tok/s` | `714.9 tok/s` | **`1,818.8 tok/s`** (`620.6` Mini!) | **`1,642.5 tok/s` Q4 (`9.07` TFLOPS, `-1 GiB` RAM!)** |
 | **`v17-L`** | Measured prompt lookup, eight prompts | [See paired results](#measured-prompt-lookup) | — | — | — |
+| **`v18`** | **6th `.metal` kernel `train_res_rmsnorm_bf16` (`custom_vjp`, `-312` dispatches/step)** | `154.6 tok/s` (`77.0` Mini) | **`833.2 tok/s`** (`7.68 ms`) | **`1,825.9 tok/s` (`8.40` TFLOPS, Mini `625.8`!)** | **`1,653.1 tok/s` Q4 (`9.12` TFLOPS, `<10 GiB` RAM!)** |
 
 ### Measured prompt lookup
 
