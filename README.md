@@ -2,6 +2,21 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
+## Performance Progression (`v0` Baseline → `v5`)
+
+![Performance Progression](benchmarks/perf_curve.svg)
+
+| Version | Milestone | Q4 `B=1` (M4 Pro) | `B=1` SpecDecode | Cluster Decode | Synchronized ORPO Train |
+|---|---|---:|---:|---:|---:|
+| **`v0`** | Baseline Python `mlx_lm.generate()` | `46.6 tok/s` | `46.6 tok/s` | `46.6 tok/s` | `74.7 tok/s` |
+| **`v1`** | Python `FastMLXEngine` (`B=64`, Prefix Fork) | `78.5 tok/s` | `78.5 tok/s` | `963.3 tok/s` | `513.0 tok/s` |
+| **`v2`** | C++20 + `.metal` Fused Kernels (1-Node) | `150.5 tok/s` | `150.5 tok/s` | `1,129.2 tok/s` | `489.6 tok/s` |
+| **`v3`** | 2-Node LAN `ring` (Jarvis + Mac Mini, 1:1) | `152.4 tok/s` | `152.4 tok/s` | `1,685.7 tok/s` | `408.9 tok/s` |
+| **`v4`** | GPU `spec_verify_metal` + 2:1 ORPO + Q4 Repack | `152.0 tok/s` | **`559.2 tok/s`** | `1,685.8 tok/s` | `613.4 tok/s` |
+| **`v5`** | **Q4 `g128` + `B=128/64` + Batched `B=4/2` ORPO** | **`157.8 tok/s` (85.5% BW)** | **`554.8 tok/s` (8L: `300.6`)** | **`1,772.4 tok/s` (38.0x!)** | **`619.5 tok/s` (8.3x!)** |
+
+*(Update chart after any new benchmark run: append to `benchmarks/history.jsonl` and run `python3 scripts/plot_history.py`.)*
+
 ## Architecture
 - **Zero Python on the hot path**: Direct `mlx::core::load_safetensors`, C++20 forward/backward pass, and C++20 `mlx::core::value_and_grad` ORPO LoRA training on the exact same in-memory weights (zero reload between rollout & update).
 - **Load-time weight fusion**: Fuses `[W_q; W_k; W_v]` and `[W_gate; W_up]` across all 42 layers (`-126` matmul launches/token).

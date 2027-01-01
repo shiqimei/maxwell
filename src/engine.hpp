@@ -24,15 +24,17 @@ inline double elapsed_s(Clock::time_point t0) {
 
 struct LinearWeight {
   bool is_q4 = false;
+  int group_size = 64;
   mx::array w{0};
   mx::array scales{0};
   mx::array biases{0};
 
-  static LinearWeight from_bf16(const mx::array& weight, bool quantize_q4) {
+  static LinearWeight from_bf16(const mx::array& weight, bool quantize_q4, int gsize = 64) {
     LinearWeight lw;
     lw.is_q4 = quantize_q4;
+    lw.group_size = gsize;
     if (quantize_q4) {
-      auto q = mx::quantize(weight, 64, 4);
+      auto q = mx::quantize(weight, gsize, 4);
       lw.w = q[0];
       lw.scales = q[1];
       lw.biases = q[2];
@@ -44,7 +46,7 @@ struct LinearWeight {
 
   mx::array forward(const mx::array& x) const {
     if (is_q4) {
-      return mx::quantized_matmul(x, w, scales, biases, /*transpose=*/true, 64, 4);
+      return mx::quantized_matmul(x, w, scales, biases, /*transpose=*/true, group_size, 4);
     }
     return mx::matmul(x, mx::transpose(w));
   }
@@ -80,6 +82,7 @@ struct MiniCPM5Engine {
   static constexpr float ATTN_SCALE = 0.0883883476f;
 
   bool is_q4 = false;
+  int q4_group = 64;
   double active_weight_gb = 0.0;
   mx::array embed_w{0};
   mx::array final_norm{0};
@@ -90,8 +93,9 @@ struct MiniCPM5Engine {
   mx::fast::CustomKernelFunction res_rmsnorm_kernel;
   mx::fast::CustomKernelFunction spec_verify_kernel;
 
-  MiniCPM5Engine(const std::string& safetensors_path, bool quantize_q4, int rank = 0)
+  MiniCPM5Engine(const std::string& safetensors_path, bool quantize_q4, int rank = 0, int group_size = 64)
       : is_q4(quantize_q4),
+        q4_group(group_size),
         swiglu_kernel(make_fused_swiglu_kernel()),
         res_rmsnorm_kernel(make_fused_res_rmsnorm_kernel()),
         spec_verify_kernel(make_spec_verify_kernel()) {
@@ -100,7 +104,7 @@ struct MiniCPM5Engine {
 
     embed_w = weights.at("model.embed_tokens.weight");
     final_norm = weights.at("model.norm.weight");
-    lm_head = LinearWeight::from_bf16(weights.at("lm_head.weight"), quantize_q4);
+    lm_head = LinearWeight::from_bf16(weights.at("lm_head.weight"), quantize_q4, q4_group);
 
     layers.resize(N_LAYERS);
     std::vector<mx::array> to_eval = {embed_w, final_norm, lm_head.w};
@@ -120,15 +124,15 @@ struct MiniCPM5Engine {
            weights.at(p + "self_attn.k_proj.weight"),
            weights.at(p + "self_attn.v_proj.weight")},
           0);
-      L.w_qkv = LinearWeight::from_bf16(qkv, quantize_q4);
-      L.w_o = LinearWeight::from_bf16(weights.at(p + "self_attn.o_proj.weight"), quantize_q4);
+      L.w_qkv = LinearWeight::from_bf16(qkv, quantize_q4, q4_group);
+      L.w_o = LinearWeight::from_bf16(weights.at(p + "self_attn.o_proj.weight"), quantize_q4, q4_group);
 
       mx::array gu = mx::concatenate(
           {weights.at(p + "mlp.gate_proj.weight"),
            weights.at(p + "mlp.up_proj.weight")},
           0);
-      L.w_gate_up = LinearWeight::from_bf16(gu, quantize_q4);
-      L.w_down = LinearWeight::from_bf16(weights.at(p + "mlp.down_proj.weight"), quantize_q4);
+      L.w_gate_up = LinearWeight::from_bf16(gu, quantize_q4, q4_group);
+      L.w_down = LinearWeight::from_bf16(weights.at(p + "mlp.down_proj.weight"), quantize_q4, q4_group);
 
       to_eval.insert(to_eval.end(), {L.in_norm, L.post_norm, L.w_qkv.w, L.w_o.w, L.w_gate_up.w, L.w_down.w});
       if (quantize_q4) {
@@ -427,8 +431,8 @@ struct MiniCPM5Engine {
     repacked.reserve(N_LAYERS * 3);
     mx::array fake_delta = mx::zeros({D_MODEL, D_MODEL}, mx::bfloat16);
     for (int i = 0; i < N_LAYERS; ++i) {
-      mx::array w_bf16 = mx::dequantize(layers[i].w_o.w, layers[i].w_o.scales, layers[i].w_o.biases, 64, 4);
-      auto q = mx::quantize(mx::add(w_bf16, fake_delta), 64, 4);
+      mx::array w_bf16 = mx::dequantize(layers[i].w_o.w, layers[i].w_o.scales, layers[i].w_o.biases, q4_group, 4);
+      auto q = mx::quantize(mx::add(w_bf16, fake_delta), q4_group, 4);
       repacked.push_back(q[0]);
       repacked.push_back(q[1]);
       repacked.push_back(q[2]);
@@ -437,17 +441,18 @@ struct MiniCPM5Engine {
     return elapsed_s(t0) * 1000.0;
   }
 
-  // Distributed Heterogeneous 2:1 Data-Parallel C++20 ORPO Training (`all_sum` Weighted LoRA Gradient Sync!)
-  // Rank 0 (Jarvis M4 Pro) accumulates `local_accum=2` pairs while Rank 1 (Mac Mini M4) runs `local_accum=1` pair!
+  // v5 Batched Heterogeneous 2:1 Distributed C++20 ORPO Training:
+  // Packs ALL local pairs `[chosen_0, rejected_0, ...]` into ONE single batched tensor `B = 2 * local_pairs`!
+  // Reads all 42 layers of weights ONCE for all chosen+rejected sequences -> 2x-4x higher training throughput!
   double bench_distributed_orpo(const ClusterContext& cluster, int seq_len = 512, int n_steps = 4) const {
     const int R = 16;
     const float LORA_SCALE = 2.0f / static_cast<float>(R);
     const float LR = 1.5e-5f;
-    // Heterogeneous accumulation: Jarvis M4 Pro (rank 0) = 2 pairs, Mac Mini M4 (rank 1) = 1 pair -> total 3 pairs/step!
-    const int local_accum = (cluster.world_size > 1 && cluster.rank == 0) ? 2 : 1;
+    // Heterogeneous batching: Jarvis M4 Pro (rank 0) = 2 pairs (B=4), Mac Mini M4 (rank 1) = 1 pair (B=2) -> 3 pairs/step!
+    const int local_pairs = (cluster.world_size > 1 && cluster.rank == 0) ? 2 : 1;
+    const int B_train = local_pairs * 2;
     const int total_pairs_per_step = (cluster.world_size > 1) ? (2 + (cluster.world_size - 1)) : 1;
 
-    // Deterministic init across all ranks!
     mx::random::seed(20270170);
     std::vector<mx::array> params;
     std::vector<int> argnums;
@@ -460,83 +465,71 @@ struct MiniCPM5Engine {
     }
     mx::eval(params);
 
-    // Distinct per-rank data shard!
     mx::random::seed(20270170 + cluster.rank * 997);
-    mx::array c_ids = mx::random::randint(10, 5000, {seq_len}, mx::int32);
-    mx::array r_ids = mx::random::randint(10, 5000, {seq_len}, mx::int32);
-    mx::eval({c_ids, r_ids});
+    mx::array batch_ids = mx::random::randint(10, 5000, {B_train, seq_len}, mx::int32);
+    mx::eval(batch_ids);
 
-    auto mean_logp = [&](const mx::array& ids, const std::vector<mx::array>& p) -> mx::array {
-      int L = ids.shape(0) - 1;
-      mx::array inp = mx::slice(ids, {0}, {L});
-      mx::array tgt = mx::slice(ids, {1}, {L + 1});
-      mx::array x = mx::reshape(mx::take(embed_w, inp, 0), {1, L, D_MODEL});
+    auto batched_orpo_fn = [&](const std::vector<mx::array>& p) -> std::vector<mx::array> {
+      int L = seq_len - 1;
+      mx::array inp = mx::slice(batch_ids, {0, 0}, {B_train, L});
+      mx::array tgt = mx::slice(batch_ids, {0, 1}, {B_train, L + 1});
+      mx::array x = mx::take(embed_w, inp, 0);
 
       for (int i = 0; i < N_LAYERS; ++i) {
         const auto& LW = layers[i];
         mx::array h = mx::fast::rms_norm(x, LW.in_norm, RMS_EPS);
         mx::array qkv = LW.w_qkv.forward(h);
-        mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {1, L, Q_DIM}), {1, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
-        mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {1, L, Q_DIM + KV_DIM}), {1, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
-        mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {1, L, Q_DIM + 2 * KV_DIM}), {1, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
+        mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B_train, L, Q_DIM}), {B_train, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
+        mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {B_train, L, Q_DIM + KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
+        mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {B_train, L, Q_DIM + 2 * KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
         q = mx::fast::rope(q, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
         k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
-        mx::array o = sdpa_compat(q, k, v, ATTN_SCALE, "causal");
-        o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, L, Q_DIM});
+        mx::array o = sdpa_compat(q, k, v, ATTN_SCALE, std::string("causal"));
+        o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B_train, L, Q_DIM});
         mx::array lora_delta = mx::matmul(mx::matmul(o, p[2 * i]), p[2 * i + 1]) * LORA_SCALE;
         x = mx::add(x, mx::add(LW.w_o.forward(o), lora_delta));
 
         mx::array h2 = mx::fast::rms_norm(x, LW.post_norm, RMS_EPS);
         mx::array gu = LW.w_gate_up.forward(h2);
-        mx::array g = mx::slice(gu, {0, 0, 0}, {1, L, D_FF});
-        mx::array u = mx::slice(gu, {0, 0, D_FF}, {1, L, 2 * D_FF});
+        mx::array g = mx::slice(gu, {0, 0, 0}, {B_train, L, D_FF});
+        mx::array u = mx::slice(gu, {0, 0, D_FF}, {B_train, L, 2 * D_FF});
         x = mx::add(x, LW.w_down.forward(mx::multiply(mx::multiply(g, mx::sigmoid(g)), u)));
       }
-      mx::array logits = mx::squeeze(lm_head.forward(mx::fast::rms_norm(x, final_norm, RMS_EPS)), 0);
-      return mx::negative(mx::mean(mx::fast::cross_entropy(logits, tgt)));
-    };
+      mx::array logits = lm_head.forward(mx::fast::rms_norm(x, final_norm, RMS_EPS));
+      mx::array ce = mx::fast::cross_entropy(logits, tgt);
+      mx::array mean_lp = mx::negative(mx::mean(ce, 1));
 
-    auto orpo_fn = [&](const std::vector<mx::array>& p) -> std::vector<mx::array> {
-      mx::array lpc = mean_logp(c_ids, p);
-      mx::array lpr = mean_logp(r_ids, p);
+      mx::array lpc = mx::slice(mean_lp, {0}, {local_pairs});
+      mx::array lpr = mx::slice(mean_lp, {local_pairs}, {B_train});
       mx::array oc = mx::minimum(lpc, mx::array(-1e-4f));
       mx::array or_ = mx::minimum(lpr, mx::array(-1e-4f));
       mx::array lod_c = oc - mx::log(mx::negative(mx::expm1(oc)));
       mx::array lod_r = or_ - mx::log(mx::negative(mx::expm1(or_)));
       mx::array or_loss = mx::logaddexp(mx::array(0.0f), lod_r - lod_c);
-      return {mx::negative(lpc) + 0.15f * or_loss};
+      return {mx::sum(mx::negative(lpc) + 0.15f * or_loss)};
     };
 
-    auto vg = mx::value_and_grad(orpo_fn, argnums);
+    auto vg = mx::value_and_grad(batched_orpo_fn, argnums);
 
-    // Warmup + Heterogeneous Weighted AllReduce sync
     auto [v0, g0] = vg(params);
-    cluster.all_reduce_mean(g0);
+    if (cluster.world_size > 1) {
+      float inv_tot = 1.0f / static_cast<float>(total_pairs_per_step);
+      for (auto& g : g0) g = mx::distributed::all_sum(g, cluster.group) * inv_tot;
+    }
     for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * g0[i];
     mx::eval(params);
     mx::eval(v0);
 
     auto t0 = Clock::now();
     for (int s = 0; s < n_steps; ++s) {
-      std::vector<mx::array> acc_grads;
-      mx::array last_loss{0};
-      for (int a = 0; a < local_accum; ++a) {
-        auto [vals, grads] = vg(params);
-        last_loss = vals[0];
-        if (a == 0) {
-          acc_grads = std::move(grads);
-        } else {
-          for (size_t i = 0; i < acc_grads.size(); ++i) acc_grads[i] = mx::add(acc_grads[i], grads[i]);
-        }
-      }
-      // Exact weighted global mean: sum across all ranks / total_pairs_per_step!
+      auto [vals, grads] = vg(params);
       if (cluster.world_size > 1) {
         float inv_tot = 1.0f / static_cast<float>(total_pairs_per_step);
-        for (auto& g : acc_grads) g = mx::distributed::all_sum(g, cluster.group) * inv_tot;
+        for (auto& g : grads) g = mx::distributed::all_sum(g, cluster.group) * inv_tot;
       }
-      for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * acc_grads[i];
+      for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * grads[i];
       mx::eval(params);
-      mx::eval(last_loss);
+      mx::eval(vals);
     }
     double dt = elapsed_s(t0) / n_steps;
     return (static_cast<double>(total_pairs_per_step) * 2.0 * seq_len) / dt;

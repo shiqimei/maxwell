@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440">
+<rect width="100%" height="100%" fill="#0f172a" rx="12"/>
+<text x="78" y="34" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="700">metal-rl-engine — Apple Silicon (Jarvis M4 Pro + Mac Mini M4) Throughput Progression</text>
+<line x1="78" y1="366.0" x2="924" y2="366.0" stroke="#1e293b" stroke-width="1"/>
+<text x="68" y="370.0" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">0</text>
+<line x1="78" y1="290.0" x2="924" y2="290.0" stroke="#1e293b" stroke-width="1"/>
+<text x="68" y="294.0" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">500</text>
+<line x1="78" y1="214.0" x2="924" y2="214.0" stroke="#1e293b" stroke-width="1"/>
+<text x="68" y="218.0" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">1000</text>
+<line x1="78" y1="138.0" x2="924" y2="138.0" stroke="#1e293b" stroke-width="1"/>
+<text x="68" y="142.0" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">1500</text>
+<line x1="78" y1="62.0" x2="924" y2="62.0" stroke="#1e293b" stroke-width="1"/>
+<text x="68" y="66.0" text-anchor="end" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11">2000</text>
+<line x1="78.0" y1="62" x2="78.0" y2="366" stroke="#1e293b" stroke-dasharray="3,4" stroke-width="1"/>
+<text x="78.0" y="386" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="12" font-weight="600">v0</text>
+<text x="78.0" y="402" text-anchor="middle" fill="#94a3b8" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10">Python mlx_lm B=1</text>
+<line x1="247.2" y1="62" x2="247.2" y2="366" stroke="#1e293b" stroke-dasharray="3,4" stroke-width="1"/>
+<text x="247.2" y="386" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="12" font-weight="600">v1</text>
+<text x="247.2" y="402" text-anchor="middle" fill="#94a3b8" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10">Py FastMLX B=64</text>
+<line x1="416.4" y1="62" x2="416.4" y2="366" stroke="#1e293b" stroke-dasharray="3,4" stroke-width="1"/>
+<text x="416.4" y="386" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="12" font-weight="600">v2</text>
+<text x="416.4" y="402" text-anchor="middle" fill="#94a3b8" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10">C++20+Metal 1-Node</text>
+<line x1="585.6" y1="62" x2="585.6" y2="366" stroke="#1e293b" stroke-dasharray="3,4" stroke-width="1"/>
+<text x="585.6" y="386" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="12" font-weight="600">v3</text>
+<text x="585.6" y="402" text-anchor="middle" fill="#94a3b8" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10">C++20 2-Node Ring</text>
+<line x1="754.8" y1="62" x2="754.8" y2="366" stroke="#1e293b" stroke-dasharray="3,4" stroke-width="1"/>
+<text x="754.8" y="386" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="12" font-weight="600">v4</text>
+<text x="754.8" y="402" text-anchor="middle" fill="#94a3b8" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10">SpecDec + 2:1 ORPO</text>
+<line x1="924.0" y1="62" x2="924.0" y2="366" stroke="#1e293b" stroke-dasharray="3,4" stroke-width="1"/>
+<text x="924.0" y="386" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace,monospace" font-size="12" font-weight="600">v5</text>
+<text x="924.0" y="402" text-anchor="middle" fill="#94a3b8" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10">Q4 g128 + B=128/64</text>
+<rect x="78" y="44" width="12" height="4" fill="#38bdf8" rx="2"/>
+<text x="96" y="50" fill="#cbd5e1" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">Cluster Aggregate Decode (tok/s)</text>
+<rect x="343" y="44" width="12" height="4" fill="#f472b6" rx="2"/>
+<text x="361" y="50" fill="#cbd5e1" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">Synchronized ORPO Train (tok/s)</text>
+<rect x="608" y="44" width="12" height="4" fill="#4ade80" rx="2"/>
+<text x="626" y="50" fill="#cbd5e1" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">B=1 Latency / SpecDecode (tok/s)</text>
+<polyline fill="none" stroke="#38bdf8" stroke-width="3" stroke-linejoin="round" points="78.0,358.9 247.2,219.6 416.4,194.4 585.6,109.8 754.8,109.8 924.0,96.6"/>
+<circle cx="78.0" cy="358.9" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"/>
+<text x="78.0" y="349.9" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">47</text>
+<circle cx="247.2" cy="219.6" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"/>
+<text x="247.2" y="210.6" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">963</text>
+<circle cx="416.4" cy="194.4" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"/>
+<text x="416.4" y="185.4" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1129</text>
+<circle cx="585.6" cy="109.8" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"/>
+<text x="585.6" y="100.8" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1686</text>
+<circle cx="754.8" cy="109.8" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"/>
+<text x="754.8" y="100.8" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1686</text>
+<circle cx="924.0" cy="96.6" r="4.5" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"/>
+<text x="924.0" y="87.6" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="11" font-weight="700">1772</text>
+<polyline fill="none" stroke="#f472b6" stroke-width="3" stroke-linejoin="round" points="78.0,354.6 247.2,288.0 416.4,291.6 585.6,303.8 754.8,272.8 924.0,271.8"/>
+<circle cx="78.0" cy="354.6" r="4.5" fill="#f472b6" stroke="#0f172a" stroke-width="1.5"/>
+<text x="78.0" y="345.6" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="11" font-weight="700">75</text>
+<circle cx="247.2" cy="288.0" r="4.5" fill="#f472b6" stroke="#0f172a" stroke-width="1.5"/>
+<text x="247.2" y="279.0" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="11" font-weight="700">513</text>
+<circle cx="416.4" cy="291.6" r="4.5" fill="#f472b6" stroke="#0f172a" stroke-width="1.5"/>
+<text x="416.4" y="282.6" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="11" font-weight="700">490</text>
+<circle cx="585.6" cy="303.8" r="4.5" fill="#f472b6" stroke="#0f172a" stroke-width="1.5"/>
+<text x="585.6" y="294.8" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="11" font-weight="700">409</text>
+<circle cx="754.8" cy="272.8" r="4.5" fill="#f472b6" stroke="#0f172a" stroke-width="1.5"/>
+<text x="754.8" y="263.8" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="11" font-weight="700">613</text>
+<circle cx="924.0" cy="271.8" r="4.5" fill="#f472b6" stroke="#0f172a" stroke-width="1.5"/>
+<text x="924.0" y="262.8" text-anchor="middle" fill="#f472b6" font-family="ui-monospace,monospace" font-size="11" font-weight="700">620</text>
+<polyline fill="none" stroke="#4ade80" stroke-width="3" stroke-linejoin="round" points="78.0,358.9 247.2,354.1 416.4,343.1 585.6,342.8 754.8,281.0 924.0,281.7"/>
+<circle cx="78.0" cy="358.9" r="4.5" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"/>
+<text x="78.0" y="373.9" text-anchor="middle" fill="#4ade80" font-family="ui-monospace,monospace" font-size="11" font-weight="700">47</text>
+<circle cx="247.2" cy="354.1" r="4.5" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"/>
+<text x="247.2" y="369.1" text-anchor="middle" fill="#4ade80" font-family="ui-monospace,monospace" font-size="11" font-weight="700">78</text>
+<circle cx="416.4" cy="343.1" r="4.5" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"/>
+<text x="416.4" y="358.1" text-anchor="middle" fill="#4ade80" font-family="ui-monospace,monospace" font-size="11" font-weight="700">150</text>
+<circle cx="585.6" cy="342.8" r="4.5" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"/>
+<text x="585.6" y="357.8" text-anchor="middle" fill="#4ade80" font-family="ui-monospace,monospace" font-size="11" font-weight="700">152</text>
+<circle cx="754.8" cy="281.0" r="4.5" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"/>
+<text x="754.8" y="296.0" text-anchor="middle" fill="#4ade80" font-family="ui-monospace,monospace" font-size="11" font-weight="700">559</text>
+<circle cx="924.0" cy="281.7" r="4.5" fill="#4ade80" stroke="#0f172a" stroke-width="1.5"/>
+<text x="924.0" y="296.7" text-anchor="middle" fill="#4ade80" font-family="ui-monospace,monospace" font-size="11" font-weight="700">555</text>
+</svg>

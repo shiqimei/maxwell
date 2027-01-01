@@ -11,7 +11,8 @@ int main(int argc, char** argv) {
 
   std::string model_path = "/Users/shiqi/models/MiniCPM5-2B/model-00000-of-00001.safetensors";
   bool use_q4 = true;
-  int batch = 64;
+  int q4_group = 64;
+  int batch = 128;
   std::string backend = "any";
   bool run_orpo = true;
 
@@ -20,6 +21,7 @@ int main(int argc, char** argv) {
     if (a == "--model" && i + 1 < argc) model_path = argv[++i];
     else if (a == "--bf16") use_q4 = false;
     else if (a == "--q4") use_q4 = true;
+    else if (a == "--g128") q4_group = 128;
     else if (a == "--batch" && i + 1 < argc) batch = std::stoi(argv[++i]);
     else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
     else if (a == "--no-orpo") run_orpo = false;
@@ -30,7 +32,7 @@ int main(int argc, char** argv) {
   // Rank 1 (Mac Mini M4 10-core) runs `batch / 2` so both finish in lockstep!
   int local_b = (cluster.world_size > 1 && cluster.rank == 1) ? std::max(1, batch / 2) : batch;
 
-  mrl::MiniCPM5Engine eng(model_path, use_q4, cluster.rank);
+  mrl::MiniCPM5Engine eng(model_path, use_q4, cluster.rank, q4_group);
 
   auto m1 = eng.bench_decode(1, 256, 64);
   auto mb = eng.bench_decode(local_b, 256, 64);
