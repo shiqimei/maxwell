@@ -150,6 +150,13 @@ class TaskQueue {
     return out;
   }
 
+  size_t clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t n = pq_.size();
+    while (!pq_.empty()) pq_.pop();
+    return n;
+  }
+
   void close() {
     {
       std::lock_guard<std::mutex> lk(mu_);

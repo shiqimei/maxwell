@@ -186,6 +186,26 @@ def run_dataset(dataset: str, n_sample: int, tcp_port: int, http_port: int):
         subprocess.Popen(cmd, stdout=open("/tmp/maxwell/harbor_run.log", "a"), stderr=subprocess.STDOUT)
 
 
+def run_all_benchmarks(n_sample: int, route_filter: str, tcp_port: int, http_port: int):
+    cat_path = "/tmp/maxwell/evals/harbor_catalog.json"
+    if not os.path.exists(cat_path):
+        build_catalog("/tmp/maxwell/evals/harbor_registry_raw.json", cat_path)
+    with open(cat_path, "r", encoding="utf-8") as f:
+        cat = json.load(f)
+    enq_ds = 0
+    for d in cat.get("datasets", []):
+        rt = d.get("sandbox_route", "LOCAL_SEATBELT")
+        if route_filter != "all" and rt != route_filter:
+            continue
+        ds_id = d.get("id") or f"{d['name']}@{d.get('version', '1.0')}"
+        try:
+            run_dataset(ds_id, n_sample, tcp_port, http_port)
+            enq_ds += 1
+        except Exception as e:
+            print(f"[HarborRouter] WARN failed {ds_id}: {e}")
+    print(f"[HarborRouter] run-all complete: enqueued {enq_ds} datasets (n={n_sample}, route={route_filter})")
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "build-catalog":
         raw_p = sys.argv[2] if len(sys.argv) > 2 else "/tmp/maxwell/evals/harbor_registry_raw.json"
@@ -197,5 +217,11 @@ if __name__ == "__main__":
         tp = int(sys.argv[4]) if len(sys.argv) > 4 else 9100
         hp = int(sys.argv[5]) if len(sys.argv) > 5 else 5173
         run_dataset(ds, n, tp, hp)
+    elif len(sys.argv) >= 3 and sys.argv[1] == "run-all":
+        n = int(sys.argv[2])
+        rf = sys.argv[3] if len(sys.argv) > 3 else "LOCAL_SEATBELT"
+        tp = int(sys.argv[4]) if len(sys.argv) > 4 else 9100
+        hp = int(sys.argv[5]) if len(sys.argv) > 5 else 5173
+        run_all_benchmarks(n, rf, tp, hp)
     else:
-        print("Usage: harbor_router.py build-catalog | run <dataset> <n> [tcp_port] [http_port]")
+        print("Usage: harbor_router.py build-catalog | run <dataset> <n> | run-all <n> [route]")

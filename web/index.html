@@ -67,6 +67,7 @@
       <div class="header-actions">
         <span class="pill" id="hdr-mcs">MCS 0.0 / 100</span>
         <span class="pill blue" id="hdr-rps">0.00 rollouts/s</span>
+        <button class="btn" onclick="clearQueue(this)" title="POST /api/queue/clear">Clear Queue</button>
         <button class="btn" id="pause-btn" onclick="togglePoll()">Pause</button>
         <button class="btn" onclick="refreshAll()">Refresh</button>
       </div>
@@ -283,6 +284,7 @@
               <option value="10" selected>Sample 10</option>
               <option value="25">Sample 25</option>
             </select>
+            <button class="btn" style="background:#18181b;color:#fff;border-color:#18181b;font-weight:550;" onclick="runAllBenchmarks(this)">▶ Run All Benchmarks</button>
           </div>
           <div class="table-wrap" style="max-height:360px;overflow-y:auto;">
             <table>
@@ -879,6 +881,29 @@
           <td><button class="btn" onclick="triggerHarborEval('${esc(r.id || (r.name + '@' + r.version))}', this)">Run Eval</button></td>
         </tr>`;
       }).join('') : '<tr><td colspan="6" class="empty">No matching Harbor datasets</td></tr>';
+    }
+
+    async function clearQueue(btn) {
+      btn.disabled = true;
+      try {
+        const r = await (await fetch('/api/queue/clear', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})).json();
+        btn.textContent = `Cleared (${r.cleared ?? 0})`;
+        setTimeout(() => { btn.disabled = false; btn.textContent = 'Clear Queue'; refreshAll(); }, 1800);
+      } catch (e) { btn.disabled = false; }
+    }
+
+    async function runAllBenchmarks(btn) {
+      const n = Number(document.getElementById('harbor-sample-n')?.value || 10);
+      btn.disabled = true;
+      btn.textContent = 'Enqueuing all...';
+      try {
+        await fetch('/api/evals/run_all', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({n, route: 'LOCAL_SEATBELT'})
+        });
+        setTimeout(() => { btn.disabled = false; btn.textContent = '▶ Run All Benchmarks'; refreshAll(); }, 3000);
+      } catch (e) { btn.disabled = false; btn.textContent = '▶ Run All Benchmarks'; }
     }
 
     async function startRlJob(btn) {

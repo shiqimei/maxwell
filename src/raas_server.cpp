@@ -520,6 +520,32 @@ int main(int argc, char** argv) {
       return {"application/json", ""};
     });
     http_srv->set_post_api_callback([&](const std::string& path, const std::string& body) -> std::string {
+      if (path == "/api/queue/clear") {
+        size_t cleared = tq.clear();
+        return "{\"ok\":true,\"cleared\":" + std::to_string(cleared) + ",\"pending\":" + std::to_string(tq.pending()) + "}";
+      }
+      if (path == "/api/evals/run_all") {
+        int n_samp = 10;
+        size_t np = body.find("\"n\"");
+        if (np != std::string::npos) {
+          size_t col = body.find(':', np);
+          if (col != std::string::npos) {
+            try { n_samp = std::clamp(std::stoi(body.substr(col + 1)), 1, 100); } catch (...) {}
+          }
+        }
+        std::string route = http_json::extract_str_field(body, "route");
+        if (route.empty()) route = "LOCAL_SEATBELT";
+        pid_t pid = fork();
+        if (pid == 0) {
+          std::string ns = std::to_string(n_samp);
+          std::string tp = std::to_string(port > 0 ? port : 9100);
+          std::string hp = std::to_string(http_port > 0 ? http_port : 5173);
+          const char* argv[] = {"python3", "/tmp/maxwell/scripts/harbor_router.py", "run-all", ns.c_str(), route.c_str(), tp.c_str(), hp.c_str(), nullptr};
+          execvp("python3", const_cast<char* const*>(argv));
+          _exit(127);
+        }
+        return "{\"ok\":true,\"action\":\"run_all\",\"n\":" + std::to_string(n_samp) + ",\"route\":\"" + store_json_esc(route) + "\"}";
+      }
       if (path == "/api/evals/run") {
         std::string ds = http_json::extract_str_field(body, "dataset");
         int n_samp = 10;

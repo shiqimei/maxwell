@@ -7,6 +7,8 @@
 //   - Automatic Pi Agent System Prompt KV Cache Pre-Warming (`PREFIX_WARM` + `GEN_PREFIX`, 5-10x faster TTFT!)
 //   - HTTP `Transfer-Encoding: chunked` & `Content-Length` support for Node/Bun/Pi `fetch()`
 
+#include <cctype>
+#include <cstdlib>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -405,9 +407,27 @@ class OpenAIHttpServer {
       size_t sp = first_line.find(' ', off);
       std::string path = (sp != std::string::npos) ? first_line.substr(off, sp - off) : "/";
       if (path == "/" || path == "/index.html") {
-        send_http(cfd, "200 OK", "text/plain; charset=utf-8",
-                  "Maxwell RaaS API server (REST: /api/*, /metrics, /v1/*).\n"
-                  "The Web UI is served separately: cd web && npm install && npm run dev  (http://<host>:5174/)\n");
+        // API-only server: redirect browsers to the standalone Web UI (web/, Vite) on the same host.
+        std::string host = "localhost";
+        {
+          std::string lower = req.substr(0, req.find("\r\n\r\n"));
+          for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+          size_t hp = lower.find("\r\nhost:");
+          if (hp != std::string::npos) {
+            size_t b = req.find_first_not_of(" \t", hp + 7);
+            size_t e = req.find("\r\n", b);
+            if (b != std::string::npos) host = req.substr(b, e == std::string::npos ? std::string::npos : e - b);
+          }
+          size_t colon = host.rfind(':');
+          if (colon != std::string::npos && host.find(']', colon) == std::string::npos) host.resize(colon);
+        }
+        const char* wp = std::getenv("MAXWELL_WEB_PORT");
+        std::string loc = "http://" + host + ":" + std::string(wp && *wp ? wp : "5174") + "/";
+        std::string body = "Maxwell RaaS API server (REST: /api/*, /metrics, /v1/*). Web UI: " + loc + "\n";
+        std::string resp = "HTTP/1.1 302 Found\r\nLocation: " + loc +
+                           "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + std::to_string(body.size()) +
+                           "\r\nConnection: close\r\n\r\n" + body;
+        (void)send(cfd, resp.data(), resp.size(), 0);
         close(cfd);
         return;
       }
@@ -423,9 +443,9 @@ class OpenAIHttpServer {
       }
     }
 
-    if ((first_line.find("POST /api/evals/run") == 0 || first_line.find("POST /api/jobs/start") == 0) && post_api_cb_) {
+    if (first_line.rfind("POST /api/", 0) == 0 && post_api_cb_) {
       size_t sp = first_line.find(' ', 5);
-      std::string p = (sp != std::string::npos) ? first_line.substr(5, sp - 5) : "/api/evals/run";
+      std::string p = (sp != std::string::npos) ? first_line.substr(5, sp - 5) : "";
       std::string out = post_api_cb_(p, body);
       send_http(cfd, "200 OK", "application/json", out);
       close(cfd);
