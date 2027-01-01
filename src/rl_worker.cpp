@@ -12,7 +12,7 @@
 //   MERGE                                   (hot-merges current LoRA into inference w_o weights)
 //   QUIT
 //
-// CLI: metal_rl_worker [model_path] [--bf16]
+// CLI: metal_rl_worker [model_path] [--bf16 | --q8 | --q4 | --hybrid-q8 | --hybrid-q4]
 
 #include <algorithm>
 #include <cmath>
@@ -72,11 +72,18 @@ struct RLWorker {
     std::vector<mx::array> v_cache;
   } sess;
 
-  explicit RLWorker(const std::string& model_path, bool quantize_q4 = true)
-      : eng(model_path, /*quantize_q4=*/quantize_q4, /*rank=*/0, /*group_size=*/128, /*bits=*/4) {
-    if (quantize_q4) {
-      // Cache BF16 weights for fast batched decode + fast ORPO/RLOO training!
+  explicit RLWorker(const std::string& model_path, bool quantize_q = true, int q_bits = 4, int q_group = 128, int dense_min = 64)
+      : eng(model_path, /*quantize_q4=*/quantize_q, /*rank=*/0, /*group_size=*/q_group, /*bits=*/q_bits) {
+    if (quantize_q) {
+      // Cache BF16 weights for fast batched prefill + fast ORPO/RLOO training!
       eng.cache_batch_weights(/*full=*/true, /*include_head=*/true);
+      eng.lm_head.dense_min_rows = dense_min;
+      for (auto& L : eng.layers) {
+        L.w_qkv.dense_min_rows = dense_min;
+        L.w_o.dense_min_rows = dense_min;
+        L.w_gate_up.dense_min_rows = dense_min;
+        L.w_down.dense_min_rows = dense_min;
+      }
     }
 
     mx::random::seed(20270171);
@@ -96,7 +103,7 @@ struct RLWorker {
       adam_v.push_back(mx::zeros_like(B));
       argnums.push_back(2 * i);
       argnums.push_back(2 * i + 1);
-      if (quantize_q4) {
+      if (quantize_q) {
         base_wo_bf16.push_back(*eng.layers[LORA_START + i].w_o.dense_batch);
       } else {
         base_wo_bf16.push_back(eng.layers[LORA_START + i].w_o.w);
@@ -223,14 +230,76 @@ struct RLWorker {
       mx::eval(sess.v_cache);
     }
 
+    // 1.5 Automatic Shared-Prefix KV Fork on Turn 1 (turn_start == 0, n_act >= 4):
+    // Prefill the exact Longest Common Prefix (e.g. system prompt ~95 tokens) ONCE at B=1 and broadcast KV!
+    std::vector<std::vector<int>> work_deltas = deltas;
+    if (sess.write_ptr == 0 && n_act >= 4) {
+      int lcp = static_cast<int>(work_deltas[0].size());
+      for (int b = 1; b < n_act; ++b) {
+        int lim = std::min(lcp, static_cast<int>(work_deltas[b].size()));
+        int k = 0;
+        while (k < lim && work_deltas[0][k] == work_deltas[b][k]) ++k;
+        lcp = k;
+      }
+      // Leave at least 1 token in every slot so delta prefill always has max_d >= 1
+      int min_len = static_cast<int>(work_deltas[0].size());
+      for (int b = 1; b < n_act; ++b) min_len = std::min(min_len, static_cast<int>(work_deltas[b].size()));
+      lcp = std::min(lcp, min_len - 1);
+
+      if (lcp >= 32) {
+        if (lcp + 4 > sess.max_len) {
+          int extra = (lcp + 512) - sess.max_len;
+          sess.valid_mask = mx::concatenate({sess.valid_mask, mx::zeros({n_act, 1, 1, extra}, mx::bool_)}, 3);
+          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+            sess.k_cache[i] = mx::concatenate({sess.k_cache[i], mx::zeros({n_act, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+            sess.v_cache[i] = mx::concatenate({sess.v_cache[i], mx::zeros({n_act, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+          }
+          sess.max_len += extra;
+        }
+        mx::array p_inp = mx::array(work_deltas[0].data(), {1, lcp}, mx::int32);
+        mx::array xp = mx::take(eng.embed_w, p_inp, 0);
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          const auto& L = eng.layers[i];
+          mx::array h = mx::fast::rms_norm(xp, L.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+          mx::array qkv = L.w_qkv.forward(h);
+          mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {1, lcp, mrl::MiniCPM5Engine::Q_DIM}), {1, lcp, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {1, lcp, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {1, lcp, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {1, lcp, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {1, lcp, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+          k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+          mx::array kb = mx::broadcast_to(k, {n_act, mrl::MiniCPM5Engine::N_KV, lcp, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array vb = mx::broadcast_to(v, {n_act, mrl::MiniCPM5Engine::N_KV, lcp, mrl::MiniCPM5Engine::HEAD_DIM});
+          sess.k_cache[i] = mx::slice_update(sess.k_cache[i], kb, {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, lcp, mrl::MiniCPM5Engine::HEAD_DIM});
+          sess.v_cache[i] = mx::slice_update(sess.v_cache[i], vb, {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, lcp, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array o = eng.sdpa_compat(q, k, v, eng.ATTN_SCALE, std::string("causal"));
+          o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, lcp, mrl::MiniCPM5Engine::Q_DIM});
+          xp = mx::add(xp, L.w_o.forward(o));
+          mx::array h2 = mx::fast::rms_norm(xp, L.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
+          xp = mx::add(xp, L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h2))));
+        }
+        sess.valid_mask = mx::slice_update(sess.valid_mask, mx::ones({n_act, 1, 1, lcp}, mx::bool_), {0, 0, 0, 0}, {n_act, 1, 1, lcp});
+        for (int b = 0; b < n_act; ++b) {
+          sess.rope_pos[b] = lcp;
+          work_deltas[b].erase(work_deltas[b].begin(), work_deltas[b].begin() + lcp);
+        }
+        sess.write_ptr = lcp;
+      }
+    }
+
     int max_d = 0;
-    for (const auto& d : deltas) max_d = std::max(max_d, static_cast<int>(d.size()));
+    std::vector<int> d_lens;
+    d_lens.reserve(n_act);
+    for (const auto& d : work_deltas) {
+      int dl = static_cast<int>(d.size());
+      d_lens.push_back(dl);
+      max_d = std::max(max_d, dl);
+    }
     if (max_d == 0) return res;
 
-    // Grow KV capacity on demand if a long trajectory exceeds initial max_len
+    // Grow KV capacity dynamically in +384 chunks only when needed (avoids multi-GB unused tail!)
     int needed = sess.write_ptr + max_d + max_new + 4;
     if (needed > sess.max_len) {
-      int extra = (needed + 512) - sess.max_len;
+      int extra = (needed + 384) - sess.max_len;
       sess.valid_mask = mx::concatenate({sess.valid_mask, mx::zeros({n_act, 1, 1, extra}, mx::bool_)}, 3);
       for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
         sess.k_cache[i] = mx::concatenate(
@@ -244,69 +313,142 @@ struct RLWorker {
       mx::eval(sess.v_cache);
     }
 
-    // 2. Left-pad ONLY the delta tokens to max_d and update valid_mask at [turn_start, prefill_end)
+    // 2. Delta Prefill (with automatic 2-Bucket Micro-Bucketing when max_d >> median_d -> 2.5x less wasted prefill!)
     const int turn_start = sess.write_ptr;
     const int prefill_end = turn_start + max_d;
-    std::vector<int> flat_ids(n_act * max_d, PAD_ID);
-    std::vector<int> pad_d(n_act, 0);
-    std::vector<int> pref_rope_vec(n_act, 0);
-    for (int b = 0; b < n_act; ++b) {
-      int dlen = static_cast<int>(deltas[b].size());
-      int pad = max_d - dlen;
-      pad_d[b] = pad;
-      pref_rope_vec[b] = sess.rope_pos[b] - pad;
-      std::copy(deltas[b].begin(), deltas[b].end(), flat_ids.begin() + b * max_d + pad);
+
+    auto run_delta_bucket = [&](const std::vector<int>& rows, int sub_max_d)
+        -> std::tuple<mx::array, std::vector<mx::array>, std::vector<mx::array>, mx::array> {
+      int nb = static_cast<int>(rows.size());
+      std::vector<int> flat(nb * sub_max_d, PAD_ID);
+      std::vector<int> pad_b(nb, 0), rope_b(nb, 0);
+      for (int j = 0; j < nb; ++j) {
+        int r = rows[j];
+        int dl = static_cast<int>(work_deltas[r].size());
+        int pad = sub_max_d - dl;
+        pad_b[j] = pad;
+        rope_b[j] = sess.rope_pos[r] - pad;
+        std::copy(work_deltas[r].begin(), work_deltas[r].end(), flat.begin() + j * sub_max_d + pad);
+      }
+      mx::array inp_b = mx::array(flat.data(), {nb, sub_max_d}, mx::int32);
+      mx::array pad_arr_b = mx::reshape(mx::array(pad_b.data(), {nb}, mx::int32), {nb, 1, 1, 1});
+      mx::array rope_off_b = mx::array(rope_b.data(), {nb}, mx::int32);
+      mx::array q_idx = mx::reshape(mx::arange(0, sub_max_d, mx::int32), {1, 1, sub_max_d, 1});
+      mx::array k_idx = mx::reshape(mx::arange(0, sub_max_d, mx::int32), {1, 1, 1, sub_max_d});
+      mx::array d_valid = mx::greater_equal(k_idx, pad_arr_b);
+      mx::array d_ok = mx::logical_or(
+          mx::logical_and(mx::less_equal(k_idx, q_idx), mx::greater_equal(k_idx, pad_arr_b)),
+          mx::logical_and(mx::less(q_idx, pad_arr_b), mx::equal(k_idx, q_idx)));
+      mx::array row_idx = mx::array(rows.data(), {nb}, mx::int32);
+      bool all_rows = (nb == n_act);
+      mx::array pref_ok_b = d_ok;
+      if (turn_start > 0) {
+        mx::array hv = mx::slice(sess.valid_mask, {0, 0, 0, 0}, {n_act, 1, 1, turn_start});
+        if (!all_rows) hv = mx::take(hv, row_idx, 0);
+        pref_ok_b = mx::concatenate({mx::broadcast_to(hv, {nb, 1, sub_max_d, turn_start}), d_ok}, 3);
+      }
+
+      std::vector<mx::array> out_k, out_v;
+      out_k.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+      out_v.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+      mx::array xb = mx::take(eng.embed_w, inp_b, 0);
+      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        const auto& L = eng.layers[i];
+        mx::array h = mx::fast::rms_norm(xb, L.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+        mx::array qkv = L.w_qkv.forward(h);
+        mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {nb, sub_max_d, mrl::MiniCPM5Engine::Q_DIM}), {nb, sub_max_d, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+        mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {nb, sub_max_d, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {nb, sub_max_d, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+        mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {nb, sub_max_d, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {nb, sub_max_d, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+        q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, rope_off_b);
+        k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, rope_off_b);
+        out_k.push_back(k);
+        out_v.push_back(v);
+
+        mx::array k_att = k, v_att = v;
+        if (turn_start > 0) {
+          mx::array kh = mx::slice(sess.k_cache[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, turn_start, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array vh = mx::slice(sess.v_cache[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, turn_start, mrl::MiniCPM5Engine::HEAD_DIM});
+          if (!all_rows) {
+            kh = mx::take(kh, row_idx, 0);
+            vh = mx::take(vh, row_idx, 0);
+          }
+          k_att = mx::concatenate({kh, k}, 2);
+          v_att = mx::concatenate({vh, v}, 2);
+        }
+        // Native bool mask (pref_ok_b) -> half the mask memory, zero mx::where overhead!
+        mx::array o = eng.sdpa_compat(q, k_att, v_att, eng.ATTN_SCALE, "", true, pref_ok_b);
+        o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {nb, sub_max_d, mrl::MiniCPM5Engine::Q_DIM});
+        xb = mx::add(xb, L.w_o.forward(o));
+        mx::array h2 = mx::fast::rms_norm(xb, L.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
+        xb = mx::add(xb, L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h2))));
+      }
+      mx::array hl = mx::fast::rms_norm(mx::slice(xb, {0, sub_max_d - 1, 0}, {nb, sub_max_d, mrl::MiniCPM5Engine::D_MODEL}), eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS);
+      mx::array lg = mx::squeeze(eng.lm_head.forward(hl), 1);
+      return {lg, std::move(out_k), std::move(out_v), d_valid};
+    };
+
+    std::vector<int> sorted_lens = d_lens;
+    std::sort(sorted_lens.begin(), sorted_lens.end());
+    int med_d = sorted_lens[n_act / 2];
+
+    mx::array logits0{0};
+    if (n_act >= 8 && max_d > 2 * med_d && (max_d - med_d) >= 48) {
+      int split_d = med_d + 24;
+      std::vector<int> short_rows, long_rows;
+      int max_short = 0;
+      for (int b = 0; b < n_act; ++b) {
+        if (d_lens[b] <= split_d) {
+          short_rows.push_back(b);
+          max_short = std::max(max_short, d_lens[b]);
+        } else {
+          long_rows.push_back(b);
+        }
+      }
+      if (!short_rows.empty() && !long_rows.empty()) {
+        auto [lg_s, ks, vs, vms] = run_delta_bucket(short_rows, max_short);
+        auto [lg_l, kl, vl, vml] = run_delta_bucket(long_rows, max_d);
+        std::vector<int> perm_inv(n_act, 0);
+        int cur = 0;
+        for (int r : short_rows) perm_inv[r] = cur++;
+        for (int r : long_rows) perm_inv[r] = cur++;
+        mx::array inv_idx = mx::array(perm_inv.data(), {n_act}, mx::int32);
+        logits0 = mx::take(mx::concatenate({lg_s, lg_l}, 0), inv_idx, 0);
+        int pad_s = max_d - max_short;
+        int ns = static_cast<int>(short_rows.size());
+        mx::array vms_p = mx::concatenate({vms, mx::zeros({ns, 1, 1, pad_s}, mx::bool_)}, 3);
+        mx::array vm_all = mx::take(mx::concatenate({vms_p, vml}, 0), inv_idx, 0);
+        sess.valid_mask = mx::slice_update(sess.valid_mask, vm_all, {0, 0, 0, turn_start}, {n_act, 1, 1, prefill_end});
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          mx::array pz = mx::zeros({ns, mrl::MiniCPM5Engine::N_KV, pad_s, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16);
+          mx::array ka = mx::take(mx::concatenate({mx::concatenate({ks[i], pz}, 2), kl[i]}, 0), inv_idx, 0);
+          mx::array va = mx::take(mx::concatenate({mx::concatenate({vs[i], pz}, 2), vl[i]}, 0), inv_idx, 0);
+          sess.k_cache[i] = mx::slice_update(sess.k_cache[i], ka, {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
+          sess.v_cache[i] = mx::slice_update(sess.v_cache[i], va, {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
+        }
+      } else {
+        std::vector<int> all_r(n_act);
+        for (int b = 0; b < n_act; ++b) all_r[b] = b;
+        auto [lg, ka, va, vma] = run_delta_bucket(all_r, max_d);
+        logits0 = lg;
+        sess.valid_mask = mx::slice_update(sess.valid_mask, vma, {0, 0, 0, turn_start}, {n_act, 1, 1, prefill_end});
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          sess.k_cache[i] = mx::slice_update(sess.k_cache[i], ka[i], {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
+          sess.v_cache[i] = mx::slice_update(sess.v_cache[i], va[i], {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
+        }
+      }
+    } else {
+      std::vector<int> all_r(n_act);
+      for (int b = 0; b < n_act; ++b) all_r[b] = b;
+      auto [lg, ka, va, vma] = run_delta_bucket(all_r, max_d);
+      logits0 = lg;
+      sess.valid_mask = mx::slice_update(sess.valid_mask, vma, {0, 0, 0, turn_start}, {n_act, 1, 1, prefill_end});
+      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        sess.k_cache[i] = mx::slice_update(sess.k_cache[i], ka[i], {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
+        sess.v_cache[i] = mx::slice_update(sess.v_cache[i], va[i], {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
+      }
     }
 
-    mx::array inp = mx::array(flat_ids.data(), {n_act, max_d}, mx::int32);
-    mx::array pad_arr = mx::reshape(mx::array(pad_d.data(), {n_act}, mx::int32), {n_act, 1, 1, 1});
-    mx::array pref_rope_off = mx::array(pref_rope_vec.data(), {n_act}, mx::int32);
-
-    mx::array q_idx = mx::reshape(mx::arange(0, max_d, mx::int32), {1, 1, max_d, 1});
-    mx::array k_idx = mx::reshape(mx::arange(0, max_d, mx::int32), {1, 1, 1, max_d});
-    mx::array delta_valid = mx::greater_equal(k_idx, pad_arr);  // (n_act, 1, 1, max_d)
-    sess.valid_mask = mx::slice_update(sess.valid_mask, delta_valid, {0, 0, 0, turn_start}, {n_act, 1, 1, prefill_end});
-
-    // Delta prefill mask: attend to valid history [0..turn_start) + causal valid delta [turn_start..prefill_end)
-    mx::array delta_ok = mx::logical_or(
-        mx::logical_and(mx::less_equal(k_idx, q_idx), mx::greater_equal(k_idx, pad_arr)),
-        mx::logical_and(mx::less(q_idx, pad_arr), mx::equal(k_idx, q_idx)));  // NaN-safe on pad rows
-    mx::array pref_ok = delta_ok;
-    if (turn_start > 0) {
-      mx::array hist_v = mx::broadcast_to(
-          mx::slice(sess.valid_mask, {0, 0, 0, 0}, {n_act, 1, 1, turn_start}),
-          {n_act, 1, max_d, turn_start});
-      pref_ok = mx::concatenate({hist_v, delta_ok}, 3);
-    }
-    mx::array pref_mask = mx::where(pref_ok, mx::array(0.0f, mx::bfloat16), mx::array(-1e9f, mx::bfloat16));
-
-    // Batched delta prefill forward pass (ONLY max_d tokens!)
-    mx::array x = mx::take(eng.embed_w, inp, 0);
-    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-      const auto& L = eng.layers[i];
-      mx::array h = mx::fast::rms_norm(x, L.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
-      mx::array qkv = L.w_qkv.forward(h);
-      mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {n_act, max_d, mrl::MiniCPM5Engine::Q_DIM}), {n_act, max_d, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-      mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {n_act, max_d, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {n_act, max_d, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-      mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {n_act, max_d, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {n_act, max_d, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-      q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, pref_rope_off);
-      k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, pref_rope_off);
-      sess.k_cache[i] = mx::slice_update(sess.k_cache[i], k, {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
-      sess.v_cache[i] = mx::slice_update(sess.v_cache[i], v, {0, 0, turn_start, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM});
-      mx::array o = eng.sdpa_compat(
-          q,
-          mx::slice(sess.k_cache[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM}),
-          mx::slice(sess.v_cache[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, prefill_end, mrl::MiniCPM5Engine::HEAD_DIM}),
-          eng.ATTN_SCALE, "", true, pref_mask);
-      o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {n_act, max_d, mrl::MiniCPM5Engine::Q_DIM});
-      x = mx::add(x, L.w_o.forward(o));
-      mx::array h2 = mx::fast::rms_norm(x, L.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
-      x = mx::add(x, L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h2))));
-    }
-    mx::array h_last = mx::fast::rms_norm(mx::slice(x, {0, max_d - 1, 0}, {n_act, max_d, mrl::MiniCPM5Engine::D_MODEL}), eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS);
-    mx::array logits0 = mx::squeeze(eng.lm_head.forward(h_last), 1);
-
-    for (int b = 0; b < n_act; ++b) sess.rope_pos[b] += static_cast<int>(deltas[b].size());
+    for (int b = 0; b < n_act; ++b) sess.rope_pos[b] += static_cast<int>(work_deltas[b].size());
 
     std::vector<float> inv_t(n_act);
     for (int b = 0; b < n_act; ++b) inv_t[b] = (temps[b] <= 1e-5f) ? 0.0f : (1.0f / temps[b]);
@@ -379,25 +521,38 @@ struct RLWorker {
       mx::array xd = mx::reshape(mx::take(eng.embed_w, cur_tok, 0), {cur_B, 1, mrl::MiniCPM5Engine::D_MODEL});
       mx::array hd = mx::fast::rms_norm(xd, eng.layers[0].in_norm, mrl::MiniCPM5Engine::RMS_EPS);
 
-      mx::array kv = mx::slice(work_vm, {0, 0, 0, 0}, {cur_B, 1, 1, next_pos});
-      std::optional<mx::array> dec_mask = mx::where(kv, mx::array(0.0f, mx::bfloat16), mx::array(-1e9f, mx::bfloat16));
+      std::optional<mx::array> dec_mask = mx::slice(work_vm, {0, 0, 0, 0}, {cur_B, 1, 1, next_pos});
 
       for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
         const auto& L = eng.layers[i];
         mx::array qkv = L.w_qkv.forward(hd);
-        mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {cur_B, 1, mrl::MiniCPM5Engine::Q_DIM}), {cur_B, 1, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-        mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {cur_B, 1, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {cur_B, 1, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-        mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {cur_B, 1, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {cur_B, 1, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-        q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, dec_rope_off);
-        k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, dec_rope_off);
+        // 1-pass custom .metal fused QKV split + transpose + per-slot NeoX RoPE (-462 ops/step!)
+        auto qkv_outs = eng.qkv_rope_kernel(
+            {qkv, dec_rope_off},
+            {{cur_B, mrl::MiniCPM5Engine::N_HEADS, 1, mrl::MiniCPM5Engine::HEAD_DIM},
+             {cur_B, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM},
+             {cur_B, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM}},
+            {qkv.dtype(), qkv.dtype(), qkv.dtype()},
+            {cur_B * 20 * 64, 1, 1}, {256, 1, 1},
+            {{"T", qkv.dtype()}}, std::nullopt, false, {});
+        mx::array q = qkv_outs[0], k = qkv_outs[1], v = qkv_outs[2];
         work_k[i] = mx::slice_update(work_k[i], k, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
         work_v[i] = mx::slice_update(work_v[i], v, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
 
-        mx::array o = eng.sdpa_compat(
-            q,
-            mx::slice(work_k[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
-            mx::slice(work_v[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
-            eng.ATTN_SCALE, "", true, dec_mask);
+        // GQA-MMA folding: fold 8 query heads per KV head into 9 rows -> dispatches steel MMA SDPA!
+        constexpr int G = mrl::MiniCPM5Engine::N_HEADS / mrl::MiniCPM5Engine::N_KV;
+        mx::array k_sl = mx::slice(work_k[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+        mx::array v_sl = mx::slice(work_v[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+        mx::array o{0};
+        if (cur_B >= 2 && next_pos > G) {
+          mx::array qf = mx::concatenate(
+              {mx::reshape(q, {cur_B, mrl::MiniCPM5Engine::N_KV, G, mrl::MiniCPM5Engine::HEAD_DIM}),
+               mx::zeros({cur_B, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM}, q.dtype())}, 2);
+          o = mx::slice(eng.sdpa_compat(qf, k_sl, v_sl, eng.ATTN_SCALE, "", true, dec_mask),
+                        {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, G, mrl::MiniCPM5Engine::HEAD_DIM});
+        } else {
+          o = eng.sdpa_compat(q, k_sl, v_sl, eng.ATTN_SCALE, "", true, dec_mask);
+        }
         mx::array attn_out = L.w_o.forward(mx::reshape(o, {cur_B, 1, mrl::MiniCPM5Engine::Q_DIM}));
         auto [x1, h_mlp] = eng.fused_res_rmsnorm(xd, attn_out, L.post_norm);
         xd = x1;
@@ -461,9 +616,13 @@ struct RLWorker {
           dec_base_rope = mx::take(dec_base_rope, keep_idx, 0);
           work_vm = mx::take(work_vm, keep_idx, 0);
           inv_temps = mx::take(inv_temps, keep_idx, 0);
+          // Trim work_k/work_v to ONLY [0 .. turn_cap) so compaction never copies unused future KV!
+          int turn_cap = prefill_end + max_new;
           for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-            work_k[i] = mx::take(work_k[i], keep_idx, 0);
-            work_v[i] = mx::take(work_v[i], keep_idx, 0);
+            mx::array k_sub = mx::slice(work_k[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, turn_cap, mrl::MiniCPM5Engine::HEAD_DIM});
+            mx::array v_sub = mx::slice(work_v[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, turn_cap, mrl::MiniCPM5Engine::HEAD_DIM});
+            work_k[i] = mx::take(k_sub, keep_idx, 0);
+            work_v[i] = mx::take(v_sub, keep_idx, 0);
           }
           mx::eval({cur_tok, dec_base_rope, work_vm, inv_temps});
           mx::eval(work_k);
@@ -868,15 +1027,21 @@ struct RLWorker {
 int main(int argc, char** argv) {
   mx::set_default_device(mx::Device::gpu);
   std::string model_path = "/Users/shiqi/models/MiniCPM5-2B/model-00000-of-00001.safetensors";
-  bool quantize_q4 = true;
+  bool quantize_q = true;
+  int q_bits = 4;
+  int q_group = 128;
+  int dense_min = 64;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
-    if (a == "--bf16") quantize_q4 = false;
-    else if (a == "--q4") quantize_q4 = true;
-    else model_path = a;
+    if (a == "--bf16") { quantize_q = false; }
+    else if (a == "--q8") { quantize_q = true; q_bits = 8; q_group = 64; dense_min = 64; }
+    else if (a == "--q4") { quantize_q = true; q_bits = 4; q_group = 128; dense_min = 64; }
+    else if (a == "--hybrid-q8") { quantize_q = true; q_bits = 8; q_group = 64; dense_min = 16; }
+    else if (a == "--hybrid-q4") { quantize_q = true; q_bits = 4; q_group = 128; dense_min = 16; }
+    else { model_path = a; }
   }
 
-  RLWorker worker(model_path, quantize_q4);
+  RLWorker worker(model_path, quantize_q, q_bits, q_group, dense_min);
   std::cout << "READY\n" << std::flush;
 
   std::string cmd;

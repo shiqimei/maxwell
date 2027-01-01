@@ -58,9 +58,10 @@ struct LinearWeight {
   }
 
   static constexpr int DENSE_MIN_ROWS = 64;
+  int dense_min_rows = DENSE_MIN_ROWS;
 
   bool use_dense(size_t rows) const {
-    return dense_batch && rows >= DENSE_MIN_ROWS;
+    return dense_batch && rows >= static_cast<size_t>(dense_min_rows);
   }
 
   size_t weight_bytes(size_t rows) const {
