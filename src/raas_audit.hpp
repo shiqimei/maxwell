@@ -42,7 +42,7 @@ class AuditService {
 
   int baseline_passed = -1;
   int best_passed = -1;
-  std::string best_lora_path;
+  std::string best_lora_bytes;
   int max_allowed_drop = 0;  // 0 = strict zero-regression gate!
 
   AuditService(WorkerRPC& auditor, WorkerRPC& j, WorkerRPC* m, std::vector<RolloutNode*>& ns,
@@ -77,7 +77,7 @@ class AuditService {
     return s;
   }
 
-  AuditResult evaluate_and_gate(const std::string& label, const std::string& candidate_lora_path) {
+  AuditResult evaluate_and_gate(const std::string& label, const std::string& candidate_lora_bytes) {
     auto t0 = std::chrono::steady_clock::now();
     std::vector<float> temps(prompt_ids_.size(), 0.0f);
     auto outs = audit_node.gen_cached("raas_ood_audit", prompt_ids_, /*max_new=*/16, temps);
@@ -97,42 +97,35 @@ class AuditService {
     if (baseline_passed < 0) {
       baseline_passed = passed;
       best_passed = passed;
-      best_lora_path = "/tmp/lora_raas_best.safetensors";
-      jarvis.save_lora(best_lora_path);
-      if (mini && !peer_host.empty()) {
-        std::string scpc = "scp -q " + best_lora_path + " " + peer_host + ":" + best_lora_path;
-        (void)std::system(scpc.c_str());
-      }
+      best_lora_bytes = jarvis.get_lora_bin();
       ar.accepted = true;
       std::cout << "  [AuditGate " << std::setw(8) << label << "] BASELINE=" << passed << "/" << ar.total
-                << " in " << std::fixed << std::setprecision(2) << ar.wall_s << "s (saved anchor)\n" << std::flush;
+                << " in " << std::fixed << std::setprecision(2) << ar.wall_s << "s (in-RAM anchor "
+                << (best_lora_bytes.size() / 1024) << " KB)\n" << std::flush;
       return ar;
     }
 
     int floor_score = std::max(baseline_passed - max_allowed_drop, best_passed - max_allowed_drop);
     if (passed >= floor_score) {
       ar.accepted = true;
-      if (passed >= best_passed && !candidate_lora_path.empty()) {
+      if (passed >= best_passed && !candidate_lora_bytes.empty()) {
         best_passed = passed;
-        best_lora_path = candidate_lora_path;
+        best_lora_bytes = candidate_lora_bytes;
       }
       std::cout << "  [AuditGate " << std::setw(8) << label << "] PASS " << passed << "/" << ar.total
                 << " (>= floor " << floor_score << ") in " << std::fixed << std::setprecision(2)
                 << ar.wall_s << "s -> ACCEPTED\n" << std::flush;
     } else {
-      // Automatic <10ms LoRA Rollback across Jarvis + Mac Mini!
+      // Automatic <10ms zero-scp binary LoRA Rollback across Jarvis + all RolloutNodes!
       ar.accepted = false;
       ar.rolled_back = true;
-      jarvis.load_lora(best_lora_path);
-      if (mini && !peer_host.empty()) {
-        mini->load_lora(best_lora_path);
-      }
+      jarvis.put_lora_bin(best_lora_bytes);
       for (auto* n : nodes) {
-        n->notify_new_lora(n->policy_ver.load(), n->rpc.ssh_host.empty() ? "__ALREADY_MERGED__" : best_lora_path);
+        n->notify_new_lora_bytes(n->policy_ver.load(), n->rpc.ssh_host.empty() ? std::string() : best_lora_bytes);
       }
       std::cout << "  [AuditGate " << std::setw(8) << label << "] FAIL " << passed << "/" << ar.total
                 << " (< floor " << floor_score << ") in " << std::fixed << std::setprecision(2)
-                << ar.wall_s << "s -> AUTO-ROLLED BACK to " << best_lora_path << "!\n" << std::flush;
+                << ar.wall_s << "s -> AUTO-ROLLED BACK in-RAM!\n" << std::flush;
     }
     return ar;
   }

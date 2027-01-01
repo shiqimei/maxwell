@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "raas_audit.hpp"
+#include "raas_http.hpp"
 #include "raas_queue.hpp"
 #include "raas_sandbox.hpp"
 #include "raas_service.hpp"
@@ -71,10 +72,14 @@ static std::string make_stats_json(const TaskQueue& tq, const ReplayQueue& rq, c
   return oss.str();
 }
 
+// Multi-threaded concurrent TCP server: supports PUSH, PUSH_TEXT, ADD_WORKER (hot-plug!), STATS, CLOSE!
 static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxService& sb,
-                           std::vector<RolloutNode*>& nodes, TrainerService& trainer,
-                           const mrl::BpeTokenizer& tok, const std::string& sys_prompt,
-                           std::chrono::steady_clock::time_point t0) {
+                           std::vector<std::unique_ptr<WorkerRPC>>& extra_rpcs,
+                           std::vector<std::unique_ptr<RolloutNode>>& node_owners,
+                           std::vector<RolloutNode*>& nodes, std::mutex& nodes_mu,
+                           TrainerService& trainer, const mrl::BpeTokenizer& tok,
+                           const std::string& sys_prompt, const std::vector<int>& fence_ids,
+                           int tick_steps, std::chrono::steady_clock::time_point t0) {
   int srv = socket(AF_INET, SOCK_STREAM, 0);
   int opt = 1;
   setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -86,53 +91,77 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
     throw std::runtime_error("bind() failed on port " + std::to_string(port));
   }
   listen(srv, 64);
-  std::cout << "[RaaS-C++20] TCP TaskQueue Server listening on :" << port
-            << " (commands: PUSH | PUSH_TEXT | STATS | CLOSE)\n" << std::flush;
+  std::cout << "[RaaS-C++20] Concurrent TCP TaskQueue Server listening on :" << port
+            << " (commands: PUSH | PUSH_TEXT | ADD_WORKER | STATS | CLOSE)\n" << std::flush;
 
   while (!tq.is_closed()) {
     int cfd = accept(srv, nullptr, nullptr);
     if (cfd < 0) continue;
-    FILE* fp = fdopen(cfd, "r+");
-    char line[65536];
-    while (fp && std::fgets(line, sizeof(line), fp)) {
-      std::string sline(line);
-      while (!sline.empty() && (sline.back() == '\n' || sline.back() == '\r')) sline.pop_back();
-      std::istringstream iss(sline);
-      std::string cmd;
-      iss >> cmd;
-      if (cmd == "PUSH") {
-        RolloutTask t;
-        int n_toks = 0;
-        iss >> t.task_id >> t.group_id >> t.priority >> t.temp >> t.max_turns >> n_toks;
-        t.prompt_ids.resize(n_toks);
-        for (int i = 0; i < n_toks; ++i) iss >> t.prompt_ids[i];
-        tq.push(std::move(t));
-        std::fputs("OK\n", fp);
-        std::fflush(fp);
-      } else if (cmd == "PUSH_TEXT") {
-        // PUSH_TEXT <task_id> <group_id> <priority> <temp> <max_turns> | <plain text user prompt>
-        RolloutTask t;
-        iss >> t.task_id >> t.group_id >> t.priority >> t.temp >> t.max_turns;
-        size_t bar = sline.find('|');
-        std::string user_txt = (bar != std::string::npos && bar + 1 < sline.size()) ? sline.substr(bar + 1) : "";
-        if (!user_txt.empty() && user_txt[0] == ' ') user_txt.erase(0, 1);
-        t.prompt_ids = tok.apply_chat_template(sys_prompt, user_txt);
-        tq.push(std::move(t));
-        std::fputs("OK\n", fp);
-        std::fflush(fp);
-      } else if (cmd == "STATS") {
-        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::string js = make_stats_json(tq, rq, sb, nodes, trainer.policy_ver, dt) + "\n";
-        std::fputs(js.c_str(), fp);
-        std::fflush(fp);
-      } else if (cmd == "CLOSE") {
-        tq.close();
-        std::fputs("OK\n", fp);
-        std::fflush(fp);
-        break;
+    std::thread([&, cfd, srv] {
+      FILE* fp = fdopen(cfd, "r+");
+      char line[65536];
+      while (fp && std::fgets(line, sizeof(line), fp)) {
+        std::string sline(line);
+        while (!sline.empty() && (sline.back() == '\n' || sline.back() == '\r')) sline.pop_back();
+        std::istringstream iss(sline);
+        std::string cmd;
+        iss >> cmd;
+        if (cmd == "PUSH") {
+          RolloutTask t;
+          int n_toks = 0;
+          iss >> t.task_id >> t.group_id >> t.priority >> t.temp >> t.max_turns >> n_toks;
+          t.prompt_ids.resize(n_toks);
+          for (int i = 0; i < n_toks; ++i) iss >> t.prompt_ids[i];
+          tq.push(std::move(t));
+          std::fputs("OK\n", fp);
+          std::fflush(fp);
+        } else if (cmd == "PUSH_TEXT") {
+          RolloutTask t;
+          iss >> t.task_id >> t.group_id >> t.priority >> t.temp >> t.max_turns;
+          size_t bar = sline.find('|');
+          std::string user_txt = (bar != std::string::npos && bar + 1 < sline.size()) ? sline.substr(bar + 1) : "";
+          if (!user_txt.empty() && user_txt[0] == ' ') user_txt.erase(0, 1);
+          t.prompt_ids = tok.apply_chat_template(sys_prompt, user_txt);
+          tq.push(std::move(t));
+          std::fputs("OK\n", fp);
+          std::fflush(fp);
+        } else if (cmd == "ADD_WORKER") {
+          // Hot-plug a remote TCP `metal_rl_worker --listen <port>` node at runtime!
+          // Syntax: ADD_WORKER <name> <host> <port> <max_slots>
+          std::string wname, whost;
+          int wport = 9101, wslots = 12;
+          iss >> wname >> whost >> wport >> wslots;
+          try {
+            auto rpc = WorkerRPC::connect_tcp(wname, whost, wport);
+            rpc->set_stop_fence(fence_ids);
+            std::string cur_lora = trainer.jarvis.get_lora_bin();
+            rpc->put_lora_bin(cur_lora);
+            std::lock_guard<std::mutex> lk(nodes_mu);
+            extra_rpcs.push_back(std::move(rpc));
+            node_owners.push_back(std::make_unique<RolloutNode>(*extra_rpcs.back(), tq, rq, sb, tok, wslots, tick_steps, 1280));
+            nodes.push_back(node_owners.back().get());
+            nodes.back()->start();
+            std::fputs("OK\n", fp);
+          } catch (const std::exception& e) {
+            std::fprintf(fp, "ERR %s\n", e.what());
+          }
+          std::fflush(fp);
+        } else if (cmd == "STATS") {
+          double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          std::lock_guard<std::mutex> lk(nodes_mu);
+          std::string js = make_stats_json(tq, rq, sb, nodes, trainer.policy_ver, dt) + "\n";
+          std::fputs(js.c_str(), fp);
+          std::fflush(fp);
+        } else if (cmd == "CLOSE") {
+          tq.close();
+          std::fputs("OK\n", fp);
+          std::fflush(fp);
+          shutdown(srv, SHUT_RDWR);
+          break;
+        }
       }
-    }
-    if (fp) std::fclose(fp);
+      if (fp) std::fclose(fp);
+    }).detach();
   }
   close(srv);
 }
@@ -148,6 +177,7 @@ int main(int argc, char** argv) {
   bool bench_144 = false;
   bool test_tok = false;
   int port = 0;
+  int http_port = 0;
   int jarvis_slots = 32;
   int mini_slots = 12;
   int tick_steps = 32;
@@ -157,6 +187,7 @@ int main(int argc, char** argv) {
     if (a == "--bench-144") bench_144 = true;
     else if (a == "--test-tokenizer") test_tok = true;
     else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
+    else if (a == "--http-port" && i + 1 < argc) http_port = std::stoi(argv[++i]);
     else if (a == "--peer" && i + 1 < argc) peer_host = argv[++i];
     else if (a == "--no-peer") peer_host.clear();
     else if (a == "--worker" && i + 1 < argc) worker_bin = argv[++i];
@@ -182,7 +213,7 @@ int main(int argc, char** argv) {
     std::cout << "\nDECODE: " << tok.decode(ids, true) << "\n";
     return 0;
   }
-  if (!bench_144 && port == 0) bench_144 = true;
+  if (!bench_144 && port == 0 && http_port == 0) bench_144 = true;
 
   const std::string SYS_PROMPT =
       "You are a scientific discovery agent.\n"
@@ -225,37 +256,51 @@ int main(int argc, char** argv) {
   ReplayQueue rq(/*group_size=*/4);
   SandboxService sb(/*num_workers=*/24, /*timeout_ms=*/1000);
 
+  std::vector<std::unique_ptr<WorkerRPC>> extra_rpcs;
   std::vector<std::unique_ptr<RolloutNode>> node_owners;
   std::vector<RolloutNode*> nodes;
-  node_owners.push_back(std::make_unique<RolloutNode>(*jarvis, tq, rq, sb, TURN_SUFFIX, jarvis_slots, tick_steps, 1280));
+  std::mutex nodes_mu;
+  node_owners.push_back(std::make_unique<RolloutNode>(*jarvis, tq, rq, sb, tok, jarvis_slots, tick_steps, 1280));
   nodes.push_back(node_owners.back().get());
   if (mini) {
-    node_owners.push_back(std::make_unique<RolloutNode>(*mini, tq, rq, sb, TURN_SUFFIX, mini_slots, tick_steps, 1280));
+    node_owners.push_back(std::make_unique<RolloutNode>(*mini, tq, rq, sb, tok, mini_slots, tick_steps, 1280));
     nodes.push_back(node_owners.back().get());
   }
   TrainerService trainer(*jarvis, mini.get(), nodes, peer_host);
   AuditService auditor(mini ? *mini : *jarvis, *jarvis, mini.get(), nodes, tok, peer_host, /*allowed_drop=*/0);
 
-  // Baseline OOD Cognitive Audit before any LoRA update (saves anchor for automatic <10ms rollback!)
+  // Baseline OOD Cognitive Audit before any LoRA update (saves in-RAM anchor for automatic <10ms rollback!)
   auditor.evaluate_and_gate("r0_base", "");
+
+  std::unique_ptr<OpenAIHttpServer> http_srv;
+  if (http_port > 0) {
+    std::vector<WorkerRPC*> http_workers = {jarvis.get()};
+    if (mini) http_workers.push_back(mini.get());
+    http_srv = std::make_unique<OpenAIHttpServer>(http_port, http_workers, tok);
+    if (port == 0 && !bench_144) {
+      http_srv->run_forever();
+    } else {
+      std::thread([p = http_srv.get()] { p->run_forever(); }).detach();
+    }
+  }
 
   for (auto* n : nodes) n->start();
 
   if (port > 0) {
-    // Live daemon mode + background TrainerService + AuditService auto-rollback gate!
     std::thread train_th([&] {
       while (!tq.is_closed() || rq.ready_count() >= 12) {
         auto groups = rq.pop_groups(12, 2000);
         if (groups.size() == 12) {
           auto st = trainer.train_rloo_round(groups);
           std::cout << "  [Trainer-C++20] policy v" << st.policy_ver << " updated in " << st.train_s
-                    << "s (fresh=" << st.fresh_samples << ", stale_drop=" << st.stale_dropped
-                    << ", updates=" << st.updates << ", loss=" << st.avg_loss << ")\n" << std::flush;
-          auditor.evaluate_and_gate("v" + std::to_string(st.policy_ver), st.lora_path);
+                    << "s (sync=" << st.sync_ms << "ms, fresh=" << st.fresh_samples
+                    << ", stale_drop=" << st.stale_dropped << ", updates=" << st.updates
+                    << ", loss=" << st.avg_loss << ")\n" << std::flush;
+          auditor.evaluate_and_gate("v" + std::to_string(st.policy_ver), st.lora_bytes);
         }
       }
     });
-    run_tcp_server(port, tq, rq, sb, nodes, trainer, tok, SYS_PROMPT, t_all);
+    run_tcp_server(port, tq, rq, sb, extra_rpcs, node_owners, nodes, nodes_mu, trainer, tok, SYS_PROMPT, FENCE_IDS, tick_steps, t_all);
     rq.close();
     train_th.join();
   }
@@ -297,10 +342,10 @@ int main(int argc, char** argv) {
       double wait_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
       auto st = trainer.train_rloo_round(groups);
       std::cout << "  [RaaS-C++20 R" << r << "] collect=" << wait_s << "s | train(KL-RLOO L34..41)="
-                << st.train_s << "s | policy->v" << st.policy_ver
+                << st.train_s << "s (bin_sync=" << st.sync_ms << "ms) | policy->v" << st.policy_ver
                 << " | fresh=" << st.fresh_samples << " stale_drop=" << st.stale_dropped
                 << " updates=" << st.updates << " loss=" << st.avg_loss << "\n" << std::flush;
-      auditor.evaluate_and_gate("r" + std::to_string(r) + "_v" + std::to_string(st.policy_ver), st.lora_path);
+      auditor.evaluate_and_gate("r" + std::to_string(r) + "_v" + std::to_string(st.policy_ver), st.lora_bytes);
     }
     tq.close();
     for (auto* n : nodes) n->stop();

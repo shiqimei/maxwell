@@ -18,9 +18,14 @@
 //
 // CLI: metal_rl_worker [model_path] [--bf16 | --q8 | --q4 | --true-hybrid-q4 | --dense-min N | --medusa path]
 
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -283,8 +288,190 @@ struct RLWorker {
     mx::eval(base_wo_bf16);
   }
 
+  // Persistent System-Prompt Prefix KV Cache (e.g. Pi agent system prompt + tools ~600 toks).
+  // L00..LORA_START-1 stay pinned forever across LoRA updates; L34..41 refresh in ~30ms on hot-swap!
+  struct WarmPrefixKV {
+    std::vector<int> ids;
+    int len = 0;
+    int lora_ver = -1;
+    mx::array x_frozen{0};          // (1, len, D_MODEL) after layer LORA_START-1
+    std::vector<mx::array> k_pref;  // [42] (1, N_KV, len, HEAD_DIM)
+    std::vector<mx::array> v_pref;  // [42]
+  } warm_prefix;
+  int lora_ver_counter = 0;
+
+  double prefix_warm(const std::vector<int>& ids) {
+    auto t0 = mrl::Clock::now();
+    int L = static_cast<int>(ids.size());
+    if (L <= 0) return 0.0;
+    bool same_ids = (warm_prefix.len == L && warm_prefix.ids == ids);
+    if (same_ids && warm_prefix.lora_ver == lora_ver_counter) return 0.0;
+
+    int start_layer = (same_ids && !warm_prefix.k_pref.empty()) ? LORA_START : 0;
+    mx::array x{0};
+    if (start_layer == 0) {
+      warm_prefix.ids = ids;
+      warm_prefix.len = L;
+      warm_prefix.k_pref.clear();
+      warm_prefix.v_pref.clear();
+      warm_prefix.k_pref.resize(mrl::MiniCPM5Engine::N_LAYERS, mx::array(0));
+      warm_prefix.v_pref.resize(mrl::MiniCPM5Engine::N_LAYERS, mx::array(0));
+      mx::array inp = mx::array(ids.data(), {1, L}, mx::int32);
+      x = mx::take(eng.embed_w, inp, 0);
+    } else {
+      x = warm_prefix.x_frozen;
+    }
+
+    for (int i = start_layer; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+      if (start_layer == 0 && i == LORA_START) {
+        warm_prefix.x_frozen = x;
+      }
+      const auto& LW = eng.layers[i];
+      mx::array h = mx::fast::rms_norm(x, LW.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+      mx::array qkv = LW.w_qkv.forward(h);
+      mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {1, L, mrl::MiniCPM5Engine::Q_DIM}), {1, L, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {1, L, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {1, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {1, L, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {1, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+      k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+      warm_prefix.k_pref[i] = k;
+      warm_prefix.v_pref[i] = v;
+      mx::array o = eng.sdpa_compat(q, k, v, eng.ATTN_SCALE, std::string("causal"));
+      o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, L, mrl::MiniCPM5Engine::Q_DIM});
+      x = mx::add(x, LW.w_o.forward(o));
+      mx::array h2 = mx::fast::rms_norm(x, LW.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
+      x = mx::add(x, LW.w_down.forward(eng.fused_swiglu(LW.w_gate_up.forward(h2))));
+    }
+    warm_prefix.lora_ver = lora_ver_counter;
+    mx::eval(warm_prefix.x_frozen);
+    mx::eval(warm_prefix.k_pref);
+    mx::eval(warm_prefix.v_pref);
+    return mrl::elapsed_s(t0) * 1000.0;
+  }
+
+  // Single-request generation reusing WarmPrefixKV when prompt starts with warm_prefix.ids (5-10x faster Pi TTFT!)
+  std::vector<int> generate_with_prefix(const std::vector<int>& prompt, int max_new, float temp) {
+    int P = static_cast<int>(prompt.size());
+    bool hit = (warm_prefix.len > 0 && P > warm_prefix.len &&
+                std::equal(warm_prefix.ids.begin(), warm_prefix.ids.end(), prompt.begin()));
+    if (!hit) {
+      return generate_batch({prompt}, max_new, {temp})[0];
+    }
+    if (warm_prefix.lora_ver != lora_ver_counter) prefix_warm(warm_prefix.ids);
+
+    int plen = warm_prefix.len;
+    int dlen = P - plen;
+    int max_len = P + max_new + 4;
+    mx::array inp = mx::array(prompt.data() + plen, {1, dlen}, mx::int32);
+    mx::array q_idx = mx::reshape(mx::arange(0, dlen, mx::int32), {1, 1, dlen, 1});
+    mx::array k_idx = mx::reshape(mx::arange(0, dlen, mx::int32), {1, 1, 1, dlen});
+    mx::array d_mask = mx::less_equal(k_idx, q_idx);
+    mx::array p_mask = mx::concatenate({mx::ones({1, 1, dlen, plen}, mx::bool_), d_mask}, 3);
+
+    std::vector<mx::array> kc, vc;
+    kc.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+    vc.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+      mx::array kz = mx::zeros({1, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16);
+      mx::array vz = mx::zeros({1, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16);
+      kz = mx::slice_update(kz, warm_prefix.k_pref[i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+      vz = mx::slice_update(vz, warm_prefix.v_pref[i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+      kc.push_back(kz);
+      vc.push_back(vz);
+    }
+
+    mx::array x = mx::take(eng.embed_w, inp, 0);
+    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+      const auto& LW = eng.layers[i];
+      mx::array h = mx::fast::rms_norm(x, LW.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+      mx::array qkv = LW.w_qkv.forward(h);
+      mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {1, dlen, mrl::MiniCPM5Engine::Q_DIM}), {1, dlen, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {1, dlen, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {1, dlen, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {1, dlen, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {1, dlen, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, plen);
+      k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, plen);
+      kc[i] = mx::slice_update(kc[i], k, {0, 0, plen, 0}, {1, mrl::MiniCPM5Engine::N_KV, P, mrl::MiniCPM5Engine::HEAD_DIM});
+      vc[i] = mx::slice_update(vc[i], v, {0, 0, plen, 0}, {1, mrl::MiniCPM5Engine::N_KV, P, mrl::MiniCPM5Engine::HEAD_DIM});
+      mx::array k_att = mx::slice(kc[i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, P, mrl::MiniCPM5Engine::HEAD_DIM});
+      mx::array v_att = mx::slice(vc[i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, P, mrl::MiniCPM5Engine::HEAD_DIM});
+      mx::array o = eng.sdpa_compat(q, k_att, v_att, eng.ATTN_SCALE, "", true, p_mask);
+      o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, dlen, mrl::MiniCPM5Engine::Q_DIM});
+      x = mx::add(x, LW.w_o.forward(o));
+      mx::array h2 = mx::fast::rms_norm(x, LW.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
+      x = mx::add(x, LW.w_down.forward(eng.fused_swiglu(LW.w_gate_up.forward(h2))));
+    }
+    mx::array hl = mx::fast::rms_norm(mx::slice(x, {0, dlen - 1, 0}, {1, dlen, mrl::MiniCPM5Engine::D_MODEL}), eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS);
+    mx::array lg0 = mx::squeeze(eng.lm_head.forward(hl), 1);
+    auto sample1 = [&](const mx::array& lg) -> mx::array {
+      if (temp <= 1e-5f) return mx::astype(mx::argmax(lg, -1), mx::int32);
+      return mx::astype(mx::random::categorical(mx::multiply(mx::astype(lg, mx::float32), mx::array(1.0f / temp))), mx::int32);
+    };
+    mx::array cur_tok = sample1(lg0);
+    mx::eval(cur_tok);
+    mx::eval(kc);
+    mx::eval(vc);
+
+    std::vector<int> out;
+    int t0_id = cur_tok.item<int>();
+    if (t0_id == EOS1 || t0_id == EOS2) return out;
+    out.push_back(t0_id);
+
+    constexpr int SYNC_EVERY = 16;
+    std::vector<mx::array> pending;
+    pending.reserve(SYNC_EVERY);
+    for (int step = 1; step < max_new; ++step) {
+      int pos = P + step - 1;
+      int next_pos = pos + 1;
+      mx::array dec_rope = mx::array({pos}, mx::int32);
+      mx::array xd = mx::reshape(mx::take(eng.embed_w, cur_tok, 0), {1, 1, mrl::MiniCPM5Engine::D_MODEL});
+      mx::array hd = mx::fast::rms_norm(xd, eng.layers[0].in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        const auto& LW = eng.layers[i];
+        mx::array qkv = LW.w_qkv.forward(hd);
+        auto qkv_outs = eng.qkv_rope_kernel(
+            {qkv, dec_rope},
+            {{1, mrl::MiniCPM5Engine::N_HEADS, 1, mrl::MiniCPM5Engine::HEAD_DIM},
+             {1, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM},
+             {1, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM}},
+            {qkv.dtype(), qkv.dtype(), qkv.dtype()},
+            {20 * 64, 1, 1}, {256, 1, 1}, {{"T", qkv.dtype()}}, std::nullopt, false, {});
+        kc[i] = mx::slice_update(kc[i], qkv_outs[1], {0, 0, pos, 0}, {1, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+        vc[i] = mx::slice_update(vc[i], qkv_outs[2], {0, 0, pos, 0}, {1, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+        mx::array o = eng.sdpa_compat(
+            qkv_outs[0],
+            mx::slice(kc[i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
+            mx::slice(vc[i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
+            eng.ATTN_SCALE, "", true, std::nullopt);
+        mx::array attn_out = LW.w_o.forward(mx::reshape(o, {1, 1, mrl::MiniCPM5Engine::Q_DIM}));
+        auto [x1, h_mlp] = eng.fused_res_rmsnorm(xd, attn_out, LW.post_norm);
+        xd = x1;
+        mx::array mlp_out = LW.w_down.forward(eng.fused_swiglu(LW.w_gate_up.forward(h_mlp)));
+        const mx::array& nw = (i + 1 < mrl::MiniCPM5Engine::N_LAYERS) ? eng.layers[i + 1].in_norm : eng.final_norm;
+        auto [x2, h_next] = eng.fused_res_rmsnorm(xd, mlp_out, nw);
+        xd = x2;
+        hd = h_next;
+      }
+      cur_tok = sample1(mx::squeeze(eng.lm_head.forward(hd), 1));
+      pending.push_back(cur_tok);
+      if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < SYNC_EVERY) mx::async_eval(cur_tok);
+      if (static_cast<int>(pending.size()) >= SYNC_EVERY || step == max_new - 1) {
+        mx::eval(pending);
+        bool stopped = false;
+        for (const auto& pt : pending) {
+          int tid = pt.item<int>();
+          if (tid == EOS1 || tid == EOS2) { stopped = true; break; }
+          out.push_back(tid);
+        }
+        pending.clear();
+        if (stopped) break;
+      }
+    }
+    return out;
+  }
+
   // Hot-merge current LoRA deltas into inference W_o weights (<1 ms in BF16, ~10 ms in Q4)!
   void sync_lora_to_inference() {
+    lora_ver_counter++;
     std::vector<mx::array> to_eval;
     to_eval.reserve(active_layers * (eng.is_q4 ? 4 : 1));
     for (int i = 0; i < active_layers; ++i) {
@@ -362,8 +549,68 @@ struct RLWorker {
     pool.outs.clear();
   }
 
+  // Pack every active slot's valid KV columns left to [0 .. valid_len_s) -> constant GPU memory for 7x24 infinite RaaS!
+  void compact_pool_left() {
+    if (!pool.active) return;
+    mx::array vm_u8 = mx::astype(mx::reshape(pool.vm, {pool.max_slots, pool.max_len}), mx::uint8);
+    mx::eval(vm_u8);
+    const uint8_t* ptr = vm_u8.data<uint8_t>();
+
+    std::vector<std::vector<int>> vcols(pool.max_slots);
+    int max_v = 0;
+    for (int s = 0; s < pool.max_slots; ++s) {
+      if (pool.wptr[s] == 0) continue;
+      for (int c = 0; c < pool.max_len; ++c) {
+        if (ptr[s * pool.max_len + c]) vcols[s].push_back(c);
+      }
+      max_v = std::max(max_v, static_cast<int>(vcols[s].size()));
+    }
+    if (max_v == 0) {
+      pool.vm = mx::zeros({pool.max_slots, 1, 1, pool.max_len}, mx::bool_);
+      std::fill(pool.wptr.begin(), pool.wptr.end(), 0);
+      mx::eval(pool.vm);
+      return;
+    }
+
+    std::vector<uint8_t> new_vm(pool.max_slots * pool.max_len, 0);
+    std::vector<mx::array> new_k, new_v;
+    new_k.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+    new_v.reserve(mrl::MiniCPM5Engine::N_LAYERS);
+    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+      new_k.push_back(mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, pool.max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+      new_v.push_back(mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, pool.max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+    }
+
+    for (int s = 0; s < pool.max_slots; ++s) {
+      int nv = static_cast<int>(vcols[s].size());
+      pool.wptr[s] = nv;
+      if (nv == 0) continue;
+      for (int c = 0; c < nv; ++c) new_vm[s * pool.max_len + c] = 1;
+      mx::array c_idx = mx::array(vcols[s].data(), {nv}, mx::int32);
+      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        mx::array ks = mx::take(mx::slice(pool.k[i], {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, pool.max_len, mrl::MiniCPM5Engine::HEAD_DIM}), c_idx, 2);
+        mx::array vs = mx::take(mx::slice(pool.v[i], {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, pool.max_len, mrl::MiniCPM5Engine::HEAD_DIM}), c_idx, 2);
+        new_k[i] = mx::slice_update(new_k[i], ks, {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, nv, mrl::MiniCPM5Engine::HEAD_DIM});
+        new_v[i] = mx::slice_update(new_v[i], vs, {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, nv, mrl::MiniCPM5Engine::HEAD_DIM});
+      }
+    }
+    pool.k = std::move(new_k);
+    pool.v = std::move(new_v);
+    pool.vm = mx::astype(mx::reshape(mx::array(new_vm.data(), {pool.max_slots, pool.max_len}, mx::uint8), {pool.max_slots, 1, 1, pool.max_len}), mx::bool_);
+    mx::eval(pool.vm);
+    mx::eval(pool.k);
+    mx::eval(pool.v);
+  }
+
   void pool_ensure_cap(int needed) {
     if (needed <= pool.max_len) return;
+    // First try zero-allocation left-compaction when pool is already >= 1024 cols!
+    if (pool.max_len >= 1024) {
+      compact_pool_left();
+      int max_w = 0;
+      for (int s = 0; s < pool.max_slots; ++s) max_w = std::max(max_w, pool.wptr[s]);
+      if (max_w + 192 <= pool.max_len) return;
+    }
     int extra = (needed + 384) - pool.max_len;
     pool.vm = mx::concatenate({pool.vm, mx::zeros({pool.max_slots, 1, 1, extra}, mx::bool_)}, 3);
     for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
@@ -444,6 +691,10 @@ struct RLWorker {
       }
       if (max_d == 0) return;
       pool_ensure_cap(hist + max_d + 64);
+      if (!is_new) {
+        hist = 0;
+        for (int k = 0; k < ng; ++k) hist = std::max(hist, pool.wptr[gslots[k]]);
+      }
 
       // Fast Tree-Prefix Fork for brand-new Turn-1 batches with shared prompts (e.g. K=4)!
       bool did_tree = false;
@@ -645,6 +896,21 @@ struct RLWorker {
     if (n_act == 0) return {0.0, 0};
 
     pool_ensure_cap(col_base + n_steps + 16);
+    // Recompute col_base in case compact_pool_left() shifted valid columns back to 0!
+    col_base = 0;
+    for (int s : act) col_base = std::max(col_base, pool.wptr[s]);
+    if (col_base + n_steps + 4 > pool.max_len) {
+      int extra = (col_base + n_steps + 256) - pool.max_len;
+      pool.vm = mx::concatenate({pool.vm, mx::zeros({pool.max_slots, 1, 1, extra}, mx::bool_)}, 3);
+      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        pool.k[i] = mx::concatenate({pool.k[i], mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+        pool.v[i] = mx::concatenate({pool.v[i], mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+      }
+      pool.max_len += extra;
+      mx::eval(pool.vm);
+      mx::eval(pool.k);
+      mx::eval(pool.v);
+    }
     bool full_pool = (n_act == pool.max_slots);
     mx::array act_idx = mx::array(act.data(), {n_act}, mx::int32);
 
@@ -688,8 +954,120 @@ struct RLWorker {
 
     int steps_run = 0;
     int rope_off_step = 0;
-    for (int st = 0; st < n_steps; ++st) {
+    constexpr int SPEC_K = 4;
+    mx::array spec_q_i = mx::reshape(mx::arange(0, SPEC_K, mx::int32), {1, 1, SPEC_K, 1});
+    mx::array spec_k_i = mx::reshape(mx::arange(0, SPEC_K, mx::int32), {1, 1, 1, SPEC_K});
+    mx::array spec_causal = mx::less_equal(spec_k_i, spec_q_i);
+
+    for (int st = 0; st < n_steps; ) {
       if (std::all_of(done_local.begin(), done_local.end(), [](bool d) { return d; })) break;
+
+      // Majority-Hit K=4 N-Gram Speculative Decoding inside continuous SlotPool when n_act <= 8!
+      bool use_spec = false;
+      std::vector<int> block_ids, sp_rope;
+      if (n_act <= 8 && pending.empty() && (st + SPEC_K) <= n_steps) {
+        block_ids.assign(n_act * SPEC_K, PAD_ID);
+        sp_rope.assign(n_act, 0);
+        int hit_cnt = 0;
+        for (int b = 0; b < n_act; ++b) {
+          int s = act[b];
+          int ct = pool.cur_tok[s];
+          auto [hit, d3] = draft_3(pool.outs[s], ct);
+          if (hit) hit_cnt++;
+          block_ids[b * SPEC_K + 0] = ct;
+          block_ids[b * SPEC_K + 1] = d3[0];
+          block_ids[b * SPEC_K + 2] = d3[1];
+          block_ids[b * SPEC_K + 3] = d3[2];
+          sp_rope[b] = pool.rope[s];
+        }
+        if (hit_cnt * 2 >= n_act) use_spec = true;
+      }
+
+      if (use_spec) {
+        int pos = col_base + st;
+        int next_pos = pos + SPEC_K;
+        steps_run = st + SPEC_K;
+        mx::array inp_blk = mx::array(block_ids.data(), {n_act, SPEC_K}, mx::int32);
+        mx::array spec_rope_off = mx::array(sp_rope.data(), {n_act}, mx::int32);
+        mx::array hist_vm = mx::broadcast_to(mx::slice(wvm, {0, 0, 0, 0}, {n_act, 1, 1, pos}), {n_act, 1, SPEC_K, pos});
+        mx::array blk_vm = mx::broadcast_to(spec_causal, {n_act, 1, SPEC_K, SPEC_K});
+        std::optional<mx::array> sp_mask = mx::concatenate({hist_vm, blk_vm}, 3);
+        mx::array xd = mx::take(eng.embed_w, inp_blk, 0);
+        mx::array hd = mx::fast::rms_norm(xd, eng.layers[0].in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          const auto& L = eng.layers[i];
+          mx::array qkv = L.w_qkv.forward(hd);
+          mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {n_act, SPEC_K, mrl::MiniCPM5Engine::Q_DIM}), {n_act, SPEC_K, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {n_act, SPEC_K, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {n_act, SPEC_K, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {n_act, SPEC_K, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {n_act, SPEC_K, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+          q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, spec_rope_off);
+          k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, spec_rope_off);
+          wk[i] = mx::slice_update(wk[i], k, {0, 0, pos, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+          wv[i] = mx::slice_update(wv[i], v, {0, 0, pos, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array o = eng.sdpa_compat(
+              q,
+              mx::slice(wk[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
+              mx::slice(wv[i], {0, 0, 0, 0}, {n_act, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
+              eng.ATTN_SCALE, "", true, sp_mask);
+          mx::array attn_out = L.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {n_act, SPEC_K, mrl::MiniCPM5Engine::Q_DIM}));
+          auto [x1, h_mlp] = eng.fused_res_rmsnorm(xd, attn_out, L.post_norm);
+          xd = x1;
+          mx::array mlp_out = L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h_mlp)));
+          const mx::array& nw = (i + 1 < mrl::MiniCPM5Engine::N_LAYERS) ? eng.layers[i + 1].in_norm : eng.final_norm;
+          auto [x2, h_next] = eng.fused_res_rmsnorm(xd, mlp_out, nw);
+          xd = x2;
+          hd = h_next;
+        }
+        mx::array lg_blk = eng.lm_head.forward(hd);
+        mx::array pred_blk = all_greedy
+            ? mx::astype(mx::argmax(lg_blk, -1), mx::int32)
+            : mx::where(
+                mx::reshape(mx::greater(inv_arr, mx::array(0.0f)), {n_act, 1}),
+                mx::astype(mx::random::categorical(mx::multiply(mx::astype(lg_blk, mx::float32), mx::reshape(inv_arr, {n_act, 1, 1}))), mx::int32),
+                mx::astype(mx::argmax(lg_blk, -1), mx::int32));
+        mx::eval(pred_blk);
+        const int* pptr = pred_blk.data<int>();
+        std::vector<uint8_t> bvu(n_act * SPEC_K, 0);
+        std::vector<int> next_tv(n_act, PAD_ID);
+        for (int b = 0; b < n_act; ++b) {
+          int s = act[b];
+          if (done_local[b]) { next_tv[b] = pool.cur_tok[s]; continue; }
+          for (int j = 0; j < SPEC_K; ++j) {
+            bvu[b * SPEC_K + j] = 1;
+            dec_valid[b * n_steps + st + j] = 1;
+            pool.fed[s]++;
+            pool.rope[s]++;
+            int pt = pptr[b * SPEC_K + j];
+            if (pt == EOS1 || pt == EOS2) {
+              done_local[b] = true;
+              pool.decoding[s] = false;
+              break;
+            }
+            pool.outs[s].push_back(pt);
+            pool.cur_tok[s] = pt;
+            bool no_fence = !stop_fence_ids.empty() && pool.fence[s] == 0 && pool.outs[s].size() >= 64;
+            if ((is_fence_tok(pt) && ++pool.fence[s] >= 2) || no_fence || is_repeat_loop(pool.outs[s]) || static_cast<int>(pool.outs[s].size()) >= pool.max_new[s]) {
+              done_local[b] = true;
+              pool.decoding[s] = false;
+              break;
+            }
+            if (j + 1 < SPEC_K && pt != block_ids[b * SPEC_K + j + 1]) break;
+          }
+          next_tv[b] = pool.cur_tok[s];
+          if (done_local[b]) {
+            index_ngrams(pool.outs[s]);
+            std::cout << "SLOT_DONE " << s << ' ' << pool.fed[s];
+            for (int tid : pool.outs[s]) std::cout << ' ' << tid;
+            std::cout << "\n" << std::flush;
+          }
+        }
+        mx::array bv_arr = mx::astype(mx::reshape(mx::array(bvu.data(), {n_act, SPEC_K}, mx::uint8), {n_act, 1, 1, SPEC_K}), mx::bool_);
+        wvm = mx::slice_update(wvm, bv_arr, {0, 0, 0, pos}, {n_act, 1, 1, next_pos});
+        cur_tok = mx::array(next_tv.data(), {n_act}, mx::int32);
+        st += SPEC_K;
+        continue;
+      }
+
       int pos = col_base + st;
       int next_pos = pos + 1;
       steps_run = st + 1;
@@ -777,6 +1155,7 @@ struct RLWorker {
         pending_step.clear();
         rope_off_step = 0;
       }
+      st++;
     }
 
     // Commit [col_base .. col_base + steps_run) back into pool.k, pool.v, pool.vm
@@ -2382,6 +2761,7 @@ int main(int argc, char** argv) {
   int q_bits = 4;
   int q_group = 128;
   int dense_min = 64;
+  int listen_port = 0;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--bf16") { quantize_q = false; true_hybrid = false; }
@@ -2392,15 +2772,33 @@ int main(int argc, char** argv) {
     else if (a == "--true-hybrid-q3") { quantize_q = true; true_hybrid = true; q_bits = 3; q_group = 128; dense_min = 20; }
     else if (a == "--dense-min" && i + 1 < argc) { dense_min = std::stoi(argv[++i]); }
     else if (a == "--medusa" && i + 1 < argc) { medusa_path = argv[++i]; }
+    else if (a == "--listen" && i + 1 < argc) { listen_port = std::stoi(argv[++i]); }
     else { model_path = a; }
   }
 
   RLWorker worker(model_path, quantize_q, q_bits, q_group, dense_min, true_hybrid);
   if (!medusa_path.empty()) worker.load_medusa(medusa_path);
-  std::cout << "READY\n" << std::flush;
 
-  std::string cmd;
-  while (std::cin >> cmd) {
+  int srv_fd = -1;
+  if (listen_port > 0) {
+    srv_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(static_cast<uint16_t>(listen_port));
+    if (bind(srv_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      throw std::runtime_error("metal_rl_worker --listen bind() failed");
+    }
+    listen(srv_fd, 8);
+    std::cerr << "[metal_rl_worker] TCP listening on :" << listen_port << "\n";
+  }
+
+  auto serve_session = [&]() {
+    std::cout << "READY\n" << std::flush;
+    std::string cmd;
+    while (std::cin >> cmd) {
     if (cmd == "GEN" || cmd == "GEN_CACHED") {
       std::string cache_key;
       if (cmd == "GEN_CACHED") std::cin >> cache_key;
@@ -2422,6 +2820,26 @@ int main(int argc, char** argv) {
         std::cout << "\n";
       }
       std::cout << std::flush;
+    } else if (cmd == "PREFIX_WARM") {
+      std::string dummy;
+      std::getline(std::cin, dummy);
+      auto ids = read_int_line();
+      double ms = worker.prefix_warm(ids);
+      std::cout << "OK " << std::fixed << std::setprecision(2) << ms << "\n" << std::flush;
+    } else if (cmd == "GEN_PREFIX") {
+      int max_new = 256;
+      float temp = 0.0f;
+      std::cin >> max_new >> temp;
+      std::string dummy;
+      std::getline(std::cin, dummy);
+      auto prompt = read_int_line();
+      auto out = worker.generate_with_prefix(prompt, max_new, temp);
+      std::cout << "OUT 1\n";
+      for (size_t j = 0; j < out.size(); ++j) {
+        if (j) std::cout << ' ';
+        std::cout << out[j];
+      }
+      std::cout << "\n" << std::flush;
     } else if (cmd == "SESS_INIT") {
       int B, max_len;
       std::cin >> B >> max_len;
@@ -2519,6 +2937,44 @@ int main(int argc, char** argv) {
       std::cin >> p >> ws >> wo;
       worker.avg_lora(p, ws, wo);
       std::cout << "OK\n" << std::flush;
+    } else if (cmd == "GET_LORA_BIN") {
+      const std::string tmp = "/tmp/.mrl_bin_send.safetensors";
+      worker.save_lora(tmp);
+      std::ifstream ifs(tmp, std::ios::binary | std::ios::ate);
+      size_t sz = static_cast<size_t>(ifs.tellg());
+      ifs.seekg(0, std::ios::beg);
+      std::string buf(sz, '\0');
+      ifs.read(buf.data(), static_cast<std::streamsize>(sz));
+      std::cout << "LORA_BIN " << sz << "\n";
+      std::cout.write(buf.data(), static_cast<std::streamsize>(sz));
+      std::cout << std::flush;
+    } else if (cmd == "PUT_LORA_BIN") {
+      size_t sz = 0;
+      std::cin >> sz;
+      std::string dummy;
+      std::getline(std::cin, dummy);
+      std::string buf(sz, '\0');
+      std::cin.read(buf.data(), static_cast<std::streamsize>(sz));
+      const std::string tmp = "/tmp/.mrl_bin_recv.safetensors";
+      std::ofstream ofs(tmp, std::ios::binary);
+      ofs.write(buf.data(), static_cast<std::streamsize>(sz));
+      ofs.close();
+      worker.load_lora(tmp);
+      std::cout << "OK\n" << std::flush;
+    } else if (cmd == "AVG_LORA_BIN") {
+      float ws = 0.5f, wo = 0.5f;
+      size_t sz = 0;
+      std::cin >> ws >> wo >> sz;
+      std::string dummy;
+      std::getline(std::cin, dummy);
+      std::string buf(sz, '\0');
+      std::cin.read(buf.data(), static_cast<std::streamsize>(sz));
+      const std::string tmp = "/tmp/.mrl_bin_avg.safetensors";
+      std::ofstream ofs(tmp, std::ios::binary);
+      ofs.write(buf.data(), static_cast<std::streamsize>(sz));
+      ofs.close();
+      worker.avg_lora(tmp, ws, wo);
+      std::cout << "OK\n" << std::flush;
     } else if (cmd == "ORPO") {
       float lr, beta;
       int cp, rp;
@@ -2557,6 +3013,27 @@ int main(int argc, char** argv) {
     } else if (cmd == "QUIT") {
       break;
     }
+    }
+  };
+
+  if (srv_fd >= 0) {
+    int saved_in = dup(STDIN_FILENO);
+    int saved_out = dup(STDOUT_FILENO);
+    while (true) {
+      int cfd = accept(srv_fd, nullptr, nullptr);
+      if (cfd < 0) continue;
+      dup2(cfd, STDIN_FILENO);
+      dup2(cfd, STDOUT_FILENO);
+      close(cfd);
+      std::cin.clear();
+      std::cout.clear();
+      serve_session();
+      dup2(saved_in, STDIN_FILENO);
+      dup2(saved_out, STDOUT_FILENO);
+    }
+    close(srv_fd);
+  } else {
+    serve_session();
   }
   return 0;
 }

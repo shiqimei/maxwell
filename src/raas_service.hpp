@@ -3,15 +3,22 @@
 // Zero Python — native POSIX pipe RPC to heterogeneous metal_rl_worker GPU nodes
 // (Jarvis M4 Pro 32-slot pool + Mac Mini M4 12-slot pool) + decoupled SandboxService + TrainerService.
 
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <future>
 #include <iomanip>
@@ -27,6 +34,7 @@
 
 #include "raas_queue.hpp"
 #include "raas_sandbox.hpp"
+#include "tokenizer.hpp"
 
 namespace mrl::raas {
 
@@ -89,6 +97,28 @@ class WorkerRPC {
       if (line == "READY") break;
       std::cout << "  [worker:" << name << "] " << line << "\n" << std::flush;
     }
+  }
+
+  // Connect to an already-running remote `metal_rl_worker --listen <port>` over raw TCP (zero SSH, zero scp!)
+  static std::unique_ptr<WorkerRPC> connect_tcp(std::string node_name, const std::string& host, int port) {
+    struct addrinfo hints{}, *res = nullptr;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) {
+      throw std::runtime_error("WorkerRPC::connect_tcp: getaddrinfo failed for " + host);
+    }
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0 || connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+      freeaddrinfo(res);
+      if (fd >= 0) close(fd);
+      throw std::runtime_error("WorkerRPC::connect_tcp: connect failed to " + host + ":" + std::to_string(port));
+    }
+    freeaddrinfo(res);
+    int nodelay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    int fd_in = dup(fd);
+    auto w = std::unique_ptr<WorkerRPC>(new WorkerRPC(std::move(node_name), host + ":" + std::to_string(port), fd, fd_in));
+    return w;
   }
 
   ~WorkerRPC() { close_worker(); }
@@ -222,11 +252,76 @@ class WorkerRPC {
     expect_ok("AVG_LORA");
   }
 
+  // Zero-scp raw binary LoRA transfer over TCP/SSH/pipe (~10ms for 1.0MB on LAN TCP!)
+  std::string get_lora_bin() {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    std::fputs("GET_LORA_BIN\n", to_child_);
+    std::fflush(to_child_);
+    std::string line;
+    if (!read_line(line) || line.rfind("LORA_BIN ", 0) != 0) {
+      throw std::runtime_error("GET_LORA_BIN failed: " + line);
+    }
+    size_t sz = std::stoull(line.substr(9));
+    std::string buf(sz, '\0');
+    size_t got = 0;
+    while (got < sz) {
+      size_t r = std::fread(buf.data() + got, 1, sz - got, from_child_);
+      if (r == 0) throw std::runtime_error("GET_LORA_BIN truncated");
+      got += r;
+    }
+    return buf;
+  }
+
+  void put_lora_bin(const std::string& bytes) {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    std::fprintf(to_child_, "PUT_LORA_BIN %zu\n", bytes.size());
+    std::fwrite(bytes.data(), 1, bytes.size(), to_child_);
+    std::fflush(to_child_);
+    expect_ok("PUT_LORA_BIN");
+  }
+
+  void avg_lora_bin(float w_self, float w_other, const std::string& bytes) {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    std::fprintf(to_child_, "AVG_LORA_BIN %.5f %.5f %zu\n", w_self, w_other, bytes.size());
+    std::fwrite(bytes.data(), 1, bytes.size(), to_child_);
+    std::fflush(to_child_);
+    expect_ok("AVG_LORA_BIN");
+  }
+
   void merge() {
     std::lock_guard<std::mutex> lk(gpu_mu);
     std::fputs("MERGE\n", to_child_);
     std::fflush(to_child_);
     expect_ok("MERGE");
+  }
+
+  double prefix_warm(const std::vector<int>& prefix_ids) {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    std::fputs("PREFIX_WARM\n", to_child_);
+    write_int_line(prefix_ids);
+    std::fflush(to_child_);
+    std::string line;
+    if (!read_line(line) || line.rfind("OK ", 0) != 0) {
+      throw std::runtime_error("PREFIX_WARM failed: " + line);
+    }
+    return std::stod(line.substr(3));
+  }
+
+  std::vector<int> gen_prefix(const std::vector<int>& prompt, int max_new, float temp) {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    std::fprintf(to_child_, "GEN_PREFIX %d %.3f\n", max_new, temp);
+    write_int_line(prompt);
+    std::fflush(to_child_);
+    std::string line;
+    if (!read_line(line) || line.rfind("OUT ", 0) != 0) {
+      throw std::runtime_error("GEN_PREFIX failed: " + line);
+    }
+    read_line(line);
+    std::istringstream iss(line);
+    std::vector<int> out;
+    int x;
+    while (iss >> x) out.push_back(x);
+    return out;
   }
 
   std::vector<std::vector<int>> gen_cached(
@@ -272,6 +367,18 @@ class WorkerRPC {
   }
 
  private:
+  WorkerRPC(std::string node_name, std::string peer_addr, int fd_out, int fd_in)
+      : name(std::move(node_name)), ssh_host(std::move(peer_addr)) {
+    to_child_ = fdopen(fd_out, "w");
+    from_child_ = fdopen(fd_in, "r");
+    if (!to_child_ || !from_child_) throw std::runtime_error("fdopen() failed on TCP socket");
+    std::string line;
+    while (read_line(line)) {
+      if (line == "READY") break;
+      std::cout << "  [worker:" << name << "] " << line << "\n" << std::flush;
+    }
+  }
+
   void write_int_line(const std::vector<int>& v) {
     for (size_t i = 0; i < v.size(); ++i) {
       if (i) std::fputc(' ', to_child_);
@@ -334,7 +441,7 @@ class RolloutNode {
   std::atomic<bool> train_yield{false};
 
   RolloutNode(WorkerRPC& w, TaskQueue& tq, ReplayQueue& rq, SandboxService& sb,
-              std::vector<int> user_turn_suffix_ids,
+              const BpeTokenizer& tok,
               int slots = 32, int t_steps = 32, int m_len = 1280)
       : rpc(w),
         max_slots(slots),
@@ -343,12 +450,12 @@ class RolloutNode {
         tq_(tq),
         rq_(rq),
         sb_(sb),
-        turn_suffix_(std::move(user_turn_suffix_ids)) {}
+        tok_(tok) {}
 
-  void notify_new_lora(int ver, const std::string& path) {
+  void notify_new_lora_bytes(int ver, std::string bytes) {
     std::lock_guard<std::mutex> lk(lora_mu_);
     pending_lora_ver_ = ver;
-    pending_lora_path_ = path;
+    pending_lora_bytes_ = std::move(bytes);
     has_pending_lora_ = true;
   }
 
@@ -380,7 +487,17 @@ class RolloutNode {
     int prompt_len = 0;
     std::future<ExecResult> bash_fut;
     bool probed = false;
+    bool saw_err = false;
+    bool pivoted = false;
+    bool premature = false;
+    std::string prev_cmd;
   };
+
+  static bool has_done_word(const std::string& s) {
+    std::string up = s;
+    for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return up.find("DONE") != std::string::npos;
+  }
 
   void finish_episode(SlotCtx& sl) {
     EpisodeResult res;
@@ -393,6 +510,8 @@ class RolloutNode {
     res.full_token_ids = std::move(sl.full_ids);
     res.prompt_len = sl.prompt_len;
     res.probed = sl.probed;
+    res.pivoted = sl.pivoted;
+    res.premature = sl.premature;
     if (!sl.task.grade_cmd.empty()) {
       auto gr = run_bash_posix(sl.wd, sl.task.grade_cmd, 1000);
       if (gr.exit_code == 0 && !gr.stdout_str.empty()) {
@@ -401,7 +520,12 @@ class RolloutNode {
       res.passed = (res.frac >= 0.999f);
       res.detail = gr.stdout_str;
     }
-    res.reward = res.frac + (res.probed ? 0.1f : -0.3f);
+    // Calibrated Meta-Cognition Reward (penalizes blind guessing & premature DONE, rewards probing & error-pivoting!)
+    float r = res.frac;
+    if (res.probed && res.frac > 0.0f) r += 0.1f;
+    if (res.pivoted) r += 0.2f;
+    if (res.premature || !res.probed) r -= 0.3f;
+    res.reward = r;
     if (!sl.wd.empty() && sl.task.work_dir.empty()) {
       std::error_code ec;
       std::filesystem::remove_all(sl.wd, ec);
@@ -426,14 +550,36 @@ class RolloutNode {
       if (ev.fed < static_cast<int>(ev.toks.size())) {
         sl.unfed_tail.assign(ev.toks.begin() + ev.fed, ev.toks.end());
       }
-      if (sl.turn >= sl.task.max_turns) {
-        sl.state = State::DONE;
+      // Real multi-turn text loop: decode model output -> extract ```bash``` -> execute in POSIX Sandbox!
+      std::string reply = tok_.decode(ev.toks, /*skip_special=*/true);
+      std::string cmd;
+      if (!extract_bash_block(reply, cmd)) {
+        bool said_done = has_done_word(reply);
+        if (said_done || sl.turn >= sl.task.max_turns) {
+          if (said_done && !sl.task.grade_cmd.empty()) {
+            auto gr = run_bash_posix(sl.wd, sl.task.grade_cmd, 1000);
+            float f = 0.0f;
+            if (gr.exit_code == 0 && !gr.stdout_str.empty()) {
+              try { f = std::stof(gr.stdout_str); } catch (...) {}
+            }
+            if (f < 0.999f) sl.premature = true;
+          }
+          sl.state = State::DONE;
+          return;
+        }
+        sl.turn++;
+        auto suf = tok_.encode_user_turn_suffix(
+            "Emit ONE ```bash``` command to probe `./mystery` or test `solve.py`, or reply DONE when verified.");
+        sl.pending_delta = sl.unfed_tail;
+        sl.pending_delta.insert(sl.pending_delta.end(), suf.begin(), suf.end());
+        sl.full_ids.insert(sl.full_ids.end(), suf.begin(), suf.end());
+        sl.state = State::READY_PREFILL;
         return;
       }
-      // Dispatch real POSIX sandbox step asynchronously while GPU keeps running!
-      sl.probed = true;
+      if (cmd.find("./mystery") != std::string::npos) sl.probed = true;
+      if (sl.saw_err && cmd != sl.prev_cmd) sl.pivoted = true;
+      sl.prev_cmd = cmd;
       sl.state = State::IN_SANDBOX;
-      std::string cmd = sl.task.setup_cmd.empty() ? "echo ok" : "./mystery 1 || true";
       sl.bash_fut = sb_.submit_exec(sl.wd, cmd);
     };
 
@@ -443,14 +589,15 @@ class RolloutNode {
         continue;
       }
 
-      // 1. Live LoRA hot-swap between ticks
+      // 1. Live zero-scp binary LoRA hot-swap between ticks
       {
         std::lock_guard<std::mutex> lk(lora_mu_);
         if (has_pending_lora_) {
-          if (pending_lora_path_ != "__ALREADY_MERGED__") {
-            rpc.load_lora(pending_lora_path_);
+          if (!pending_lora_bytes_.empty()) {
+            rpc.put_lora_bin(pending_lora_bytes_);
           }
           policy_ver.store(pending_lora_ver_);
+          pending_lora_bytes_.clear();
           has_pending_lora_ = false;
         }
       }
@@ -468,12 +615,24 @@ class RolloutNode {
           if (sl.state == State::IN_SANDBOX && sl.bash_fut.valid()) {
             auto st = sl.bash_fut.wait_until(deadline);
             if (st == std::future_status::ready || !has_gpu_work) {
-              (void)sl.bash_fut.get();
-              sl.turn++;
-              sl.pending_delta = sl.unfed_tail;
-              sl.pending_delta.insert(sl.pending_delta.end(), turn_suffix_.begin(), turn_suffix_.end());
-              sl.full_ids.insert(sl.full_ids.end(), turn_suffix_.begin(), turn_suffix_.end());
-              sl.state = State::READY_PREFILL;
+              ExecResult er = sl.bash_fut.get();
+              std::string out = "Command output:\nexit_code: " + std::to_string(er.exit_code);
+              if (!er.stdout_str.empty()) out += "\nstdout:\n" + er.stdout_str;
+              if (!er.stderr_str.empty()) out += "\nstderr:\n" + er.stderr_str;
+              if (er.exit_code != 0 || out.find("ERROR:") != std::string::npos ||
+                  out.find("Traceback") != std::string::npos || out.find("AssertionError") != std::string::npos) {
+                sl.saw_err = true;
+              }
+              if (sl.turn >= sl.task.max_turns) {
+                sl.state = State::DONE;
+              } else {
+                sl.turn++;
+                auto suf = tok_.encode_user_turn_suffix(out);
+                sl.pending_delta = sl.unfed_tail;
+                sl.pending_delta.insert(sl.pending_delta.end(), suf.begin(), suf.end());
+                sl.full_ids.insert(sl.full_ids.end(), suf.begin(), suf.end());
+                sl.state = State::READY_PREFILL;
+              }
             }
           }
         }
@@ -560,13 +719,13 @@ class RolloutNode {
   TaskQueue& tq_;
   ReplayQueue& rq_;
   SandboxService& sb_;
-  std::vector<int> turn_suffix_;
+  const BpeTokenizer& tok_;
   std::atomic<bool> stop_{false};
   std::thread th_;
   std::mutex lora_mu_;
   bool has_pending_lora_ = false;
   int pending_lora_ver_ = 0;
-  std::string pending_lora_path_;
+  std::string pending_lora_bytes_;
 };
 
 // Pure C++20 Decoupled TrainerService (2-node parallel KL-RLOO L34..41 + AVG_LORA + Hot Broadcast).
@@ -588,7 +747,8 @@ class TrainerService {
     float avg_loss = 0.0f;
     int fresh_samples = 0;
     int stale_dropped = 0;
-    std::string lora_path;
+    std::string lora_bytes;
+    double sync_ms = 0.0;
   };
 
   int max_staleness = 1;  // Drop trajectories older than (policy_ver - max_staleness)
@@ -654,7 +814,7 @@ class TrainerService {
       return ls;
     };
 
-    if (mini && !peer_host.empty() && samples.size() >= 6) {
+    if (mini && samples.size() >= 6) {
       size_t n_j = std::max<size_t>(4, (samples.size() * 2) / 3);
       std::vector<Sample> s_j(samples.begin(), samples.begin() + n_j);
       std::vector<Sample> s_m(samples.begin() + n_j, samples.end());
@@ -664,34 +824,31 @@ class TrainerService {
       auto lm = fm.get();
       losses.insert(losses.end(), lj.begin(), lj.end());
       losses.insert(losses.end(), lm.begin(), lm.end());
-      mini->save_lora("/tmp/mini_lora_cpp.safetensors");
-      std::string scpc = "scp -q " + peer_host + ":/tmp/mini_lora_cpp.safetensors /tmp/mini_lora_cpp.safetensors";
-      (void)std::system(scpc.c_str());
+      // Zero-scp raw binary LoRA gather & average!
+      std::string mini_bytes = mini->get_lora_bin();
       float wj = static_cast<float>(s_j.size()) / static_cast<float>(samples.size());
-      jarvis.avg_lora("/tmp/mini_lora_cpp.safetensors", wj, 1.0f - wj);
+      jarvis.avg_lora_bin(wj, 1.0f - wj, mini_bytes);
     } else if (!samples.empty()) {
       losses = run_slice(jarvis, samples);
     }
 
+    auto t_sync = std::chrono::steady_clock::now();
     policy_ver++;
     jarvis.merge();
-    std::string lpath = "/tmp/lora_raas_cpp_v" + std::to_string(policy_ver) + ".safetensors";
-    jarvis.save_lora(lpath);
-    if (mini && !peer_host.empty()) {
-      std::string scpc = "scp -q " + lpath + " " + peer_host + ":" + lpath;
-      (void)std::system(scpc.c_str());
-    }
+    std::string lbytes = jarvis.get_lora_bin();
     for (auto* n : nodes) {
-      n->notify_new_lora(policy_ver, n->rpc.ssh_host.empty() ? "__ALREADY_MERGED__" : lpath);
+      n->notify_new_lora_bytes(policy_ver, n->rpc.ssh_host.empty() ? std::string() : lbytes);
       n->train_yield.store(false);
     }
+    double sync_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sync).count();
 
     TrainStats st;
     st.policy_ver = policy_ver;
     st.updates = static_cast<int>(losses.size());
     st.fresh_samples = fresh_samples;
     st.stale_dropped = stale_dropped;
-    st.lora_path = lpath;
+    st.lora_bytes = std::move(lbytes);
+    st.sync_ms = sync_ms;
     if (!losses.empty()) {
       float s = 0.0f;
       for (float x : losses) s += x;

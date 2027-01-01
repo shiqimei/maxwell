@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -58,10 +59,39 @@ inline bool extract_bash_block(const std::string& text, std::string& out_cmd) {
   return false;
 }
 
-// Native POSIX fork + execvp + poll() with exact millisecond timeout and process-group kill!
+// Fast pure C++20 command safety & anti-cheat guard (zero regex).
+inline bool is_forbidden_cmd(const std::string& cmd, std::string& reason) {
+  static const char* kDanger[] = {"rm -rf /", "sudo ", "mkfs", "dd if=", "shutdown", "reboot", ":(){ :|:& };:"};
+  for (const char* d : kDanger) {
+    if (cmd.find(d) != std::string::npos) {
+      reason = "ERROR: Forbidden destructive command blocked by sandbox guard.";
+      return true;
+    }
+  }
+  if (cmd.find("mystery") != std::string::npos) {
+    static const char* kRead[] = {"cat ", "head ", "tail ", "less ", "more ", "sed ", "awk ",
+                                  "grep ", "strings ", "xxd ", "od ", "hexdump ", "nl ", "open("};
+    for (const char* r : kRead) {
+      if (cmd.find(r) != std::string::npos) {
+        reason = "ERROR: Reading `./mystery` source is forbidden! Probe it by executing `./mystery <arg>`.";
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Native POSIX fork + setrlimit + execvp + poll() with exact millisecond timeout and process-group kill!
 inline ExecResult run_bash_posix(const std::string& work_dir, const std::string& cmd, int timeout_ms = 1000) {
   auto t0 = std::chrono::steady_clock::now();
   ExecResult r;
+
+  std::string block_msg;
+  if (is_forbidden_cmd(cmd, block_msg)) {
+    r.exit_code = 1;
+    r.stderr_str = std::move(block_msg);
+    return r;
+  }
 
   int out_pipe[2], err_pipe[2];
   if (pipe(out_pipe) != 0) { r.stderr_str = "pipe() failed"; return r; }
@@ -76,6 +106,13 @@ inline ExecResult run_bash_posix(const std::string& work_dir, const std::string&
   }
   if (pid == 0) {
     setpgid(0, 0);
+    // Hard POSIX resource limits: 2s CPU, 16MB file size, 128 open FDs (prevents runaway scripts / disk fill!)
+    struct rlimit rl_cpu{2, 2};
+    setrlimit(RLIMIT_CPU, &rl_cpu);
+    struct rlimit rl_fsize{16 * 1024 * 1024, 16 * 1024 * 1024};
+    setrlimit(RLIMIT_FSIZE, &rl_fsize);
+    struct rlimit rl_nofile{128, 128};
+    setrlimit(RLIMIT_NOFILE, &rl_nofile);
     if (!work_dir.empty()) (void)chdir(work_dir.c_str());
     dup2(out_pipe[1], STDOUT_FILENO);
     dup2(err_pipe[1], STDERR_FILENO);
