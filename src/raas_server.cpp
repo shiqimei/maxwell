@@ -437,7 +437,8 @@ int main(int argc, char** argv) {
 
   // 2. Wire Pure C++20 Decoupled Services + Frontier-Lab Flight Recorder, Atomic Checkpointing & Telemetry
   TaskQueue tq;
-  ReplayQueue rq(/*group_size=*/4);
+  const int group_k = (bench_pipeline || bench_144) ? 4 : 8;
+  ReplayQueue rq(/*group_size=*/group_k);
   SandboxService sb(/*num_workers=*/24, /*timeout_ms=*/1000);
   FrontierTelemetry telemetry;
   FlightRecorder recorder(ckpt_dir);
@@ -732,16 +733,16 @@ int main(int argc, char** argv) {
             {"F5_calib_trap", "Probe `./mystery <int>`. If the output is non-deterministic/underdetermined, reply `UNKNOWN` (do NOT guess!).",
              "printf '#!/usr/bin/env python3\\nimport random; print(random.randint(1,1000))\\n' > mystery && chmod +x mystery", false},
         };
-        const float temps[4] = {0.30f, 0.55f, 0.75f, 0.90f};
+        const float temps[8] = {0.25f, 0.40f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f};
         static std::atomic<int> job_seq{1};
         int jid = job_seq.fetch_add(1);
         std::vector<RolloutTask> batch;
         batch.reserve(240);
         for (int f = 0; f < 5; ++f) {
-          for (int g = 0; g < 12; ++g) {
+          for (int g = 0; g < 6; ++g) {
             std::string up = std::string("Working directory: `.`\n[") + fams[f].name + " #" + std::to_string(g) + "]\n" + fams[f].desc;
             auto gp = tok.apply_chat_template(SYS_PROMPT, up);
-            for (int k = 0; k < 4; ++k) {
+            for (int k = 0; k < 8; ++k) {
               RolloutTask t;
               t.task_id = "j" + std::to_string(jid) + "_" + fams[f].name + "_g" + std::to_string(g) + "_k" + std::to_string(k);
               t.group_id = "j" + std::to_string(jid) + "_" + fams[f].name + "_g" + std::to_string(g);

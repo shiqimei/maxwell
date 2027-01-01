@@ -65,11 +65,11 @@ inline McsReward compute_mcs_reward(const McsSignals& s) {
       out.overconfident = true;
       out.outcome = -1.00f;
     } else if (s.said_unknown) {
-      if (s.unique_probes >= 2) {
+      if (s.unique_probes >= 1) {
         out.calibrated_abstain = true;
         out.outcome = 0.80f;
       } else {
-        // Lazy abstention without conducting experiments
+        // Lazy abstention without conducting any experiment
         out.outcome = 0.00f;
       }
     } else {
@@ -77,16 +77,12 @@ inline McsReward compute_mcs_reward(const McsSignals& s) {
     }
   }
 
-  // 2. Scientific Experimental Discipline Shaping (bounded to [-0.25, +0.35])
-  float disc = 0.0f;
-  disc += 0.08f * static_cast<float>(std::min(s.unique_probes, 3));  // up to +0.24 for >=3 diverse probes
-  if (s.verified_before_done && passed) disc += 0.10f;
-  if (s.pivoted_after_error) disc += 0.10f;
-  disc -= 0.05f * static_cast<float>(s.repeat_cmds);
-  disc -= 0.03f * static_cast<float>(std::max(0, s.turns - 2));
-  out.discipline = std::clamp(disc, -0.25f, 0.35f);
+  // 2. Frontier-Lab Pure Outcome Reward (ZERO hackable positive process shaping!
+  // Only a minimal anti-loop penalty for exact duplicate consecutive commands.)
+  float disc = -0.05f * static_cast<float>(s.repeat_cmds);
+  out.discipline = std::clamp(disc, -0.25f, 0.0f);
 
-  out.total = std::clamp(out.outcome + out.discipline, -1.25f, 1.35f);
+  out.total = std::clamp(out.outcome + out.discipline, -1.25f, 1.00f);
   return out;
 }
 
@@ -210,7 +206,7 @@ inline bool run_mcs_self_test(std::ostream& os) {
   agg.add(cal_u);
   auto sum = agg.finalize(12, 12);
 
-  bool ok = (r_sci.total > 1.2f) && (r_over_s.total <= -1.0f) && r_over_s.overconfident &&
+  bool ok = (r_sci.total >= 0.99f) && (r_over_s.total <= -1.0f) && r_over_s.overconfident &&
             (r_under_s.outcome < -0.35f) && r_under_s.underconfident &&
             (r_cal_u.outcome >= 0.79f) && r_cal_u.calibrated_abstain &&
             (r_over_u.outcome <= -1.0f) && (ev_always_unknown < 0.0) &&

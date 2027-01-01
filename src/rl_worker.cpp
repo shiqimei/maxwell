@@ -49,8 +49,20 @@ static std::vector<int> read_int_line() {
   return out;
 }
 
+static std::vector<float> read_float_line() {
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (!line.empty()) break;
+  }
+  std::istringstream iss(line);
+  std::vector<float> out;
+  float v;
+  while (iss >> v) out.push_back(v);
+  return out;
+}
+
 struct RLWorker {
-  static constexpr int LORA_START = 34;  // Top-8 reasoning-hub layers L34..41 (1.0MB LAN LoRA, ~3.5s RLOO!)
+  static constexpr int LORA_START = 26;  // Top-16 reasoning layers L26..41, Attention W_o + MLP W_down LoRA (6.0MB BF16!)
   static constexpr int LORA_RANK = 16;
   static constexpr float LORA_SCALE = 2.0f / static_cast<float>(LORA_RANK);
   static constexpr int EOS1 = 1;
@@ -60,15 +72,16 @@ struct RLWorker {
   mrl::MiniCPM5Engine eng;
   int active_layers = mrl::MiniCPM5Engine::N_LAYERS - LORA_START;
 
-  // Trainable FP32 LoRA parameters on W_o for reasoning-hub layers L16..41
+  // Trainable FP32 LoRA parameters on BOTH Attention W_o AND MLP W_down for L26..41 (4 tensors/layer: Ao, Bo, Ad, Bd)
   std::vector<mx::array> params;
   std::vector<mx::array> adam_m;
   std::vector<mx::array> adam_v;
   std::vector<int> argnums;
   int opt_step = 0;
 
-  // Cached clean BF16 base W_o for L16..41 so we can hot-merge LoRA in <1-10 ms before batched rollouts!
+  // Cached clean BF16 base W_o & W_down for L26..41 so we can hot-merge LoRA before batched rollouts!
   std::vector<mx::array> base_wo_bf16;
+  std::vector<mx::array> base_wdown_bf16;
 
   // Optional trained Medusa-3 residual draft heads (6.3 MB BF16, 0 extra transformer layers, ~0.4 ms draft!)
   bool has_medusa = false;
@@ -196,7 +209,11 @@ struct RLWorker {
   void load_lora(const std::string& path) {
     auto [m, meta] = mx::load_safetensors(path);
     for (size_t i = 0; i < params.size(); ++i) {
-      params[i] = mx::astype(m.at("p" + std::to_string(i)), mx::float32);
+      std::string k = "p" + std::to_string(i);
+      auto it = m.find(k);
+      if (it != m.end() && it->second.shape() == params[i].shape()) {
+        params[i] = mx::astype(it->second, mx::float32);
+      }
     }
     mx::eval(params);
     sync_lora_to_inference();
@@ -205,8 +222,12 @@ struct RLWorker {
   void avg_lora(const std::string& other_path, float w_self, float w_other) {
     auto [m, meta] = mx::load_safetensors(other_path);
     for (size_t i = 0; i < params.size(); ++i) {
-      mx::array op = mx::astype(m.at("p" + std::to_string(i)), mx::float32);
-      params[i] = params[i] * w_self + op * w_other;
+      std::string k = "p" + std::to_string(i);
+      auto it = m.find(k);
+      if (it != m.end() && it->second.shape() == params[i].shape()) {
+        mx::array op = mx::astype(it->second, mx::float32);
+        params[i] = params[i] * w_self + op * w_other;
+      }
     }
     mx::eval(params);
     sync_lora_to_inference();
@@ -260,32 +281,36 @@ struct RLWorker {
     }
 
     mx::random::seed(20270171);
-    params.reserve(active_layers * 2);
-    adam_m.reserve(active_layers * 2);
-    adam_v.reserve(active_layers * 2);
+    params.reserve(active_layers * 4);
+    adam_m.reserve(active_layers * 4);
+    adam_v.reserve(active_layers * 4);
     base_wo_bf16.reserve(active_layers);
+    base_wdown_bf16.reserve(active_layers);
 
     for (int i = 0; i < active_layers; ++i) {
-      mx::array A = mx::astype(mx::random::normal({mrl::MiniCPM5Engine::D_MODEL, LORA_RANK}, mx::bfloat16) * 0.01f, mx::float32);
-      mx::array B = mx::zeros({LORA_RANK, mrl::MiniCPM5Engine::D_MODEL}, mx::float32);
-      params.push_back(A);
-      params.push_back(B);
-      adam_m.push_back(mx::zeros_like(A));
-      adam_m.push_back(mx::zeros_like(B));
-      adam_v.push_back(mx::zeros_like(A));
-      adam_v.push_back(mx::zeros_like(B));
-      argnums.push_back(2 * i);
-      argnums.push_back(2 * i + 1);
+      // Attention W_o LoRA: (D_MODEL, R) @ (R, D_MODEL)
+      mx::array Ao = mx::astype(mx::random::normal({mrl::MiniCPM5Engine::D_MODEL, LORA_RANK}, mx::bfloat16) * 0.01f, mx::float32);
+      mx::array Bo = mx::zeros({LORA_RANK, mrl::MiniCPM5Engine::D_MODEL}, mx::float32);
+      // MLP W_down LoRA: (D_FF, R) @ (R, D_MODEL)
+      mx::array Ad = mx::astype(mx::random::normal({mrl::MiniCPM5Engine::D_FF, LORA_RANK}, mx::bfloat16) * 0.01f, mx::float32);
+      mx::array Bd = mx::zeros({LORA_RANK, mrl::MiniCPM5Engine::D_MODEL}, mx::float32);
+      params.insert(params.end(), {Ao, Bo, Ad, Bd});
+      adam_m.insert(adam_m.end(), {mx::zeros_like(Ao), mx::zeros_like(Bo), mx::zeros_like(Ad), mx::zeros_like(Bd)});
+      adam_v.insert(adam_v.end(), {mx::zeros_like(Ao), mx::zeros_like(Bo), mx::zeros_like(Ad), mx::zeros_like(Bd)});
+      for (int k = 0; k < 4; ++k) argnums.push_back(4 * i + k);
       if (eng.is_q4) {
         base_wo_bf16.push_back(*eng.layers[LORA_START + i].w_o.dense_batch);
+        base_wdown_bf16.push_back(*eng.layers[LORA_START + i].w_down.dense_batch);
       } else {
         base_wo_bf16.push_back(eng.layers[LORA_START + i].w_o.w);
+        base_wdown_bf16.push_back(eng.layers[LORA_START + i].w_down.w);
       }
     }
     mx::eval(params);
     mx::eval(adam_m);
     mx::eval(adam_v);
     mx::eval(base_wo_bf16);
+    mx::eval(base_wdown_bf16);
   }
 
   // Persistent System-Prompt Prefix KV Cache (e.g. Pi agent system prompt + tools ~600 toks).
@@ -469,29 +494,53 @@ struct RLWorker {
     return out;
   }
 
-  // Hot-merge current LoRA deltas into inference W_o weights (<1 ms in BF16, ~10 ms in Q4)!
+  // Hot-merge current Attention W_o + MLP W_down LoRA deltas into inference weights!
   void sync_lora_to_inference() {
     lora_ver_counter++;
     std::vector<mx::array> to_eval;
-    to_eval.reserve(active_layers * (eng.is_q4 ? 4 : 1));
+    to_eval.reserve(active_layers * (eng.is_q4 ? 8 : 2));
     for (int i = 0; i < active_layers; ++i) {
       int li = LORA_START + i;
-      // delta: (D_MODEL, D_MODEL) = (A @ B)^T * scale (since W_o is stored transposed as (out, in))
-      mx::array delta = mx::astype(mx::transpose(mx::matmul(params[2 * i], params[2 * i + 1]) * LORA_SCALE), mx::bfloat16);
-      mx::array w_eff = mx::add(base_wo_bf16[i], delta);
+      mx::array delta_o = mx::astype(mx::transpose(mx::matmul(params[4 * i], params[4 * i + 1]) * LORA_SCALE), mx::bfloat16);
+      mx::array wo_eff = mx::add(base_wo_bf16[i], delta_o);
+      mx::array delta_d = mx::astype(mx::transpose(mx::matmul(params[4 * i + 2], params[4 * i + 3]) * LORA_SCALE), mx::bfloat16);
+      mx::array wd_eff = mx::add(base_wdown_bf16[i], delta_d);
       if (eng.is_q4) {
-        eng.layers[li].w_o.dense_batch = w_eff;
-        auto q = mx::quantize(w_eff, eng.q4_group, eng.q_bits);
-        eng.layers[li].w_o.w = q[0];
-        eng.layers[li].w_o.scales = q[1];
-        eng.layers[li].w_o.biases = q[2];
-        to_eval.insert(to_eval.end(), {w_eff, q[0], q[1], q[2]});
+        eng.layers[li].w_o.dense_batch = wo_eff;
+        auto qo = mx::quantize(wo_eff, eng.q4_group, eng.q_bits);
+        eng.layers[li].w_o.w = qo[0];
+        eng.layers[li].w_o.scales = qo[1];
+        eng.layers[li].w_o.biases = qo[2];
+        eng.layers[li].w_down.dense_batch = wd_eff;
+        auto qd = mx::quantize(wd_eff, eng.q4_group, eng.q_bits);
+        eng.layers[li].w_down.w = qd[0];
+        eng.layers[li].w_down.scales = qd[1];
+        eng.layers[li].w_down.biases = qd[2];
+        to_eval.insert(to_eval.end(), {wo_eff, qo[0], qo[1], qo[2], wd_eff, qd[0], qd[1], qd[2]});
       } else {
-        eng.layers[li].w_o.w = w_eff;
-        to_eval.push_back(w_eff);
+        eng.layers[li].w_o.w = wo_eff;
+        eng.layers[li].w_down.w = wd_eff;
+        to_eval.insert(to_eval.end(), {wo_eff, wd_eff});
       }
     }
     mx::eval(to_eval);
+  }
+
+  // Exact per-token behavior policy logprobs log softmax(logits)[tok] for Frontier-Lab Token-Level IS!
+  static mx::array gather_logp_2d(const mx::array& logits, const mx::array& tok_ids) {
+    mx::array lg32 = mx::astype(logits, mx::float32);
+    mx::array lse = mx::logsumexp(lg32, -1);
+    mx::array idx = mx::reshape(tok_ids, {tok_ids.shape(0), 1});
+    mx::array chosen = mx::squeeze(mx::take_along_axis(lg32, idx, -1), -1);
+    return mx::subtract(chosen, lse);
+  }
+
+  static mx::array gather_logp_3d(const mx::array& logits, const mx::array& tok_ids) {
+    mx::array lg32 = mx::astype(logits, mx::float32);
+    mx::array lse = mx::logsumexp(lg32, -1);
+    mx::array idx = mx::reshape(tok_ids, {tok_ids.shape(0), tok_ids.shape(1), 1});
+    mx::array chosen = mx::squeeze(mx::take_along_axis(lg32, idx, -1), -1);
+    return mx::subtract(chosen, lse);
   }
 
   // ---- Continuous Multi-Turn Slot Pool (Rollout-as-a-Service / RaaS) ----
@@ -513,6 +562,7 @@ struct RLWorker {
     std::vector<int> fed;
     std::vector<bool> decoding;
     std::vector<std::vector<int>> outs;
+    std::vector<std::vector<float>> out_logps;
     int pf_calls = 0;
     int pf_compacts = 0;
     int pf_cont_groups = 0;
@@ -547,6 +597,7 @@ struct RLWorker {
     pool.fed.assign(max_slots, 0);
     pool.decoding.assign(max_slots, false);
     pool.outs.assign(max_slots, {});
+    pool.out_logps.assign(max_slots, {});
     mx::eval(pool.vm);
     mx::eval(pool.k);
     mx::eval(pool.v);
@@ -665,6 +716,7 @@ struct RLWorker {
       pool.fed[s] = 0;
       pool.decoding[s] = false;
       pool.outs[s].clear();
+      pool.out_logps[s].clear();
       pool.vm = mx::slice_update(pool.vm, zrow, {s, 0, 0, 0}, {s + 1, 1, 1, pool.max_len});
     }
     mx::eval(pool.vm);
@@ -687,20 +739,31 @@ struct RLWorker {
       pool.fence[s] = 0;
       pool.fed[s] = 0;
       pool.outs[s].clear();
+      pool.out_logps[s].clear();
       if (pool.wptr[s] == 0) new_idx.push_back(j);
       else cont_idx.push_back(j);
     }
 
-    auto finish_first_tok = [&](int s, int tok_id) {
+    auto emit_slot_done = [&](int s) {
+      std::cout << "SLOT_DONE " << s << ' ' << pool.fed[s];
+      for (int tid : pool.outs[s]) std::cout << ' ' << tid;
+      std::cout << "\nSLOT_LOGP " << s;
+      std::cout << std::fixed << std::setprecision(4);
+      for (float lp : pool.out_logps[s]) std::cout << ' ' << lp;
+      std::cout << "\n" << std::flush;
+    };
+
+    auto finish_first_tok = [&](int s, int tok_id, float tok_lp) {
       pool.cur_tok[s] = tok_id;
       if (tok_id == EOS1 || tok_id == EOS2) {
         pool.decoding[s] = false;
-        std::cout << "SLOT_DONE " << s << " 0\n" << std::flush;
+        emit_slot_done(s);
       } else {
         pool.outs[s].push_back(tok_id);
+        pool.out_logps[s].push_back(tok_lp);
         if (is_fence_tok(tok_id) && ++pool.fence[s] >= 2) {
           pool.decoding[s] = false;
-          std::cout << "SLOT_DONE " << s << " 0 " << tok_id << "\n" << std::flush;
+          emit_slot_done(s);
         } else {
           pool.decoding[s] = true;
         }
@@ -1040,9 +1103,11 @@ struct RLWorker {
           : mx::where(mx::greater(inv_arr, mx::array(0.0f)),
                       mx::astype(mx::random::categorical(mx::multiply(mx::astype(logits0, mx::float32), mx::reshape(inv_arr, {ng, 1}))), mx::int32),
                       greedy);
-      mx::eval(tok0);
+      mx::array lp0 = gather_logp_2d(logits0, tok0);
+      mx::eval({tok0, lp0});
       const int* ptr = tok0.data<int>();
-      for (int k = 0; k < ng; ++k) finish_first_tok(gslots[k], ptr[k]);
+      const float* lptr = lp0.data<float>();
+      for (int k = 0; k < ng; ++k) finish_first_tok(gslots[k], ptr[k], lptr[k]);
     };
 
     pool.pf_calls++;
@@ -1146,6 +1211,8 @@ struct RLWorker {
     const int sync_chunk = std::min(16, n_steps);
     std::vector<mx::array> pending;
     pending.reserve(sync_chunk);
+    std::vector<mx::array> pending_lp;
+    pending_lp.reserve(sync_chunk);
     std::vector<int> pending_step;
     pending_step.reserve(sync_chunk);
 
@@ -1222,8 +1289,10 @@ struct RLWorker {
                 mx::reshape(mx::greater(inv_arr, mx::array(0.0f)), {run_B, 1}),
                 mx::astype(mx::random::categorical(mx::multiply(mx::astype(lg_blk, mx::float32), mx::reshape(inv_arr, {run_B, 1, 1}))), mx::int32),
                 mx::astype(mx::argmax(lg_blk, -1), mx::int32));
-        mx::eval(pred_blk);
+        mx::array lp_blk = gather_logp_3d(lg_blk, pred_blk);
+        mx::eval({pred_blk, lp_blk});
         const int* pptr = pred_blk.data<int>();
+        const float* lptr = lp_blk.data<float>();
         std::vector<uint8_t> bvu(run_B * SPEC_K, 0);
         std::vector<int> next_tv(run_B, PAD_ID);
         for (int b = 0; b < run_B; ++b) {
@@ -1235,12 +1304,14 @@ struct RLWorker {
             pool.fed[s]++;
             pool.rope[s]++;
             int pt = pptr[b * SPEC_K + j];
+            float plp = lptr[b * SPEC_K + j];
             if (pt == EOS1 || pt == EOS2) {
               done_local[b] = true;
               pool.decoding[s] = false;
               break;
             }
             pool.outs[s].push_back(pt);
+            pool.out_logps[s].push_back(plp);
             pool.cur_tok[s] = pt;
             bool no_fence = !stop_fence_ids.empty() && pool.fence[s] == 0 && pool.outs[s].size() >= 64;
             if ((is_fence_tok(pt) && ++pool.fence[s] >= 2) || no_fence || is_repeat_loop(pool.outs[s]) || static_cast<int>(pool.outs[s].size()) >= pool.max_new[s]) {
@@ -1255,6 +1326,8 @@ struct RLWorker {
             index_ngrams(pool.outs[s]);
             std::cout << "SLOT_DONE " << s << ' ' << pool.fed[s];
             for (int tid : pool.outs[s]) std::cout << ' ' << tid;
+            std::cout << "\nSLOT_LOGP " << s << std::fixed << std::setprecision(4);
+            for (float lp : pool.out_logps[s]) std::cout << ' ' << lp;
             std::cout << "\n" << std::flush;
           }
         }
@@ -1309,18 +1382,25 @@ struct RLWorker {
           : mx::where(mx::greater(inv_arr, mx::array(0.0f)),
                       mx::astype(mx::random::categorical(mx::multiply(mx::astype(lg, mx::float32), mx::reshape(inv_arr, {run_B, 1}))), mx::int32),
                       greedy);
+      mx::array cur_lp = gather_logp_2d(lg, cur_tok);
       pending.push_back(cur_tok);
+      pending_lp.push_back(cur_lp);
       pending_step.push_back(st);
       rope_off_step++;
 
       if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < sync_chunk) {
-        mx::async_eval(cur_tok);
+        mx::async_eval({cur_tok, cur_lp});
       }
 
       if (static_cast<int>(pending.size()) >= sync_chunk || st == n_steps - 1) {
-        mx::eval(pending);
+        std::vector<mx::array> eval_both;
+        eval_both.reserve(pending.size() * 2);
+        eval_both.insert(eval_both.end(), pending.begin(), pending.end());
+        eval_both.insert(eval_both.end(), pending_lp.begin(), pending_lp.end());
+        mx::eval(eval_both);
         for (size_t pi = 0; pi < pending.size(); ++pi) {
           const int* ptr = pending[pi].data<int>();
+          const float* lptr = pending_lp[pi].data<float>();
           int sc = pending_step[pi];
           for (int b = 0; b < run_B; ++b) {
             if (done_local[b]) continue;
@@ -1334,6 +1414,7 @@ struct RLWorker {
               pool.decoding[s] = false;
             } else {
               pool.outs[s].push_back(ptr[b]);
+              pool.out_logps[s].push_back(lptr[b]);
               bool no_fence = !stop_fence_ids.empty() && pool.fence[s] == 0 && pool.outs[s].size() >= 64;
               if ((is_fence_tok(ptr[b]) && ++pool.fence[s] >= 2) || no_fence || is_repeat_loop(pool.outs[s]) || static_cast<int>(pool.outs[s].size()) >= pool.max_new[s]) {
                 done_local[b] = true;
@@ -1344,11 +1425,14 @@ struct RLWorker {
               index_ngrams(pool.outs[s]);
               std::cout << "SLOT_DONE " << s << ' ' << pool.fed[s];
               for (int tid : pool.outs[s]) std::cout << ' ' << tid;
+              std::cout << "\nSLOT_LOGP " << s << std::fixed << std::setprecision(4);
+              for (float lp : pool.out_logps[s]) std::cout << ' ' << lp;
               std::cout << "\n" << std::flush;
             }
           }
         }
         pending.clear();
+        pending_lp.clear();
         pending_step.clear();
         rope_off_step = 0;
       }
@@ -2681,17 +2765,20 @@ struct RLWorker {
       mx::array o = mrl::MiniCPM5Engine::sdpa_compat(q, k, v, mrl::MiniCPM5Engine::ATTN_SCALE, std::string("causal"));
       o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, L, mrl::MiniCPM5Engine::Q_DIM});
       mx::array base_o = mx::matmul(o, mx::transpose(base_wo_bf16[pi]));
-      mx::array lora_d = mx::matmul(mx::matmul(o, p[2 * pi]), p[2 * pi + 1]) * LORA_SCALE;
-      auto [x1, h2] = mrl::train_res_rmsnorm_bf16(x, mx::add(base_o, lora_d), LW.post_norm);
+      mx::array lora_o = mx::matmul(mx::matmul(o, p[4 * pi]), p[4 * pi + 1]) * LORA_SCALE;
+      auto [x1, h2] = mrl::train_res_rmsnorm_bf16(x, mx::add(base_o, lora_o), LW.post_norm);
       if (i + 1 == mrl::MiniCPM5Engine::N_LAYERS) {
-        // Compact tail: skip unscored prompt rows on the final layer's MLP!
         mx::array x1_a = mx::slice(x1, {0, prompt_len, 0}, {1, L, mrl::MiniCPM5Engine::D_MODEL});
         mx::array h2_a = mx::slice(h2, {0, prompt_len, 0}, {1, L, mrl::MiniCPM5Engine::D_MODEL});
-        mx::array mlp_d = LW.w_down.forward(mrl::train_swiglu(LW.w_gate_up.forward(h2_a)));
+        mx::array sw = mrl::train_swiglu(LW.w_gate_up.forward(h2_a));
+        mx::array mlp_d = mx::add(mx::matmul(sw, mx::transpose(base_wdown_bf16[pi])),
+                                  mx::matmul(mx::matmul(sw, p[4 * pi + 2]), p[4 * pi + 3]) * LORA_SCALE);
         x = mx::add(x1_a, mlp_d);
       } else {
         x = x1;
-        mx::array mlp_d = LW.w_down.forward(mrl::train_swiglu(LW.w_gate_up.forward(h2)));
+        mx::array sw = mrl::train_swiglu(LW.w_gate_up.forward(h2));
+        mx::array mlp_d = mx::add(mx::matmul(sw, mx::transpose(base_wdown_bf16[pi])),
+                                  mx::matmul(mx::matmul(sw, p[4 * pi + 2]), p[4 * pi + 3]) * LORA_SCALE);
         auto [x2, hn] = mrl::train_res_rmsnorm_bf16(x, mlp_d, eng.layers[i + 1].in_norm);
         x = x2;
         h = hn;
@@ -2849,13 +2936,12 @@ struct RLWorker {
   };
   float rloo_kl_beta = 0.02f;
 
-  // Assistant-gathered batched (K, max_L, D) tail L34..41:
-  // Runs L34..40 in ONE batched tensor (4x fewer weight reads!), then gathers ONLY scored assistant tokens
-  // before L41 MLP + lm_head (ZERO wasted vocab projection on prompt/pad tokens!).
-  // When fast_nograd==true, LoRA is skipped -> computes EXACT frozen-base (LoRA=0) reference logprobs!
-  std::vector<mx::array> tail_logps_batched_compact(
+  // Assistant-gathered batched (K, max_L, D) tail L26..41 (Attention W_o + MLP W_down LoRA):
+  // Returns flat per-token logprobs (N_asst,) for exact Token-Level IS, Schulman k3 KL, and Token-Level Loss!
+  // When fast_nograd==true, LoRA is skipped -> computes EXACT frozen-base (LoRA=0) reference token logprobs!
+  mx::array tail_token_logps_batched(
       const mx::array& xp_all, const mx::array& asst_idx, const mx::array& asst_tgts,
-      const std::vector<int>& offs, const std::vector<mx::array>& p, bool fast_nograd = false,
+      const std::vector<mx::array>& p, bool fast_nograd = false,
       mx::array* out_entropy = nullptr) {
     const int K = xp_all.shape(0), L = xp_all.shape(1);
     mx::array x = xp_all;
@@ -2875,7 +2961,7 @@ struct RLWorker {
       o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {K, L, mrl::MiniCPM5Engine::Q_DIM});
       mx::array attn_o = mx::matmul(o, mx::transpose(base_wo_bf16[pi]));
       if (!fast_nograd) {
-        attn_o = mx::add(attn_o, mx::matmul(mx::matmul(o, p[2 * pi]), p[2 * pi + 1]) * LORA_SCALE);
+        attn_o = mx::add(attn_o, mx::matmul(mx::matmul(o, p[4 * pi]), p[4 * pi + 1]) * LORA_SCALE);
       }
       auto [x1, h2] = fast_nograd
           ? eng.fused_res_rmsnorm(x, attn_o, LW.post_norm)
@@ -2885,15 +2971,23 @@ struct RLWorker {
         mx::array x1_a = mx::take(mx::reshape(x1, {K * L, mrl::MiniCPM5Engine::D_MODEL}), asst_idx, 0);
         mx::array h2_a = mx::take(mx::reshape(h2, {K * L, mrl::MiniCPM5Engine::D_MODEL}), asst_idx, 0);
         mx::array h2_3d = mx::reshape(h2_a, {1, asst_idx.shape(0), mrl::MiniCPM5Engine::D_MODEL});
-        mx::array mlp_d = fast_nograd
-            ? mx::squeeze(LW.w_down.forward(eng.fused_swiglu(LW.w_gate_up.forward(h2_3d))), 0)
-            : mx::squeeze(LW.w_down.forward(mrl::train_swiglu(LW.w_gate_up.forward(h2_3d))), 0);
+        mx::array sw = fast_nograd
+            ? mx::squeeze(eng.fused_swiglu(LW.w_gate_up.forward(h2_3d)), 0)
+            : mx::squeeze(mrl::train_swiglu(LW.w_gate_up.forward(h2_3d)), 0);
+        mx::array mlp_d = mx::matmul(sw, mx::transpose(base_wdown_bf16[pi]));
+        if (!fast_nograd) {
+          mlp_d = mx::add(mlp_d, mx::matmul(mx::matmul(sw, p[4 * pi + 2]), p[4 * pi + 3]) * LORA_SCALE);
+        }
         x = mx::add(x1_a, mlp_d);
       } else {
         x = x1;
-        mx::array mlp_d = fast_nograd
-            ? LW.w_down.forward(eng.fused_swiglu(LW.w_gate_up.forward(h2)))
-            : LW.w_down.forward(mrl::train_swiglu(LW.w_gate_up.forward(h2)));
+        mx::array sw = fast_nograd
+            ? eng.fused_swiglu(LW.w_gate_up.forward(h2))
+            : mrl::train_swiglu(LW.w_gate_up.forward(h2));
+        mx::array mlp_d = mx::matmul(sw, mx::transpose(base_wdown_bf16[pi]));
+        if (!fast_nograd) {
+          mlp_d = mx::add(mlp_d, mx::matmul(mx::matmul(sw, p[4 * pi + 2]), p[4 * pi + 3]) * LORA_SCALE);
+        }
         auto [x2, hn] = fast_nograd
             ? eng.fused_res_rmsnorm(x, mlp_d, eng.layers[i + 1].in_norm)
             : mrl::train_res_rmsnorm_bf16(x, mlp_d, eng.layers[i + 1].in_norm);
@@ -2906,30 +3000,27 @@ struct RLWorker {
         : mx::astype(mx::fast::rms_norm(x, eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS), mx::bfloat16);
     mx::array logits = eng.lm_head.forward(h_asst);  // (N_asst, V)
     if (out_entropy != nullptr) {
-      // Exact mean assistant-token Shannon entropy H(pi) = -mean_t sum_v p * log p (for Entropy Collapse Guard!)
       mx::array lg32 = mx::astype(mx::stop_gradient(logits), mx::float32);
       mx::array lp = mx::subtract(lg32, mx::logsumexp(lg32, -1, true));
       *out_entropy = mx::negative(mx::mean(mx::sum(mx::multiply(mx::exp(lp), lp), -1)));
     }
-    mx::array ce_all = mx::fast::cross_entropy(logits, asst_tgts);  // (N_asst,)
-    std::vector<mx::array> lps;
-    lps.reserve(K);
-    for (int k = 0; k < K; ++k) {
-      lps.push_back(mx::negative(mx::mean(mx::slice(ce_all, {offs[k]}, {offs[k + 1]}))));
-    }
-    return lps;
+    return mx::negative(mx::fast::cross_entropy(logits, asst_tgts));  // (N_asst,) float32 per-token logp!
   }
 
-  // Frontier-Lab Off-Policy Clipped Importance-Weighted RLOO + Real Frozen-Base KL (LoRA=0) + Policy Entropy!
-  // Supports exact multi-turn token-level assistant_mask (1 = assistant token, 0 = prompt / <tool_response>)
-  // so sandbox stdout/stderr NEVER contaminates policy gradients!
+  // Frontier-Lab DAPO/RLOO Step:
+  // 1) True Token-Level IS Ratio against behavior policy log pi_old(a_t) (corrects off-policy + Q4/BF16 mismatch!)
+  // 2) Clip-Higher [1 - 0.20, 1 + 0.28] (prevents entropy collapse!)
+  // 3) Token-Level Schulman k3 Unbiased Non-Negative KL against frozen base (LoRA=0)!
+  // 4) Token-Level Loss Aggregation (eliminates Dr.GRPO/DAPO length bias!)
+  // 5) Exact multi-turn assistant_mask (sandbox <tool_response> tokens NEVER enter gradients!)
   RlooMetrics step_rloo_batch(
       const std::vector<std::vector<int>>& seqs,
       const std::vector<int>& plens,
       const std::vector<float>& advs,
       float lr,
       float kl_beta = -1.0f,
-      const std::vector<std::vector<uint8_t>>& masks = {}) {
+      const std::vector<std::vector<uint8_t>>& masks = {},
+      const std::vector<std::vector<float>>& old_logps = {}) {
     if (kl_beta < 0.0f) kl_beta = rloo_kl_beta;
     const int K = static_cast<int>(seqs.size());
     int max_L = 0;
@@ -2946,18 +3037,24 @@ struct RLWorker {
     mx::array xp_all = run_prefix_batched(mx::array(flat_inp.data(), {K, max_L}, mx::int32));
     mx::eval(xp_all);
 
-    // Build flat assistant-token gather indices for batched L34..41 tail (4x fewer weight reads!)
-    // Strict multi-turn assistant_mask: include ONLY target positions where mask[pos + 1] == 1!
-    std::vector<int> asst_idx_v, asst_tgt_v, offs(K + 1, 0);
+    // Build flat assistant-token gather indices + per-token advantage + behavior-policy old_logp!
+    std::vector<int> asst_idx_v, asst_tgt_v;
+    std::vector<float> asst_adv_v, asst_old_lp_v;
+    bool has_any_old_lp = false;
     for (int k = 0; k < K; ++k) {
       int sl = sls[k], pl = eff_plens[k];
       size_t start_sz = asst_idx_v.size();
       bool has_mask = (static_cast<size_t>(k) < masks.size() && masks[k].size() == seqs[k].size());
+      bool has_lp = (static_cast<size_t>(k) < old_logps.size() && old_logps[k].size() == seqs[k].size());
       if (has_mask) {
         for (int pos = 0; pos < sl; ++pos) {
           if (masks[k][pos + 1] != 0) {
             asst_idx_v.push_back(k * max_L + pos);
             asst_tgt_v.push_back(seqs[k][pos + 1]);
+            asst_adv_v.push_back(advs[k]);
+            float olp = has_lp ? old_logps[k][pos + 1] : 0.0f;
+            if (olp < -1e-6f) has_any_old_lp = true;
+            asst_old_lp_v.push_back(olp);
           }
         }
       }
@@ -2965,48 +3062,53 @@ struct RLWorker {
         for (int pos = pl; pos < sl; ++pos) {
           asst_idx_v.push_back(k * max_L + pos);
           asst_tgt_v.push_back(seqs[k][pos + 1]);
+          asst_adv_v.push_back(advs[k]);
+          float olp = has_lp ? old_logps[k][pos + 1] : 0.0f;
+          if (olp < -1e-6f) has_any_old_lp = true;
+          asst_old_lp_v.push_back(olp);
         }
       }
-      offs[k + 1] = static_cast<int>(asst_idx_v.size());
     }
-    mx::array asst_idx = mx::array(asst_idx_v.data(), {static_cast<int>(asst_idx_v.size())}, mx::int32);
-    mx::array asst_tgts = mx::array(asst_tgt_v.data(), {static_cast<int>(asst_tgt_v.size())}, mx::int32);
+    const int n_asst = static_cast<int>(asst_idx_v.size());
+    mx::array asst_idx = mx::array(asst_idx_v.data(), {n_asst}, mx::int32);
+    mx::array asst_tgts = mx::array(asst_tgt_v.data(), {n_asst}, mx::int32);
+    mx::array asst_adv = mx::array(asst_adv_v.data(), {n_asst}, mx::float32);
+    mx::array asst_old_lp = mx::array(asst_old_lp_v.data(), {n_asst}, mx::float32);
 
-    // True Frozen-Base (LoRA=0) reference logprobs for real KL(pi_theta || pi_base) drift anchor!
-    auto base_lps_raw = tail_logps_batched_compact(xp_all, asst_idx, asst_tgts, offs, params, /*fast_nograd=*/true);
-    std::vector<mx::array> base_lps;
-    base_lps.reserve(K);
-    for (int k = 0; k < K; ++k) base_lps.push_back(mx::stop_gradient(base_lps_raw[k]));
-    mx::eval(base_lps);
+    // True Frozen-Base (LoRA=0) per-token reference logprobs for Schulman k3 KL anchor!
+    mx::array base_tok_lps = mx::stop_gradient(tail_token_logps_batched(xp_all, asst_idx, asst_tgts, params, /*fast_nograd=*/true));
+    mx::eval(base_tok_lps);
 
     mx::array ent_arr = mx::array(0.0f, mx::float32);
     mx::array kl_arr = mx::array(0.0f, mx::float32);
     mx::array clip_arr = mx::array(0.0f, mx::float32);
-    constexpr float CLIP_EPS = 0.20f;
+    constexpr float CLIP_LOW = 0.20f;
+    constexpr float CLIP_HIGH = 0.28f;  // DAPO Clip-Higher: prevents entropy collapse!
 
     auto vg = mx::value_and_grad([&](const std::vector<mx::array>& p) -> std::vector<mx::array> {
-      auto lps = tail_logps_batched_compact(xp_all, asst_idx, asst_tgts, offs, p, /*fast_nograd=*/false, &ent_arr);
-      mx::array total_loss = mx::array(0.0f, mx::float32);
-      mx::array total_kl = mx::array(0.0f, mx::float32);
-      mx::array total_clip = mx::array(0.0f, mx::float32);
-      for (int k = 0; k < K; ++k) {
-        mx::array diff = lps[k] - base_lps[k];
-        mx::array kl_k = mx::multiply(diff, diff);
-        mx::array ratio = mx::exp(mx::clip(diff, mx::array(-2.0f), mx::array(2.0f)));
-        mx::array ratio_clip = mx::clip(ratio, mx::array(1.0f - CLIP_EPS), mx::array(1.0f + CLIP_EPS));
-        mx::array adv_k = mx::array(advs[k]);
-        // Clipped Importance-Weighted surrogate (prevents large off-policy policy jumps) + real Base-KL anchor!
-        mx::array surr1 = adv_k * ratio;
-        mx::array surr2 = adv_k * ratio_clip;
-        mx::array pg_loss = mx::negative(mx::minimum(surr1, surr2));
-        total_loss = total_loss + pg_loss + kl_beta * kl_k;
-        total_kl = total_kl + mx::stop_gradient(kl_k);
-        mx::array was_clipped = mx::astype(mx::greater(mx::abs(ratio - mx::array(1.0f)), mx::array(CLIP_EPS)), mx::float32);
-        total_clip = total_clip + mx::stop_gradient(was_clipped);
-      }
-      kl_arr = total_kl / static_cast<float>(K);
-      clip_arr = total_clip / static_cast<float>(K);
-      return {total_loss / static_cast<float>(K)};
+      mx::array tok_lps = tail_token_logps_batched(xp_all, asst_idx, asst_tgts, p, /*fast_nograd=*/false, &ent_arr);
+      // Behavior policy logp: use exact rollout old_logp where available (< 0), fallback to stop_grad(tok_lps)
+      mx::array old_lps = has_any_old_lp
+          ? mx::where(mx::less(asst_old_lp, mx::array(-1e-6f)), asst_old_lp, mx::stop_gradient(tok_lps))
+          : mx::stop_gradient(tok_lps);
+      // 1. Token-level IS ratio against behavior policy pi_old (corrects off-policy + Q4/BF16 mismatch!)
+      mx::array log_ratio = mx::clip(mx::subtract(tok_lps, old_lps), mx::array(-5.0f), mx::array(5.0f));
+      mx::array ratio = mx::exp(log_ratio);
+      mx::array ratio_clip = mx::clip(ratio, mx::array(1.0f - CLIP_LOW), mx::array(1.0f + CLIP_HIGH));
+      mx::array surr1 = mx::multiply(asst_adv, ratio);
+      mx::array surr2 = mx::multiply(asst_adv, ratio_clip);
+      mx::array pg_tok = mx::negative(mx::minimum(surr1, surr2));
+
+      // 2. Token-level Schulman k3 unbiased non-negative KL(pi_theta || pi_ref) = r - log(r) - 1, r = pi_ref / pi_theta
+      mx::array log_r_ref = mx::clip(mx::subtract(base_tok_lps, tok_lps), mx::array(-10.0f), mx::array(10.0f));
+      mx::array kl_tok = mx::subtract(mx::subtract(mx::exp(log_r_ref), log_r_ref), mx::array(1.0f));
+
+      // 3. Token-level loss aggregation (DAPO/Dr.GRPO: zero length bias!)
+      kl_arr = mx::mean(mx::stop_gradient(kl_tok));
+      mx::array clipped = mx::logical_or(mx::less(ratio, mx::array(1.0f - CLIP_LOW)),
+                                         mx::greater(ratio, mx::array(1.0f + CLIP_HIGH)));
+      clip_arr = mx::mean(mx::astype(mx::stop_gradient(clipped), mx::float32));
+      return {mx::mean(mx::add(pg_tok, mx::multiply(mx::array(kl_beta), kl_tok)))};
     }, argnums);
 
     auto [vals, grads] = vg(params);
@@ -3268,7 +3370,7 @@ int main(int argc, char** argv) {
       std::cin >> b;
       worker.rloo_kl_beta = std::clamp(b, 0.0f, 0.5f);
       std::cout << "OK\n" << std::flush;
-    } else if (cmd == "RLOO_BATCH" || cmd == "RLOO_BATCH_MASK") {
+    } else if (cmd == "RLOO_BATCH" || cmd == "RLOO_BATCH_MASK" || cmd == "RLOO_BATCH_FULL") {
       int K;
       float lr;
       std::cin >> K >> lr;
@@ -3280,7 +3382,7 @@ int main(int argc, char** argv) {
       std::vector<std::vector<int>> seqs(K);
       for (int k = 0; k < K; ++k) seqs[k] = read_int_line();
       std::vector<std::vector<uint8_t>> masks;
-      if (cmd == "RLOO_BATCH_MASK") {
+      if (cmd == "RLOO_BATCH_MASK" || cmd == "RLOO_BATCH_FULL") {
         masks.resize(K);
         for (int k = 0; k < K; ++k) {
           auto ml = read_int_line();
@@ -3288,7 +3390,12 @@ int main(int argc, char** argv) {
           for (int v : ml) masks[k].push_back(v ? 1 : 0);
         }
       }
-      auto m = worker.step_rloo_batch(seqs, plens, advs, lr, -1.0f, masks);
+      std::vector<std::vector<float>> old_lps;
+      if (cmd == "RLOO_BATCH_FULL") {
+        old_lps.resize(K);
+        for (int k = 0; k < K; ++k) old_lps[k] = read_float_line();
+      }
+      auto m = worker.step_rloo_batch(seqs, plens, advs, lr, -1.0f, masks, old_lps);
       std::cout << "OK " << std::fixed << std::setprecision(5) << m.loss << ' '
                 << m.kl_base << ' ' << m.entropy << ' ' << m.clip_frac << "\n" << std::flush;
     } else if (cmd == "MERGE") {

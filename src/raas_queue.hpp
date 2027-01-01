@@ -77,6 +77,7 @@ struct EpisodeResult {
   std::vector<TrajectoryStep> steps;
   std::vector<int> full_token_ids;    // Full episode token trajectory for ORPO / KL-RLOO
   std::vector<uint8_t> asst_mask;     // Exact token-level mask: 1 = assistant token, 0 = prompt / <tool_response>
+  std::vector<float> old_logps;       // Exact rollout behavior-policy logprobs log pi_old(a_t) for true IS ratio!
   int prompt_len = 0;
 };
 

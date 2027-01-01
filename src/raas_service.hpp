@@ -45,6 +45,7 @@ struct SlotDoneEvent {
   int slot_id = 0;
   int fed = 0;
   std::vector<int> toks;
+  std::vector<float> logps;  // Exact per-token behavior policy logprobs log pi_old(a_t)
 };
 
 // Native POSIX pipe RPC client for `metal_rl_worker` (local Jarvis or SSH Mac Mini).
@@ -202,7 +203,12 @@ class WorkerRPC {
     std::string line;
     while (read_line(line)) {
       if (line.rfind("SLOT_DONE ", 0) == 0) {
-        on_done(parse_slot_done(line));
+        auto ev = parse_slot_done(line);
+        std::string lpline;
+        if (read_line(lpline) && lpline.rfind("SLOT_LOGP ", 0) == 0) {
+          parse_slot_logp(lpline, ev.logps);
+        }
+        on_done(ev);
       } else if (line.rfind("PREFILL_END ", 0) == 0) {
         return std::stod(line.substr(12));
       } else {
@@ -220,7 +226,12 @@ class WorkerRPC {
     std::string line;
     while (read_line(line)) {
       if (line.rfind("SLOT_DONE ", 0) == 0) {
-        on_done(parse_slot_done(line));
+        auto ev = parse_slot_done(line);
+        std::string lpline;
+        if (read_line(lpline) && lpline.rfind("SLOT_LOGP ", 0) == 0) {
+          parse_slot_logp(lpline, ev.logps);
+        }
+        on_done(ev);
       } else if (line.rfind("TICK_END ", 0) == 0) {
         std::istringstream iss(line.substr(9));
         double ms = 0.0;
@@ -370,10 +381,13 @@ class WorkerRPC {
 
   RlooStepOut step_rloo_batch(const std::vector<std::vector<int>>& seqs, const std::vector<int>& plens,
                               const std::vector<float>& advs, float lr = 1.2e-5f,
-                              const std::vector<std::vector<uint8_t>>& masks = {}) {
+                              const std::vector<std::vector<uint8_t>>& masks = {},
+                              const std::vector<std::vector<float>>& old_logps = {}) {
     std::lock_guard<std::mutex> lk(gpu_mu);
     const bool use_mask = (!masks.empty() && masks.size() == seqs.size());
-    std::fprintf(to_child_, "%s %zu %.7f", use_mask ? "RLOO_BATCH_MASK" : "RLOO_BATCH", seqs.size(), lr);
+    const bool use_lp = (use_mask && !old_logps.empty() && old_logps.size() == seqs.size());
+    const char* cmd_name = use_lp ? "RLOO_BATCH_FULL" : (use_mask ? "RLOO_BATCH_MASK" : "RLOO_BATCH");
+    std::fprintf(to_child_, "%s %zu %.7f", cmd_name, seqs.size(), lr);
     for (size_t i = 0; i < seqs.size(); ++i) {
       std::fprintf(to_child_, " %.5f %d", advs[i], plens[i]);
     }
@@ -384,6 +398,15 @@ class WorkerRPC {
         for (size_t i = 0; i < m.size(); ++i) {
           if (i) std::fputc(' ', to_child_);
           std::fputc(m[i] ? '1' : '0', to_child_);
+        }
+        std::fputc('\n', to_child_);
+      }
+    }
+    if (use_lp) {
+      for (const auto& lp : old_logps) {
+        for (size_t i = 0; i < lp.size(); ++i) {
+          if (i) std::fputc(' ', to_child_);
+          std::fprintf(to_child_, "%.4f", lp[i]);
         }
         std::fputc('\n', to_child_);
       }
@@ -446,6 +469,14 @@ class WorkerRPC {
     int x;
     while (iss >> x) ev.toks.push_back(x);
     return ev;
+  }
+
+  static void parse_slot_logp(const std::string& line, std::vector<float>& out) {
+    std::istringstream iss(line.substr(10));
+    int sid = 0;
+    iss >> sid;
+    float v = 0.0f;
+    while (iss >> v) out.push_back(v);
   }
 
   pid_t pid_ = -1;
@@ -519,6 +550,7 @@ class RolloutNode {
     std::vector<int> unfed_tail;
     std::vector<int> full_ids;
     std::vector<uint8_t> asst_mask;  // 1 = assistant-generated token, 0 = prompt / <tool_response>
+    std::vector<float> old_logps;    // Exact rollout log pi_old(a_t) for true token-level IS ratio!
     int prompt_len = 0;
     std::future<ExecResult> bash_fut;
     bool probed = false;
@@ -560,6 +592,7 @@ class RolloutNode {
     res.wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - sl.t_start).count();
     res.full_token_ids = std::move(sl.full_ids);
     res.asst_mask = std::move(sl.asst_mask);
+    res.old_logps = std::move(sl.old_logps);
     res.prompt_len = sl.prompt_len;
     res.probed = sl.probed;
     res.pivoted = sl.pivoted;
@@ -630,6 +663,11 @@ class RolloutNode {
       gen_toks.fetch_add(ev.toks.size(), std::memory_order_relaxed);
       sl.full_ids.insert(sl.full_ids.end(), ev.toks.begin(), ev.toks.end());
       sl.asst_mask.insert(sl.asst_mask.end(), ev.toks.size(), 1);  // Assistant tokens -> train on these!
+      if (ev.logps.size() == ev.toks.size()) {
+        sl.old_logps.insert(sl.old_logps.end(), ev.logps.begin(), ev.logps.end());
+      } else {
+        sl.old_logps.insert(sl.old_logps.end(), ev.toks.size(), 0.0f);
+      }
       sl.unfed_tail.clear();
       if (ev.fed < static_cast<int>(ev.toks.size())) {
         sl.unfed_tail.assign(ev.toks.begin() + ev.fed, ev.toks.end());
@@ -749,6 +787,7 @@ class RolloutNode {
                 sl.pending_delta.insert(sl.pending_delta.end(), suf.begin(), suf.end());
                 sl.full_ids.insert(sl.full_ids.end(), suf.begin(), suf.end());
                 sl.asst_mask.insert(sl.asst_mask.end(), suf.size(), 0);  // <tool_response> tokens -> NEVER train on these!
+                sl.old_logps.insert(sl.old_logps.end(), suf.size(), 0.0f);
                 sl.state = State::READY_PREFILL;
               }
             }
@@ -791,7 +830,8 @@ class RolloutNode {
           sc.prompt_len = static_cast<int>(t.prompt_ids.size());
           sc.pending_delta = t.prompt_ids;
           sc.full_ids = t.prompt_ids;
-          sc.asst_mask.assign(t.prompt_ids.size(), 0);  // Prompt tokens -> mask = 0
+          sc.asst_mask.assign(t.prompt_ids.size(), 0);   // Prompt tokens -> mask = 0
+          sc.old_logps.assign(t.prompt_ids.size(), 0.0f);
           sc.task = std::move(t);
           sc.state = State::READY_PREFILL;
           slots[sid] = std::move(sc);
@@ -914,6 +954,7 @@ class TrainerService {
     struct Sample {
       std::vector<int> ids;
       std::vector<uint8_t> mask;
+      std::vector<float> old_logps;
       int plen = 1;
       float adv = 0.0f;
     };
@@ -954,7 +995,7 @@ class TrainerService {
         float raw_adv = sd > 1e-4f ? (grp[j].reward - loo) / (sd + 1e-4f) : 0.25f;
         float adv = std::clamp(raw_adv * off_policy_damp, -1.2f, 1.2f);
         Sample sp;
-        size_t lim = std::min<size_t>(grp[j].full_token_ids.size(), 2048);
+        size_t lim = std::min<size_t>(grp[j].full_token_ids.size(), 4096);
         sp.ids.assign(grp[j].full_token_ids.begin(), grp[j].full_token_ids.begin() + lim);
         sp.plen = std::clamp(grp[j].prompt_len, 1, static_cast<int>(sp.ids.size()) - 2);
         if (grp[j].asst_mask.size() >= lim) {
@@ -963,31 +1004,40 @@ class TrainerService {
           sp.mask.assign(lim, 1);
           for (int p = 0; p < sp.plen && static_cast<size_t>(p) < lim; ++p) sp.mask[p] = 0;
         }
+        if (grp[j].old_logps.size() >= lim) {
+          sp.old_logps.assign(grp[j].old_logps.begin(), grp[j].old_logps.begin() + lim);
+        } else {
+          sp.old_logps.assign(lim, 0.0f);
+        }
         sp.adv = adv;
         samples.push_back(std::move(sp));
       }
     }
     int fresh_samples = static_cast<int>(samples.size());
-    std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) { return std::abs(a.adv) > std::abs(b.adv); });
-    if (samples.size() > 12) samples.resize(12);
+    // DAPO Dynamic Sampling: keep ALL valid non-zero-variance fresh samples (ZERO sample waste!)
+    // Sort by length so micro-batches have minimal padding overhead.
     std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) { return a.ids.size() < b.ids.size(); });
 
     std::vector<WorkerRPC::RlooStepOut> outs;
     auto run_slice = [](WorkerRPC& w, const std::vector<Sample>& sl) {
       std::vector<WorkerRPC::RlooStepOut> ls;
-      for (size_t b0 = 0; b0 < sl.size(); b0 += 4) {
-        size_t b1 = std::min(b0 + 4, sl.size());
+      for (size_t b0 = 0; b0 < sl.size(); ) {
+        size_t mb = (sl[b0].ids.size() > 2048) ? 2 : 4;
+        size_t b1 = std::min(b0 + mb, sl.size());
         std::vector<std::vector<int>> seqs;
         std::vector<std::vector<uint8_t>> masks;
+        std::vector<std::vector<float>> lps;
         std::vector<int> plens;
         std::vector<float> advs;
         for (size_t i = b0; i < b1; ++i) {
           seqs.push_back(sl[i].ids);
           masks.push_back(sl[i].mask);
+          lps.push_back(sl[i].old_logps);
           plens.push_back(sl[i].plen);
           advs.push_back(sl[i].adv);
         }
-        ls.push_back(w.step_rloo_batch(seqs, plens, advs, 1.2e-5f, masks));
+        ls.push_back(w.step_rloo_batch(seqs, plens, advs, 1.2e-5f, masks, lps));
+        b0 = b1;
       }
       return ls;
     };
