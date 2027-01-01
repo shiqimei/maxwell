@@ -13,6 +13,10 @@ OUT_SVG = ROOT / "benchmarks" / "perf_curve.svg"
 
 def main():
     rows = [json.loads(l) for l in HIST.read_text(encoding="utf-8").splitlines() if l.strip()]
+    for row in rows:
+        ranks = row.get("decode_by_rank")
+        if ranks and len(ranks) == 2:
+            row.setdefault("mini_decode", ranks[1])
     labels = [wrap(r["label"], width=16) for r in rows]
     ML, MR, MT, MB = 78, 72, 78, 56 + max(map(len, labels)) * 13
     W, H = max(1000, ML + MR + 112 * (len(rows) - 1)), MT + 340 + MB
@@ -23,6 +27,7 @@ def main():
         ("train_orpo", "Synchronized ORPO Train (tok/s)", "#f472b6"),
         ("spec_b1", "B=1 (speculative estimate from v4)", "#4ade80"),
         ("lookup_b1", "B=1 prompt lookup (measured, Pro)", "#fbbf24"),
+        ("mini_decode", "Mac Mini batched decode (tok/s)", "#c4b5fd"),
     ]
     series = [s for s in series if any(r.get(s[0]) is not None for r in rows)]
     max_y = max(r[k] for r in rows for k, _, _ in series if r.get(k) is not None)
@@ -88,7 +93,9 @@ def main():
             svg.append(f'<line x1="{x:.1f}" y1="{y:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{color}" stroke-width="3"{dash}/>')
         for i, x, y, val in pts:
             svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="{color}" stroke="#0f172a" stroke-width="1.5"><title>{escape(rows[i]["notes"])}</title></circle>')
-            dy = -9 if key != "spec_b1" else 15
+            # The speculative estimate can sit close to the Mini rate.
+            below = key == "mini_decode" or (key == "spec_b1" and not rows[i].get("mini_decode"))
+            dy = 15 if below else -9
             if key == "cluster_decode" and i + 1 < len(rows) and rows[i + 1].get(key) is not None and y - sy(rows[i + 1][key]) > 48:
                 x -= 16
             if key == "train_orpo" and rows[i].get("cluster_decode") is not None and abs(y - sy(rows[i]["cluster_decode"])) < 18:

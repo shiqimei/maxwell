@@ -7,7 +7,7 @@ TARGET := build/metal_rl_engine
 
 all: $(TARGET)
 
-$(TARGET): src/main.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp src/lookup.hpp src/lookup_policy.hpp
+$(TARGET): src/main.cpp src/decode_batches.hpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp src/lookup.hpp src/lookup_policy.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) src/main.cpp $(LDFLAGS) -o $(TARGET)
 
@@ -43,6 +43,16 @@ test-train-cache: build/test_cache_train
 .PHONY: test-work
 test-work:
 	$(CXX) -std=c++20 -Isrc -fsyntax-only tests/work.cpp
+
+.PHONY: test-decode-batches
+test-decode-batches:
+	@mkdir -p build
+	$(CXX) -std=c++20 -Wall -Wextra -Isrc tests/decode_batches.cpp -o build/test_decode_batches
+	./build/test_decode_batches
+
+build/test_decode_width: tests/decode_width.cpp src/decode_batches.hpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
 
 clean:
 	rm -rf build

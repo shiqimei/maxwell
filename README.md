@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v21`)
+## Performance Progression (`v0` Baseline → `v22-M`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -32,6 +32,28 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v19`** | Shared causal attention for preference pairs | `156.2 tok/s` | `715.1 tok/s` | `1,822.2 tok/s` | **`1,701.7 tok/s` Q4** |
 | **`v20`** | GQA query fold onto MMA attention | `156.0 tok/s` | `714.9 tok/s` | **`1,949.3 tok/s`** (`657.8` Mini) | `1,695.9 tok/s` Q4 |
 | **`v21`** | Overlap gradient reduction | — | — | — | **`1,732.4 tok/s` Q4** |
+| **`v22-M`** | [Mac Mini batch tuning](#decode-batch-size-and-rounding), 658.3 → 677.1 tok/s | — | — | — | — |
+
+### Decode batch size and rounding
+
+The M4 Mini processed **677.1 tok/s** at B=256 with 64-row projection tiles, up **2.8%** from B=64. Each row below averages two runs in opposite order, with four warmup steps and 64 timed steps after 256 zero-filled KV slots. Larger batches trade higher throughput for longer waits between tokens. The default cluster batches remain 128/64.
+
+| Mini batch | tok/s, first and second run | Mean ms/step | Peak active MiB |
+|---:|---:|---:|---:|
+| 64 | 657.77 / 658.85 | 97.22 | 6,894 |
+| 128 | 669.69 / 669.63 | 191.14 | 7,771 |
+| 256 | 677.37 / 676.74 | 378.11 | 9,542 |
+
+On the Mini, simply widening the batch to 256 reached 714.0 tok/s but changed 2,146 of 4,096 teacher-forced predictions on random inputs. The first differences arose in the BF16 attention output and MLP down projections as MLX changed matrix reduction order. Splitting these two products into groups of 64 rows preserved every prediction and every newly written key and value across 42 layers in the same test. The other projections and attention still process the full batch. This comparison checks the tested widths, MLX build and inputs. It does not measure answer quality.
+
+```sh
+make test-decode-batches
+make build/test_decode_width
+./build/test_decode_width --model "$MODEL" --backend any 64 256 64
+./build/metal_rl_engine --model "$MODEL" --q4 --g128 --cache-decode-all --cache-head --test-kernels --projection-batch 64 --decode-sweep 64,128,256,256,128,64
+```
+
+`--decode-sweep` runs only the listed decode batches and clears unused allocations between points while retaining model weights. `--batch`, `--projection-batch` and each sweep entry accept either one number (rank 1 takes half, minimum 1) or an explicit pair such as `256/64`. Projection tiling is opt-in. When a batch exceeds the tile size it must split evenly into tiles of at least 64 rows. Both machines passed kernel checks. The violet point shows the Mini alone while the Pro was occupied.
 
 ### Overlap gradient reduction with the frozen prefix
 

@@ -129,6 +129,7 @@ struct MiniCPM5Engine {
   // latency-bound one-pass vector kernel (B=128: 17.6 -> 9.0 ms/step of SDPA, 90 -> 178 GB/s of KV).
   bool gqa_fold = true;
   int gqa_mma_min_batch = 2;
+  int projection_batch = 0;
 
   MiniCPM5Engine(const std::string& safetensors_path, bool quantize_q4, int rank = 0, int group_size = 64, int bits = 4)
       : is_q4(quantize_q4),
@@ -297,6 +298,18 @@ struct MiniCPM5Engine {
       }
       return w.forward(x);
     };
+    // MLX can change the reduction order of the two 2048-output matrix
+    // products at larger batch sizes. Tile just these projections so the
+    // other products and attention still see the full batch.
+    auto project_out = [&](const LinearWeight& w, const mx::array& x) {
+      if constexpr (Consecutive) return project(w, x);
+      if (projection_batch <= 0 || B <= projection_batch) return project(w, x);
+      if (B % projection_batch || projection_batch < LinearWeight::DENSE_MIN_ROWS)
+        throw std::invalid_argument("Invalid decode projection batch");
+      auto pieces = mx::split(x, B / projection_batch, 0);
+      for (auto& piece : pieces) piece = w.forward(piece);
+      return mx::concatenate(pieces, 0);
+    };
     mx::array x = mx::reshape(mx::take(embed_w, tok_ids, 0), {B, 1, D_MODEL});
     mx::array h = mx::fast::rms_norm(x, layers[0].in_norm, RMS_EPS);
 
@@ -347,12 +360,12 @@ struct MiniCPM5Engine {
         return mx::concatenate(rows, 0);
       }();
       // Each row is (N_HEADS, 1, HEAD_DIM), including consecutive queries.
-      mx::array attn_out = project(L.w_o, mx::reshape(o, {B, 1, Q_DIM}));
+      mx::array attn_out = project_out(L.w_o, mx::reshape(o, {B, 1, Q_DIM}));
 
       auto [x1, h_mlp] = fused_res_rmsnorm(x, attn_out, L.post_norm);
       x = x1;
 
-      mx::array mlp_out = project(L.w_down, fused_swiglu(project(L.w_gate_up, h_mlp)));
+      mx::array mlp_out = project_out(L.w_down, fused_swiglu(project(L.w_gate_up, h_mlp)));
       const mx::array& next_w = (i + 1 < N_LAYERS) ? layers[i + 1].in_norm : final_norm;
       auto [x2, h_next] = fused_res_rmsnorm(x, mlp_out, next_w);
       x = x2;
