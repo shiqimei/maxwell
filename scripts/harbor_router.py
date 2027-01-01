@@ -35,24 +35,30 @@ NATIVE_FAST_SUITES = [
     ("mbpp-agent", "1.0", 257, "MBPP Sanitized: Python coding & test verification tasks"),
     ("quixbugs", "1.0", 40, "QuixBugs: Classic single-line Python algorithm repair benchmark"),
     ("swe-repo-bugfix", "1.0", 26, "Multi-file Python repository bug-fix benchmark with unittest/pytest"),
-    ("terminal-bench", "2.0", 89, "Terminal-Bench: POSIX / CLI / tar / log / JSON / INI agentic tasks"),
+    ("terminal-bench", "1.0", 80, "Terminal-Bench 1.0: Classic POSIX / CLI / git / shell agentic benchmark"),
+    ("terminal-bench", "2.0", 89, "Terminal-Bench 2.0: Harbor official v2.0 terminal agentic benchmark"),
+    ("terminal-bench", "2.1", 89, "Terminal-Bench 2.1: Updated v2.1 terminal agentic benchmark split"),
+    ("terminal-bench", "4.1", 100, "Terminal-Bench 4.1: Frontier v4.1 terminal & systems agentic benchmark"),
     ("mcs-ood-discovery", "1.0", 10, "Maxwell OOD 80/20 Scientific Discovery & Bidirectional Calibration"),
 ]
 
 
 def classify_route(name: str) -> str:
-    return "HARBOR_CONTAINER" if name in CONTAINER_ONLY_DATASETS else "LOCAL_SEATBELT"
+    base = name.split("@", 1)[0]
+    return "HARBOR_CONTAINER" if base in CONTAINER_ONLY_DATASETS else "LOCAL_SEATBELT"
 
 
 def build_catalog(raw_path: str, out_path: str):
-    seen = set()
+    seen = set()  # Deduplicate by (name, version) so ALL versions of every dataset are preserved!
     items = []
     # Include Maxwell's pre-verified fast local suites first
     for nm, ver, cnt, desc in NATIVE_FAST_SUITES:
-        seen.add(nm)
+        key = (nm, ver)
+        seen.add(key)
         items.append({
             "name": nm,
             "version": ver,
+            "id": f"{nm}@{ver}",
             "tasks_count": cnt,
             "description": desc,
             "sandbox_route": "LOCAL_SEATBELT",
@@ -63,12 +69,15 @@ def build_catalog(raw_path: str, out_path: str):
             raw = json.load(f)
         for d in raw:
             nm = d.get("name", "")
-            if not nm or nm in seen:
+            ver = str(d.get("version", "1.0"))
+            key = (nm, ver)
+            if not nm or key in seen:
                 continue
-            seen.add(nm)
+            seen.add(key)
             items.append({
                 "name": nm,
-                "version": str(d.get("version", "1.0")),
+                "version": ver,
+                "id": f"{nm}@{ver}",
                 "tasks_count": len(d.get("tasks", [])),
                 "description": str(d.get("description", ""))[:180],
                 "sandbox_route": classify_route(nm),
@@ -97,35 +106,45 @@ def send_tcp(host: str, port: int, cmd: str) -> str:
 
 
 def run_dataset(dataset: str, n_sample: int, tcp_port: int, http_port: int):
+    base_name = dataset.split("@", 1)[0]
+    ver_tag = dataset.split("@", 1)[1] if "@" in dataset else ""
     route = classify_route(dataset)
-    print(f"[HarborRouter] Dispatching dataset={dataset} n={n_sample} -> route={route}")
+    print(f"[HarborRouter] Dispatching dataset={dataset} (base={base_name}, ver={ver_tag}) n={n_sample} -> route={route}")
     if route == "LOCAL_SEATBELT":
-        # Fast-path: check if dataset is in our prepared 60-task TSV or generate on demand!
+        # Fast-path: check if dataset (or its base_name) is in our prepared 60-task TSV!
         tsv_all = "/tmp/maxwell/evals/agentic_evals_60.tsv"
-        out_tsv = f"/tmp/maxwell/evals/run_{dataset.replace('/', '_')}_{n_sample}.tsv"
+        safe_id = dataset.replace("/", "_").replace("@", "_v")
+        out_tsv = f"/tmp/maxwell/evals/run_{safe_id}_{n_sample}.tsv"
         matched = []
         if os.path.exists(tsv_all):
             with open(tsv_all, "r", encoding="utf-8") as f:
                 for line in f:
-                    if line.startswith(dataset + "\t"):
-                        matched.append(line)
+                    if line.startswith(dataset + "\t") or line.startswith(base_name + "\t"):
+                        # Re-tag dataset & task_id with exact version so each version has its own row in Evals!
+                        cols = line.rstrip("\n").split("\t")
+                        if len(cols) >= 6:
+                            cols[0] = dataset
+                            cols[1] = f"{safe_id}_{cols[1]}"
+                            matched.append("\t".join(cols) + "\n")
         if matched:
             rng = random.Random(42)
             picked = rng.sample(matched, min(n_sample, len(matched))) if len(matched) > n_sample else matched
             with open(out_tsv, "w", encoding="utf-8") as f:
                 f.writelines(picked)
             resp = send_tcp("127.0.0.1", tcp_port, f"RUN_EVAL_FILE {out_tsv}")
-            print(f"[HarborRouter] LOCAL_SEATBELT enqueued {len(picked)} tasks -> {resp}")
+            print(f"[HarborRouter] LOCAL_SEATBELT enqueued {len(picked)} tasks for {dataset} -> {resp}")
             return
 
-        # Generic Harbor git task adapter -> LOCAL_SEATBELT (extracts instruction.md + tests/test.sh!)
+        # Generic Harbor git task adapter -> LOCAL_SEATBELT (matches exact (name, version) first, then name!)
         raw_path = "/tmp/maxwell/evals/harbor_registry_raw.json"
         if not os.path.exists(raw_path):
             print("[HarborRouter] ERR registry not cached")
             return
         with open(raw_path, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        entry = next((d for d in raw if d.get("name") == dataset), None)
+        entry = next((d for d in raw if d.get("name") == base_name and (not ver_tag or str(d.get("version", "")) == ver_tag)), None)
+        if not entry:
+            entry = next((d for d in raw if d.get("name") == base_name), None)
         if not entry or not entry.get("tasks"):
             print(f"[HarborRouter] ERR dataset {dataset} not found in Harbor registry")
             return

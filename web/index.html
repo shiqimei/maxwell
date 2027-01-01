@@ -1238,7 +1238,7 @@
           <td>${r.tasks_count}</td>
           <td>${isFast ? '<span class="pill green">⚡ LOCAL_SEATBELT</span>' : '<span class="pill blue">🐳 HARBOR_CLI</span>'}</td>
           <td style="font-family:var(--sans);max-width:420px;white-space:normal;">${esc(r.description)}</td>
-          <td><button class="btn" onclick="triggerHarborEval('${esc(r.name)}', this)">Run Eval</button></td>
+          <td><button class="btn" onclick="triggerHarborEval('${esc(r.id || (r.name + '@' + r.version))}', this)">Run Eval</button></td>
         </tr>`;
       }).join('') : '<tr><td colspan="6" class="empty">No matching Harbor datasets</td></tr>';
     }

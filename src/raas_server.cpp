@@ -541,9 +541,9 @@ int main(int argc, char** argv) {
           }
         }
         if (ds.empty()) return "{\"ok\":false,\"error\":\"missing dataset\"}";
-        // Sanitize dataset name (alnum, -, _, /, .)
+        // Sanitize dataset name (alnum, -, _, /, ., @)
         for (char c : ds) {
-          if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_' && c != '/' && c != '.') {
+          if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_' && c != '/' && c != '.' && c != '@') {
             return "{\"ok\":false,\"error\":\"invalid dataset name\"}";
           }
         }
