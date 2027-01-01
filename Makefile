@@ -7,11 +7,11 @@ TARGET := build/metal_rl_engine
 
 all: $(TARGET)
 
-$(TARGET): src/main.cpp src/engine.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
+$(TARGET): src/main.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) src/main.cpp $(LDFLAGS) -o $(TARGET)
 
-build/test_cache_gate_up: tests/cache_gate_up.cpp src/engine.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
+build/test_cache_gate_up: tests/cache_gate_up.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
 
@@ -29,7 +29,7 @@ test-head-cache: build/test_cache_gate_up
 	./$< "$(MODEL)" 128 4 --head
 	./$< "$(MODEL)" 128 3 --head
 
-build/test_cache_train: tests/cache_train.cpp src/engine.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
+build/test_cache_train: tests/cache_train.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
 
@@ -46,3 +46,12 @@ test-work:
 
 clean:
 	rm -rf build
+
+build/test_orpo_pairs: tests/orpo_pairs.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+
+.PHONY: test-orpo-pairs
+test-orpo-pairs: build/test_orpo_pairs
+	@test -n "$(MODEL)" || { echo 'Set MODEL to the MiniCPM5 checkpoint'; exit 1; }
+	./$< --model "$(MODEL)"

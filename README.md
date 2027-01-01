@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v13`)
+## Performance Progression (`v0` Baseline → `v14`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -23,6 +23,15 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v12`** | Q4 `g128` + fused SwiGLU backward | `156.2 tok/s` | `719.1 tok/s` | `1,807.7 tok/s` | **`1,038.0 tok/s` Q4** |
 | **`v13`** | Q4 `g128` + cached vocabulary projection | `156.0 tok/s` | `826.0 tok/s` | `1,800.6 tok/s` | `1,031.6 tok/s` Q4 |
 | **`v13-12`** | Same configuration, 12 timed ORPO steps | `156.6 tok/s` | `709.8 tok/s` | `1,823.3 tok/s` | `1,030.7 tok/s` Q4 |
+| **`v14`** | Same-pair ORPO comparison, 4 steps | — | — | — | **`1,339.1 tok/s` Q4** |
+
+### Shared prompts for ORPO
+
+With `--paired-prompts`, each synthetic pair has a common 256-token prompt and two independent continuations. Use `--share-prompts` on both ranks to run the same pairs with shared projections. The default still benchmarks independent sequences. The layout checks prompt IDs before sharing. Every training step recomputes all layers, and causal attention sees both complete sequences with their original positions. Linear projections process 766 rows per pair instead of 1,022. The backward pass combines both contributions to the prompt.
+
+On the same four timed updates, throughput increased from **1,078.2 to 1,339.1 input tok/s (+24.2%)**. Peak active memory in the comparison fell from 22,239 to 21,577 MiB on the Pro and 10,212 to 9,912 MiB on the Mini. The maximum absolute loss difference across both ranks was 3.82e-6, and the largest relative L2 difference in synchronized LoRA gradients was 7.67e-7. Run `make test-orpo-pairs MODEL=/path/to/model.safetensors` to compare every step. For the distributed check, build `build/test_orpo_pairs` locally on each Mac and run it with `--model CHECKPOINT --backend ring` under the same MLX rank settings as the benchmark.
+
+The chart counts both 512-token input sequences in each pair. The CLI also reports completed pairs and a token rate counting the prompt once. Shared work costs about 5.519 GFLOPs per logical input token. For a longer run, add `--share-prompts` to the 12-step command below.
 
 ### Reading the throughput numbers
 

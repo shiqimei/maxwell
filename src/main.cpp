@@ -18,6 +18,7 @@ int main(int argc, char** argv) {
   int batch = 128;
   int lora_start = 16;
   int orpo_steps = 4;
+  mrl::PromptMode prompts = mrl::PromptMode::independent;
   std::string backend = "any";
   bool run_orpo = true;
   bool test_kernels = false;
@@ -45,6 +46,8 @@ int main(int argc, char** argv) {
     }
     else if (a == "--backend" && i + 1 < argc) backend = argv[++i];
     else if (a == "--no-orpo") run_orpo = false;
+    else if (a == "--paired-prompts") prompts = mrl::PromptMode::paired;
+    else if (a == "--share-prompts") prompts = mrl::PromptMode::shared;
     else if (a == "--cache-train") cache_train = true;
     else if (a == "--cache-gate-up") cache_gate_up = true;
     else if (a == "--cache-head") cache_head = true;
@@ -103,11 +106,21 @@ int main(int argc, char** argv) {
     if (cache_train) eng.cache_batch_weights(/*full=*/cluster.rank == 0);
     mlx::core::reset_peak_memory();
     constexpr int seq_len = 512;
-    double train_tok_s = eng.bench_distributed_orpo(cluster, seq_len, orpo_steps, lora_start);
-    double flops = eng.work().orpo_flops(seq_len, seq_len - 1 - seq_len / 2, lora_start, eng.LORA_RANK);
+    constexpr int prompt_len = seq_len / 2;
+    double train_tok_s = eng.bench_distributed_orpo(cluster, seq_len, orpo_steps, lora_start, prompts);
+    double flops = eng.work().orpo_flops(seq_len, seq_len - 1 - prompt_len, lora_start,
+                                         eng.LORA_RANK, prompts == mrl::PromptMode::shared ? prompt_len : 0);
     std::cout << "[Rank " << cluster.rank << "] ORPO peak active memory: " << std::fixed
               << std::setprecision(1) << mlx::core::get_peak_memory() / 1048576.0 << " MiB\n" << std::flush;
     if (cluster.rank == 0) {
+      if (prompts != mrl::PromptMode::independent) {
+        double pairs_s = train_tok_s / (2 * seq_len);
+        std::cout << "ORPO paired prompts (sharing "
+                  << (prompts == mrl::PromptMode::shared ? "on" : "off") << "): "
+                  << std::setprecision(3) << pairs_s << " pairs/s, "
+                  << std::setprecision(1) << pairs_s * (2 * seq_len - prompt_len)
+                  << " input tok/s counting each prompt once\n";
+      }
       std::cout << "==> CLUSTER HETEROGENEOUS ORPO TRAINING (" << cluster.world_size
                 << " nodes, L" << lora_start << "..41, all_sum): "
                 << std::fixed << std::setprecision(1) << train_tok_s << " train tok/s ("

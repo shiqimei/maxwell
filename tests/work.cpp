@@ -8,5 +8,6 @@ static_assert(model.decode_flops(292.5) == 4599029760);
 // v3 scores all positions with 42 adapters. v12 scores 255 with 26 adapters.
 static_assert(model.orpo_flops(512, 511, 0, 16) == 9236329088);
 static_assert(model.orpo_flops(512, 255, 16, 16) == 7121298048);
+static_assert(model.orpo_flops(512, 255, 16, 16, 256) == 5519155840);
 
 int main() {}

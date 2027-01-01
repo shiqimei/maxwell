@@ -13,6 +13,7 @@
 
 #include "distributed.hpp"
 #include "kernels.hpp"
+#include "orpo_pairs.hpp"
 #include "work.hpp"
 #include "mlx/mlx.h"
 
@@ -597,13 +598,9 @@ struct MiniCPM5Engine {
     return ok;
   }
 
-  // v9 Shattering BOTH Walls:
-  //   1. Frozen lexical prefix L00..L{lora_start-1} runs OUTSIDE value_and_grad using custom .metal fused kernels
-  //      (zero autograd tape overhead + zero saved activations for frozen layers!)
-  //   2. Assistant-masked lm_head slicing (-50% logits FLOPs & memory, exact math!)
-  //   3. Coalesced 1-shot `all_sum` across all LoRA gradient tensors (1 LAN RTT instead of 52!)
-  //   4. 3:1 Heterogeneous batching (Jarvis M4 Pro = 3 pairs B=6, Mac Mini M4 = 1 pair B=2 -> 4 pairs/step, zero straggler!)
-  double bench_distributed_orpo(const ClusterContext& cluster, int seq_len = 512, int n_steps = 4, int lora_start = 16) const {
+  double bench_distributed_orpo(
+      const ClusterContext& cluster, int seq_len = 512, int n_steps = 4, int lora_start = 16,
+      PromptMode mode = PromptMode::independent, std::vector<OrpoStep>* audit = nullptr) const {
     const int R = LORA_RANK;
     const float LORA_SCALE = 2.0f / static_cast<float>(R);
     const float LR = 1.5e-5f;
@@ -627,10 +624,17 @@ struct MiniCPM5Engine {
 
     mx::random::seed(20270170 + cluster.rank * 997);
     mx::array batch_ids = mx::random::randint(10, 5000, {B_train, seq_len}, mx::int32);
+    // Only the synthetic generator creates matching prompts. The packing
+    // code below validates its inputs and never edits a provided example.
+    if (mode != PromptMode::independent) {
+      auto prompts = mx::slice(batch_ids, {0, 0}, {local_pairs, prompt_len});
+      batch_ids = mx::slice_update(batch_ids, prompts, {local_pairs, 0}, {B_train, prompt_len});
+    }
     mx::eval(batch_ids);
 
     int L = seq_len - 1;
-    mx::array inp = mx::slice(batch_ids, {0, 0}, {B_train, L});
+    OrpoPairs layout{local_pairs, L, prompt_len, mode == PromptMode::shared};
+    mx::array inp = layout.inputs(batch_ids);
     mx::array tgt_asst = mx::slice(batch_ids, {0, prompt_len + 1}, {B_train, L + 1});
 
     // Helper: run frozen prefix L00..L{lora_start-1} completely OUTSIDE autograd using custom .metal fused kernels!
@@ -640,14 +644,15 @@ struct MiniCPM5Engine {
       mx::array h = mx::fast::rms_norm(x, layers[0].in_norm, RMS_EPS);
       for (int i = 0; i < lora_start; ++i) {
         const auto& LW = layers[i];
-        mx::array qkv = LW.w_qkv.forward(h);
+        mx::array qkv = layout.expand_qkv(LW.w_qkv.forward(h));
         mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B_train, L, Q_DIM}), {B_train, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
         mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {B_train, L, Q_DIM + KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
         mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {B_train, L, Q_DIM + 2 * KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
         q = mx::fast::rope(q, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
         k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
         mx::array o = sdpa_compat(q, k, v, ATTN_SCALE, std::string("causal"));
-        mx::array attn_out = LW.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B_train, L, Q_DIM}));
+        o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B_train, L, Q_DIM});
+        mx::array attn_out = LW.w_o.forward(layout.compact_attention(o));
         auto [x1, h_mlp] = fused_res_rmsnorm(x, attn_out, LW.post_norm);
         x = x1;
         mx::array mlp_out = LW.w_down.forward(fused_swiglu(LW.w_gate_up.forward(h_mlp)));
@@ -669,7 +674,7 @@ struct MiniCPM5Engine {
         const auto& LW = layers[i];
         int pi = i - lora_start;
         mx::array h = mx::fast::rms_norm(x, LW.in_norm, RMS_EPS);
-        mx::array qkv = LW.w_qkv.forward(h);
+        mx::array qkv = layout.expand_qkv(LW.w_qkv.forward(h));
         mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B_train, L, Q_DIM}), {B_train, L, N_HEADS, HEAD_DIM}), {0, 2, 1, 3});
         mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM}, {B_train, L, Q_DIM + KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
         mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, Q_DIM + KV_DIM}, {B_train, L, Q_DIM + 2 * KV_DIM}), {B_train, L, N_KV, HEAD_DIM}), {0, 2, 1, 3});
@@ -677,6 +682,7 @@ struct MiniCPM5Engine {
         k = mx::fast::rope(k, HEAD_DIM, false, ROPE_BASE, 1.0f, 0);
         mx::array o = sdpa_compat(q, k, v, ATTN_SCALE, std::string("causal"));
         o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B_train, L, Q_DIM});
+        o = layout.compact_attention(o);
         mx::array lora_delta = mx::matmul(mx::matmul(o, p[2 * pi]), p[2 * pi + 1]) * LORA_SCALE;
         x = mx::add(x, mx::add(LW.w_o.forward(o), lora_delta));
 
@@ -684,7 +690,7 @@ struct MiniCPM5Engine {
         mx::array gu = LW.w_gate_up.forward(h2);
         x = mx::add(x, LW.w_down.forward(train_swiglu(gu)));
       }
-      mx::array x_asst = mx::slice(x, {0, prompt_len, 0}, {B_train, L, D_MODEL});
+      mx::array x_asst = layout.answers(x);
       mx::array logits = lm_head.forward(mx::fast::rms_norm(x_asst, final_norm, RMS_EPS));
       mx::array ce = mx::fast::cross_entropy(logits, tgt_asst);
       mx::array mean_lp = mx::negative(mx::mean(ce, 1));
@@ -724,6 +730,7 @@ struct MiniCPM5Engine {
       for (size_t i = 0; i < params.size(); ++i) params[i] = params[i] - LR * grads[i];
       mx::eval(params);
       mx::eval(vals);
+      if (audit) audit->push_back({vals[0], grads});
     }
     double dt = elapsed_s(t0) / n_steps;
     return (static_cast<double>(total_pairs_per_step) * 2.0 * seq_len) / dt;

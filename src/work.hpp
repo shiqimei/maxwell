@@ -19,7 +19,8 @@ struct ModelWork {
 
   // Input tok/s includes the final token, even though it is only a target.
   // For a frozen linear layer the backward pass needs only the input gradient.
-  constexpr double orpo_flops(int seq_len, int head_rows, int first_lora, int rank) const {
+  constexpr double orpo_flops(int seq_len, int head_rows, int first_lora, int rank,
+                              int shared_prompt_rows = 0) const {
     int active = layers - first_lora;
     double body = 2.0 * layers * block_weights();
     // The first adapter sits on W_o. Its attention inputs are constants.
@@ -29,8 +30,12 @@ struct ModelWork {
     body += 6.0 * active * rank * (query + hidden) - 2.0 * query * rank;
     // Causal QK and AV products have mean context seq_len / 2, with
     // two additional products per operation in the differentiable layers.
-    body += 4.0 * query * (seq_len / 2.0) * (layers + 2 * (active - 1));
-    return (body * (seq_len - 1) + 4.0 * head_weights() * head_rows) / seq_len;
+    double attention = 4.0 * query * (seq_len / 2.0) * (layers + 2 * (active - 1));
+    // Only projections and adapters share the prompt. Both full sequences
+    // still enter attention, and the vocabulary projection scores both answers.
+    double linear_rows = seq_len - 1 - shared_prompt_rows / 2.0;
+    return (body * linear_rows + attention * (seq_len - 1)
+            + 4.0 * head_weights() * head_rows) / seq_len;
   }
 };
 
