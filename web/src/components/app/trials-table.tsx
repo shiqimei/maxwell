@@ -66,7 +66,7 @@ export function TrialsTable({ trials, compact, empty, sorting }: { trials: Trial
           {!compact && <TableHead className="w-16">{t("col.node")}</TableHead>}
           {!compact && <TableHead className="w-14">{t("col.policy")}</TableHead>}
           {head("turns", t("col.turns"), "w-14 text-right", t("hint.turns"))}
-          {!compact && <HintHead hint={t("hint.probes")} className="w-24 text-right">{t("col.probes")}</HintHead>}
+          {!compact && <HintHead hint={t("hint.probes")} className="w-16 text-right">{t("col.probes")}</HintHead>}
           {!compact && head("frac", t("col.holdout"), "w-[72px] text-right", t("hint.holdout"))}
           {head("reward", t("col.reward"), "w-[72px] text-right", t("hint.reward"))}
           <HintHead hint={t("hint.outcome")} className="w-28">{t("col.outcome")}</HintHead>
