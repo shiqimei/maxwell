@@ -74,6 +74,7 @@ class FlightRecorder {
       std::filesystem::create_directories(dir_, ec);
       traj_path_ = dir_ + "/trajectories.jsonl";
       train_path_ = dir_ + "/train_log.jsonl";
+      load_from_disk();
     }
   }
 
@@ -134,6 +135,7 @@ class FlightRecorder {
         << ",\"verified\":" << (ep.verified_before_done ? "true" : "false")
         << ",\"pivoted\":" << (ep.pivoted ? "true" : "false")
         << ",\"is_solvable\":" << (ep.is_solvable ? "true" : "false")
+        << ",\"is_eval\":" << (ep.is_eval ? "true" : "false")
         << ",\"said_done\":" << (ep.said_done ? "true" : "false")
         << ",\"said_unknown\":" << (ep.said_unknown ? "true" : "false")
         << ",\"overconf\":" << (ep.overconfident ? "true" : "false")
@@ -141,7 +143,20 @@ class FlightRecorder {
         << ",\"wall_s\":" << std::setprecision(3) << ep.wall_s
         << ",\"n_toks\":" << ep.full_token_ids.size()
         << ",\"prompt_len\":" << ep.prompt_len
-        << "}\n";
+        << ",\"prompt\":\"" << store_json_esc(ep.prompt_text) << "\""
+        << ",\"steps\":[";
+    for (size_t i = 0; i < ep.steps.size(); ++i) {
+      if (i) ofs << ',';
+      const auto& st = ep.steps[i];
+      ofs << "{\"turn\":" << st.turn
+          << ",\"assistant\":\"" << store_json_esc(st.assistant_text) << "\""
+          << ",\"bash_cmd\":\"" << store_json_esc(st.bash_cmd) << "\""
+          << ",\"exit_code\":" << st.exit_code
+          << ",\"stdout\":\"" << store_json_esc(st.stdout_str) << "\""
+          << ",\"stderr\":\"" << store_json_esc(st.stderr_str) << "\""
+          << ",\"exec_ms\":" << st.exec_ms << "}";
+    }
+    ofs << "]}\n";
   }
 
   McsSummary mcs_summary(int audit_passed, int audit_total) const {
@@ -432,6 +447,142 @@ class FlightRecorder {
   }
 
  private:
+  static std::string j_str(const std::string& s, const std::string& key, size_t from = 0) {
+    std::string pat = "\"" + key + "\":\"";
+    size_t p = s.find(pat, from);
+    if (p == std::string::npos) return "";
+    p += pat.size();
+    std::string out;
+    while (p < s.size()) {
+      char c = s[p++];
+      if (c == '"') break;
+      if (c == '\\' && p < s.size()) {
+        char e = s[p++];
+        if (e == 'n') out.push_back('\n');
+        else if (e == 'r') out.push_back('\r');
+        else if (e == 't') out.push_back('\t');
+        else out.push_back(e);
+      } else {
+        out.push_back(c);
+      }
+    }
+    return out;
+  }
+
+  static double j_num(const std::string& s, const std::string& key, double def = 0.0, size_t from = 0) {
+    std::string pat = "\"" + key + "\":";
+    size_t p = s.find(pat, from);
+    if (p == std::string::npos) return def;
+    p += pat.size();
+    try { return std::stod(s.substr(p)); } catch (...) { return def; }
+  }
+
+  static bool j_bool(const std::string& s, const std::string& key, bool def = false, size_t from = 0) {
+    std::string pat = "\"" + key + "\":";
+    size_t p = s.find(pat, from);
+    if (p == std::string::npos) return def;
+    p += pat.size();
+    if (s.compare(p, 4, "true") == 0) return true;
+    if (s.compare(p, 5, "false") == 0) return false;
+    return def;
+  }
+
+  void load_from_disk() {
+    if (traj_path_.empty() || !std::filesystem::exists(traj_path_)) return;
+    std::ifstream ifs(traj_path_);
+    std::string line;
+    while (std::getline(ifs, line)) {
+      if (line.size() < 10 || line[0] != '{') continue;
+      TrialRecord tr;
+      tr.ts_ms = static_cast<int64_t>(j_num(line, "ts_ms", 0));
+      tr.n_toks = static_cast<size_t>(j_num(line, "n_toks", 0));
+      auto& e = tr.ep;
+      e.task_id = j_str(line, "task_id");
+      if (e.task_id.empty()) continue;
+      e.group_id = j_str(line, "group_id");
+      e.family = j_str(line, "family");
+      e.node_name = j_str(line, "node");
+      e.policy_ver = static_cast<int>(j_num(line, "policy_ver", 0));
+      e.turns = static_cast<int>(j_num(line, "turns", 1));
+      e.passed = j_bool(line, "passed", false);
+      e.frac = static_cast<float>(j_num(line, "frac", 0.0));
+      e.reward = static_cast<float>(j_num(line, "reward", 0.0));
+      e.probed = j_bool(line, "probed", false);
+      e.unique_probes = static_cast<int>(j_num(line, "unique_probes", 0));
+      e.verified_before_done = j_bool(line, "verified", false);
+      e.pivoted = j_bool(line, "pivoted", false);
+      e.is_solvable = j_bool(line, "is_solvable", true);
+      e.is_eval = j_bool(line, "is_eval", false);
+      // Heuristic fallback for pre-v29 eval lines written before is_eval field was logged
+      if (!e.is_eval && (e.family == "humanevalfix" || e.family == "mbpp-agent" || e.family == "quixbugs" ||
+                         e.family == "swe-repo-bugfix" || e.family == "terminal-bench" || e.family == "mcs-ood-discovery")) {
+        e.is_eval = true;
+      }
+      e.said_done = j_bool(line, "said_done", false);
+      e.said_unknown = j_bool(line, "said_unknown", false);
+      e.overconfident = j_bool(line, "overconf", false);
+      e.underconfident = j_bool(line, "underconf", false);
+      e.wall_s = j_num(line, "wall_s", 0.0);
+      e.prompt_len = static_cast<int>(j_num(line, "prompt_len", 0));
+      e.prompt_text = j_str(line, "prompt");
+
+      // Parse persisted steps[] array if present
+      size_t sp = line.find("\"steps\":[");
+      if (sp != std::string::npos) {
+        size_t pos = sp + 9;
+        while (pos < line.size()) {
+          size_t ob = line.find('{', pos);
+          if (ob == std::string::npos) break;
+          int depth = 0;
+          bool in_s = false;
+          size_t end = ob;
+          while (end < line.size()) {
+            char c = line[end++];
+            if (in_s) { if (c == '\\' && end < line.size()) end++; else if (c == '"') in_s = false; }
+            else { if (c == '"') in_s = true; else if (c == '{') depth++; else if (c == '}') { if (--depth == 0) break; } }
+          }
+          std::string obj = line.substr(ob, end - ob);
+          TrajectoryStep st;
+          st.turn = static_cast<int>(j_num(obj, "turn", 1));
+          st.assistant_text = j_str(obj, "assistant");
+          st.bash_cmd = j_str(obj, "bash_cmd");
+          st.exit_code = static_cast<int>(j_num(obj, "exit_code", 0));
+          st.stdout_str = j_str(obj, "stdout");
+          st.stderr_str = j_str(obj, "stderr");
+          st.exec_ms = j_num(obj, "exec_ms", 0.0);
+          e.steps.push_back(std::move(st));
+          pos = end;
+        }
+      }
+
+      if (trial_by_id_.find(e.task_id) == trial_by_id_.end()) recent_ids_.push_front(e.task_id);
+      trial_by_id_[e.task_id] = tr;
+      if (recent_ids_.size() > 600) {
+        trial_by_id_.erase(recent_ids_.back());
+        recent_ids_.pop_back();
+      }
+      if (e.is_eval) {
+        if (eval_by_id_.find(e.task_id) == eval_by_id_.end()) eval_ids_.push_front(e.task_id);
+        eval_by_id_[e.task_id] = tr;
+        if (eval_ids_.size() > 600) {
+          eval_by_id_.erase(eval_ids_.back());
+          eval_ids_.pop_back();
+        }
+      }
+      McsSignals sig;
+      sig.is_solvable = e.is_solvable;
+      sig.said_done = e.said_done;
+      sig.said_unknown = e.said_unknown;
+      sig.holdout_frac = e.frac;
+      sig.unique_probes = e.unique_probes;
+      sig.verified_before_done = e.verified_before_done;
+      sig.pivoted_after_error = e.pivoted;
+      sig.turns = e.turns;
+      if (e.is_eval) eval_mcs_agg_.add(sig);
+      else mcs_agg_.add(sig);
+    }
+  }
+
   struct TrialRecord {
     int64_t ts_ms = 0;
     size_t n_toks = 0;
