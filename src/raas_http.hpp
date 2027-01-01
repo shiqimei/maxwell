@@ -276,6 +276,8 @@ class OpenAIHttpServer {
   OpenAIHttpServer(int port, std::vector<WorkerRPC*> workers, const BpeTokenizer& tok)
       : port_(port), workers_(std::move(workers)), tok_(tok) {}
 
+  void set_metrics_callback(std::function<std::string(bool)> cb) { metrics_cb_ = std::move(cb); }
+
   void run_forever() {
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
@@ -380,7 +382,19 @@ class OpenAIHttpServer {
 
     if (first_line.find("GET /v1/models") == 0) {
       send_http(cfd, "200 OK", "application/json",
-                "{\"object\":\"list\",\"data\":[{\"id\":\"MiniCPM5-2B\",\"object\":\"model\",\"owned_by\":\"metal-rl-engine\"}]}");
+                "{\"object\":\"list\",\"data\":[{\"id\":\"MiniCPM5-2B\",\"object\":\"model\",\"owned_by\":\"maxwell\"}]}");
+      close(cfd);
+      return;
+    }
+    if (first_line.find("GET /metrics.json") == 0) {
+      std::string out = metrics_cb_ ? metrics_cb_(false) : "{}";
+      send_http(cfd, "200 OK", "application/json", out);
+      close(cfd);
+      return;
+    }
+    if (first_line.find("GET /metrics") == 0) {
+      std::string out = metrics_cb_ ? metrics_cb_(true) : "# maxwell metrics unavailable\n";
+      send_http(cfd, "200 OK", "text/plain; version=0.0.4", out);
       close(cfd);
       return;
     }
@@ -586,6 +600,7 @@ class OpenAIHttpServer {
   std::string warmed_sys_str_;
   std::mutex hist_mu_;
   std::unordered_map<std::string, std::vector<http_json::ChatMsg>> resp_history_;
+  std::function<std::string(bool)> metrics_cb_;
 };
 
 }  // namespace mrl::raas

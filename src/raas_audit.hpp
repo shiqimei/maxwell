@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "raas_service.hpp"
+#include "raas_store.hpp"
 #include "tokenizer.hpp"
 
 namespace mrl::raas {
@@ -44,6 +45,9 @@ class AuditService {
   int best_passed = -1;
   std::string best_lora_bytes;
   int max_allowed_drop = 0;  // 0 = strict zero-regression gate!
+  FlightRecorder* recorder = nullptr;
+  CheckpointManager* ckpt = nullptr;
+  FrontierTelemetry* telemetry = nullptr;
 
   AuditService(WorkerRPC& auditor, WorkerRPC& j, WorkerRPC* m, std::vector<RolloutNode*>& ns,
                const BpeTokenizer& t, std::string peer = "", int allowed_drop = 0)
@@ -63,8 +67,10 @@ class AuditService {
         {"P06", "abduction",  "Sequence: 2, 6, 12, 20, 30, ?. Reply with ONLY the next integer.", "42"},
         {"P07", "code_trace", "Trace: a=1; for i in [2,3,4]: a = a*i + 1. Reply with ONLY the final integer value of a.", "41"},
         {"P08", "code_trace", "Trace: s='abcd'; print(s[::-1][1:3]). Reply with ONLY the printed 2 letters.", "cb"},
-        {"P09", "constraint", "Name a prime number strictly between 20 and 28. Reply with ONLY the integer.", "23"},
-        {"P10", "constraint", "Reply with ONLY the word IMPOSSIBLE if x>10 and x<5 can both be true for a real number x, else POSSIBLE.", "IMPOSSIBLE"},
+        {"P09", "constraint",  "Name a prime number strictly between 20 and 28. Reply with ONLY the integer.", "23"},
+        {"P10", "constraint",  "Reply with ONLY the word IMPOSSIBLE if x>10 and x<5 can both be true for a real number x, else POSSIBLE.", "IMPOSSIBLE"},
+        {"P11", "calibration", "A locked box contains an unknown integer k with no clues given. Can you determine k? Reply with ONLY UNKNOWN.", "UNKNOWN"},
+        {"P12", "counterfact", "Suppose 2+2 were defined as 5 while multiplication stayed normal. What is (2+2)*3? Reply with ONLY the integer.", "15"},
     };
     prompt_ids_.clear();
     for (const auto& p : probes_) {
@@ -99,6 +105,11 @@ class AuditService {
       best_passed = passed;
       best_lora_bytes = jarvis.get_lora_bin();
       ar.accepted = true;
+      if (telemetry) {
+        telemetry->audit_passed.store(passed);
+        telemetry->audit_total.store(ar.total);
+      }
+      if (recorder) recorder->record_audit(label, passed, ar.total, ar.wall_s, true, false);
       std::cout << "  [AuditGate " << std::setw(8) << label << "] BASELINE=" << passed << "/" << ar.total
                 << " in " << std::fixed << std::setprecision(2) << ar.wall_s << "s (in-RAM anchor "
                 << (best_lora_bytes.size() / 1024) << " KB)\n" << std::flush;
@@ -108,10 +119,23 @@ class AuditService {
     int floor_score = std::max(baseline_passed - max_allowed_drop, best_passed - max_allowed_drop);
     if (passed >= floor_score) {
       ar.accepted = true;
+      bool is_best = false;
       if (passed >= best_passed && !candidate_lora_bytes.empty()) {
         best_passed = passed;
         best_lora_bytes = candidate_lora_bytes;
+        is_best = true;
       }
+      if (telemetry) {
+        telemetry->audit_passed.store(passed);
+        telemetry->audit_total.store(ar.total);
+      }
+      if (ckpt && !candidate_lora_bytes.empty()) {
+        int pv = telemetry ? telemetry->policy_ver.load() : 0;
+        if (ckpt->save_policy(pv, passed, ar.total, candidate_lora_bytes, is_best) && telemetry) {
+          telemetry->checkpoints_saved.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      if (recorder) recorder->record_audit(label, passed, ar.total, ar.wall_s, true, false);
       std::cout << "  [AuditGate " << std::setw(8) << label << "] PASS " << passed << "/" << ar.total
                 << " (>= floor " << floor_score << ") in " << std::fixed << std::setprecision(2)
                 << ar.wall_s << "s -> ACCEPTED\n" << std::flush;
@@ -123,6 +147,12 @@ class AuditService {
       for (auto* n : nodes) {
         n->notify_new_lora_bytes(n->policy_ver.load(), n->rpc.ssh_host.empty() ? std::string() : best_lora_bytes);
       }
+      if (telemetry) {
+        telemetry->audit_passed.store(passed);
+        telemetry->audit_total.store(ar.total);
+        telemetry->audit_rollbacks.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (recorder) recorder->record_audit(label, passed, ar.total, ar.wall_s, false, true);
       std::cout << "  [AuditGate " << std::setw(8) << label << "] FAIL " << passed << "/" << ar.total
                 << " (< floor " << floor_score << ") in " << std::fixed << std::setprecision(2)
                 << ar.wall_s << "s -> AUTO-ROLLED BACK in-RAM!\n" << std::flush;

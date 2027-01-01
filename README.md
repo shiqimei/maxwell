@@ -46,7 +46,8 @@ Full logs: [`benchmarks/e2e_history.jsonl`](benchmarks/e2e_history.jsonl) (E2E &
 | `e2e-v24` | 5-Family 240-Rollout Continuous Pipeline (`--bench-pipeline --tick 16`) + Async `AuditGate` | `1.77 rollouts/s` (`135.72s`, `252.6 tok/s`) |
 | `e2e-v25` | Zero-Copy Full-Pool Decode + O(1) Where-Scatter + SlotPool `SYS_PROMPT` Prefix-KV + Batched `K=4` RLOO | `1.89 rollouts/s` (`127.17s`, `321.3 tok/s`, `5.96ms` sync) |
 | `e2e-v26` | `BpeTokenizer` `\t` Fix + `std::move` KV Donation + 1-Pass RLOO + Adaptive Sandbox Coalesce | `1.92 rollouts/s` (`125.19s`, `5.95ms` sync, 5/5 Audit PASS) |
-| **`e2e-v27`** | **Varlen Zero-Padding Packed Prefill (`0.00%` pad) + Fused `ResRMSNorm` + Dual-Node 1-Pass RLOO (`3.53s`)** | **`2.13 rollouts/s`** (`112.76s`, **`339.0 tok/s`**, `97.3%` balance) |
+| `e2e-v27` | Varlen Zero-Padding Packed Prefill (`0.00%` pad) + Fused `ResRMSNorm` + Dual-Node 1-Pass RLOO (`3.53s`) | **`2.13 rollouts/s`** (`112.76s`, `339.0 tok/s`, `97.3%` balance) |
+| **`e2e-v28`** | **Frontier-Lab 5 Pillars: True Base-KL + Clipped IS-RLOO + EntropyGuard + `sandbox-exec` + Atomic `--resume` + Self-Healing + Active Curriculum + `/metrics`** | **`1.97 rollouts/s`** full-stack (`330.8 tok/s`, `3.37s` RLOO, 12-probe Audit `5/5 PASS`) |
 
 ## Quickstart
 
@@ -76,5 +77,6 @@ echo "ADD_WORKER mac3 192.168.1.140 9101 16" | nc 127.0.0.1 9100
 - [`src/raas_sandbox.hpp`](src/raas_sandbox.hpp) — Async POSIX `fork/execvp/poll` sandbox pool with `setrlimit` & anti-cheat command guard
 - [`src/raas_service.hpp`](src/raas_service.hpp) — Heterogeneous `RolloutNode` (real multi-turn text loop) & `TrainerService` (Staleness `<=1` + 2-node KL-RLOO `L34..41`)
 - [`src/raas_audit.hpp`](src/raas_audit.hpp) — `AuditService` (`GEN_CACHED` zero-regression gate + `<10ms` in-RAM LoRA rollback)
-- [`src/raas_http.hpp`](src/raas_http.hpp) — OpenAI Responses RFC (`/v1/responses`) & `/v1/chat/completions` SSE server with automatic Prefix-KV pre-warming for `pi` agent
+- [`src/raas_store.hpp`](src/raas_store.hpp) — `FlightRecorder` (`trajectories.jsonl`/`train_log.jsonl`), atomic `CheckpointManager` (`--resume`), and `FrontierTelemetry`
+- [`src/raas_http.hpp`](src/raas_http.hpp) — OpenAI Responses RFC (`/v1/responses`), `/v1/chat/completions`, Prometheus `/metrics` & `/metrics.json` with Prefix-KV pre-warming for `pi` agent
 - [`src/raas_server.cpp`](src/raas_server.cpp) — Main `maxwell` entry point (`--bench-pipeline`, `--bench-144`, `--port`, `--http-port`)

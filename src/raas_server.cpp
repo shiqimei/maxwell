@@ -174,6 +174,8 @@ int main(int argc, char** argv) {
   std::string tokenizer_path = "/Users/shiqi/models/MiniCPM5-2B/tokenizer.json";
   std::string peer_host = "shiqi@192.168.1.132";
   std::string prompt_file = "/tmp/metal_rl_cluster/benchmarks/lookup.ids";
+  std::string ckpt_dir = "/tmp/maxwell/runs/latest";
+  bool resume = false;
   bool bench_144 = false;
   bool bench_pipeline = false;
   bool test_tok = false;
@@ -199,6 +201,9 @@ int main(int argc, char** argv) {
     else if (a == "--jarvis-slots" && i + 1 < argc) jarvis_slots = std::stoi(argv[++i]);
     else if (a == "--mini-slots" && i + 1 < argc) mini_slots = std::stoi(argv[++i]);
     else if (a == "--tick" && i + 1 < argc) tick_steps = std::stoi(argv[++i]);
+    else if (a == "--checkpoint-dir" && i + 1 < argc) ckpt_dir = argv[++i];
+    else if (a == "--no-checkpoint") ckpt_dir.clear();
+    else if (a == "--resume") resume = true;
   }
 
   auto t_all = std::chrono::steady_clock::now();
@@ -253,23 +258,48 @@ int main(int argc, char** argv) {
             << (mini ? (" + Mini " + std::to_string(mini_slots) + "-slot pool") : "")
             << ", tick=" << tick_steps << ")\n" << std::flush;
 
-  // 2. Wire Pure C++20 Decoupled Services: TaskQueue -> RolloutService <-> SandboxService -> ReplayQueue -> TrainerService
+  // 2. Wire Pure C++20 Decoupled Services + Frontier-Lab Flight Recorder, Atomic Checkpointing & Telemetry
   TaskQueue tq;
   ReplayQueue rq(/*group_size=*/4);
   SandboxService sb(/*num_workers=*/24, /*timeout_ms=*/1000);
+  FrontierTelemetry telemetry;
+  FlightRecorder recorder(ckpt_dir);
+  CheckpointManager ckpt(ckpt_dir);
 
   std::vector<std::unique_ptr<WorkerRPC>> extra_rpcs;
   std::vector<std::unique_ptr<RolloutNode>> node_owners;
   std::vector<RolloutNode*> nodes;
   std::mutex nodes_mu;
   node_owners.push_back(std::make_unique<RolloutNode>(*jarvis, tq, rq, sb, tok, jarvis_slots, tick_steps, 1600));
+  node_owners.back()->recorder = &recorder;
+  node_owners.back()->telemetry = &telemetry;
   nodes.push_back(node_owners.back().get());
   if (mini) {
     node_owners.push_back(std::make_unique<RolloutNode>(*mini, tq, rq, sb, tok, mini_slots, tick_steps, 1600));
+    node_owners.back()->recorder = &recorder;
+    node_owners.back()->telemetry = &telemetry;
     nodes.push_back(node_owners.back().get());
   }
   TrainerService trainer(*jarvis, mini.get(), nodes, peer_host);
+  trainer.recorder = &recorder;
+  trainer.telemetry = &telemetry;
   AuditService auditor(mini ? *mini : *jarvis, *jarvis, mini.get(), nodes, tok, peer_host, /*allowed_drop=*/0);
+  auditor.recorder = &recorder;
+  auditor.ckpt = &ckpt;
+  auditor.telemetry = &telemetry;
+
+  if (resume && ckpt.enabled()) {
+    auto rs = ckpt.load_latest();
+    if (rs.found) {
+      jarvis->put_lora_bin(rs.lora_bytes);
+      if (mini) mini->put_lora_bin(rs.lora_bytes);
+      trainer.policy_ver = rs.policy_ver;
+      telemetry.policy_ver.store(rs.policy_ver);
+      for (auto* n : nodes) n->policy_ver.store(rs.policy_ver);
+      std::cout << "  [Maxwell-Resume] Restored best_policy.safetensors (v" << rs.policy_ver
+                << ", " << (rs.lora_bytes.size() / 1024) << " KB) from " << ckpt.dir() << "\n" << std::flush;
+    }
+  }
 
   // Pre-warm shared SYS_PROMPT Prefix-KV once on BOTH nodes (~80ms) so ALL 240 rollouts skip SYS_PROMPT prefill!
   {
@@ -290,6 +320,49 @@ int main(int argc, char** argv) {
     std::vector<WorkerRPC*> http_workers = {jarvis.get()};
     if (mini) http_workers.push_back(mini.get());
     http_srv = std::make_unique<OpenAIHttpServer>(http_port, http_workers, tok);
+    http_srv->set_metrics_callback([&](bool prom) -> std::string {
+      double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
+      std::lock_guard<std::mutex> lk(nodes_mu);
+      if (!prom) {
+        std::ostringstream js;
+        js << "{\"policy_ver\":" << telemetry.policy_ver.load()
+           << ",\"loss\":" << telemetry.last_loss.load()
+           << ",\"kl_base\":" << telemetry.last_kl_base.load()
+           << ",\"entropy\":" << telemetry.last_entropy.load()
+           << ",\"clip_frac\":" << telemetry.last_clip_frac.load()
+           << ",\"kl_beta\":" << telemetry.active_kl_beta.load()
+           << ",\"audit_passed\":" << telemetry.audit_passed.load()
+           << ",\"audit_total\":" << telemetry.audit_total.load()
+           << ",\"audit_rollbacks\":" << telemetry.audit_rollbacks.load()
+           << ",\"entropy_interventions\":" << telemetry.entropy_interventions.load()
+           << ",\"node_faults\":" << telemetry.node_faults.load()
+           << ",\"requeued_tasks\":" << telemetry.requeued_tasks.load()
+           << ",\"checkpoints_saved\":" << telemetry.checkpoints_saved.load()
+           << ",\"stats\":" << make_stats_json(tq, rq, sb, nodes, trainer.policy_ver, dt) << "}";
+        return js.str();
+      }
+      uint64_t comp = rq.total_episodes();
+      std::ostringstream pm;
+      pm << "# TYPE maxwell_rollouts_total counter\nmaxwell_rollouts_total " << comp << "\n"
+         << "# TYPE maxwell_rollouts_per_sec gauge\nmaxwell_rollouts_per_sec " << (dt > 0.01 ? comp / dt : 0.0) << "\n"
+         << "# TYPE maxwell_policy_version gauge\nmaxwell_policy_version " << telemetry.policy_ver.load() << "\n"
+         << "# TYPE maxwell_policy_entropy gauge\nmaxwell_policy_entropy " << telemetry.last_entropy.load() << "\n"
+         << "# TYPE maxwell_kl_base gauge\nmaxwell_kl_base " << telemetry.last_kl_base.load() << "\n"
+         << "# TYPE maxwell_clip_frac gauge\nmaxwell_clip_frac " << telemetry.last_clip_frac.load() << "\n"
+         << "# TYPE maxwell_audit_score gauge\nmaxwell_audit_score " << telemetry.audit_passed.load() << "\n"
+         << "# TYPE maxwell_audit_rollbacks_total counter\nmaxwell_audit_rollbacks_total " << telemetry.audit_rollbacks.load() << "\n"
+         << "# TYPE maxwell_node_faults_total counter\nmaxwell_node_faults_total " << telemetry.node_faults.load() << "\n"
+         << "# TYPE maxwell_requeued_tasks_total counter\nmaxwell_requeued_tasks_total " << telemetry.requeued_tasks.load() << "\n"
+         << "# TYPE maxwell_checkpoints_saved_total counter\nmaxwell_checkpoints_saved_total " << telemetry.checkpoints_saved.load() << "\n";
+      for (auto* n : nodes) {
+        uint64_t tc = n->tick_count.load();
+        double avg_b = tc ? static_cast<double>(n->active_slot_sum.load()) / tc : 0.0;
+        pm << "maxwell_node_healthy{node=\"" << n->rpc.name << "\"} " << (n->healthy.load() ? 1 : 0) << "\n"
+           << "maxwell_node_util_pct{node=\"" << n->rpc.name << "\"} " << (100.0 * avg_b / n->max_slots) << "\n"
+           << "maxwell_node_gen_tokens_total{node=\"" << n->rpc.name << "\"} " << n->gen_toks.load() << "\n";
+      }
+      return pm.str();
+    });
     if (port == 0 && !bench_144) {
       http_srv->run_forever();
     } else {
@@ -356,6 +429,7 @@ int main(int argc, char** argv) {
           RolloutTask t;
           t.task_id = std::string(families[f].name) + "_g" + std::to_string(g) + "_k" + std::to_string(k);
           t.group_id = std::string(families[f].name) + "_g" + std::to_string(g);
+          t.family = families[f].name;
           t.priority = (f + 1) * 10;
           t.temp = temps[k];
           t.max_turns = 6;
@@ -382,7 +456,9 @@ int main(int argc, char** argv) {
       double cum_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pipe).count();
       double cum_rps = (stage * 48.0) / std::max(0.01, cum_s);
       std::cout << "  [Pipeline S" << stage << "/5 " << families[stage - 1].name << "] collect=" << wait_s
-                << "s | train=" << st.train_s << "s (sync=" << st.sync_ms << "ms) | v" << st.policy_ver
+                << "s | train=" << st.train_s << "s (sync=" << st.sync_ms << "ms, kl=" << std::setprecision(4)
+                << st.avg_kl_base << ", H=" << std::setprecision(2) << st.avg_entropy
+                << ", clip=" << st.avg_clip_frac << ") | v" << st.policy_ver
                 << " | fresh=" << st.fresh_samples << " stale_drop=" << st.stale_dropped
                 << " | avg=" << cum_rps << " rollouts/s\n" << std::flush;
       // Launch AuditGate asynchronously so Jarvis keeps decoding the next task family with ZERO stall!
@@ -402,6 +478,12 @@ int main(int argc, char** argv) {
     std::cout << "\n=== MAXWELL 5-FAMILY CONTINUOUS PIPELINE COMPLETE ===\n";
     std::cout << "  240 Rollouts (5 Families) + 5x KL-RLOO + 5x Async AuditGate: " << pipe_s << "s (Total incl. boot: " << total_s << "s)\n";
     std::cout << "  >>> SUSTAINED PIPELINE THROUGHPUT: " << avg_rps << " rollouts/s <<<\n";
+    std::cout << "  Frontier: ckpts=" << telemetry.checkpoints_saved.load()
+              << " trajs=" << telemetry.trajectories_recorded.load()
+              << " kl_base=" << std::setprecision(4) << telemetry.last_kl_base.load()
+              << " H=" << std::setprecision(2) << telemetry.last_entropy.load()
+              << " rollbacks=" << telemetry.audit_rollbacks.load()
+              << " faults=" << telemetry.node_faults.load() << "\n";
     std::cout << "  Stats: " << make_stats_json(tq, rq, sb, nodes, trainer.policy_ver, pipe_s) << "\n" << std::flush;
   } else if (bench_144) {
     auto t_stream = std::chrono::steady_clock::now();

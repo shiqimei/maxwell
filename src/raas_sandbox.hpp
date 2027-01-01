@@ -118,7 +118,25 @@ inline ExecResult run_bash_posix(const std::string& work_dir, const std::string&
     dup2(err_pipe[1], STDERR_FILENO);
     close(out_pipe[0]); close(out_pipe[1]);
     close(err_pipe[0]); close(err_pipe[1]);
-    const char* argv[] = {"bash", "-lc", cmd.c_str(), nullptr};
+#ifdef __APPLE__
+    // Frontier-Lab Kernel-Level Seatbelt Isolation (macOS sandbox-exec):
+    // Denies ALL network access, denies reading /Users or /Volumes, and restricts ALL writes strictly to work_dir!
+    if (!work_dir.empty()) {
+      std::string priv_wd = (work_dir.rfind("/tmp/", 0) == 0) ? ("/private" + work_dir) : work_dir;
+      std::string profile =
+          "(version 1)"
+          "(allow default)"
+          "(deny network*)"
+          "(deny file-write* (subpath \"/\"))"
+          "(allow file-write* (subpath \"" + work_dir + "\") (subpath \"" + priv_wd +
+          "\") (subpath \"/dev/null\") (subpath \"/private/var/folders\"))"
+          "(deny file-read* (subpath \"/Users\") (subpath \"/Volumes\"))"
+          "(allow file-read* (subpath \"" + work_dir + "\") (subpath \"" + priv_wd + "\"))";
+      const char* argv[] = {"/usr/bin/sandbox-exec", "-p", profile.c_str(), "/bin/bash", "-c", cmd.c_str(), nullptr};
+      execvp("/usr/bin/sandbox-exec", const_cast<char* const*>(argv));
+    }
+#endif
+    const char* argv[] = {"bash", "-c", cmd.c_str(), nullptr};
     execvp("bash", const_cast<char* const*>(argv));
     _exit(127);
   }

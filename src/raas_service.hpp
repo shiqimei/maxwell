@@ -34,6 +34,7 @@
 
 #include "raas_queue.hpp"
 #include "raas_sandbox.hpp"
+#include "raas_store.hpp"
 #include "tokenizer.hpp"
 
 namespace mrl::raas {
@@ -351,8 +352,22 @@ class WorkerRPC {
     return outs;
   }
 
-  float step_rloo_batch(const std::vector<std::vector<int>>& seqs, const std::vector<int>& plens,
-                        const std::vector<float>& advs, float lr = 1.2e-5f) {
+  struct RlooStepOut {
+    float loss = 0.0f;
+    float kl_base = 0.0f;
+    float entropy = 0.0f;
+    float clip_frac = 0.0f;
+  };
+
+  void set_kl_beta(float beta) {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    std::fprintf(to_child_, "SET_KL_BETA %.6f\n", beta);
+    std::fflush(to_child_);
+    expect_ok("SET_KL_BETA");
+  }
+
+  RlooStepOut step_rloo_batch(const std::vector<std::vector<int>>& seqs, const std::vector<int>& plens,
+                              const std::vector<float>& advs, float lr = 1.2e-5f) {
     std::lock_guard<std::mutex> lk(gpu_mu);
     std::fprintf(to_child_, "RLOO_BATCH %zu %.7f", seqs.size(), lr);
     for (size_t i = 0; i < seqs.size(); ++i) {
@@ -363,7 +378,10 @@ class WorkerRPC {
     std::fflush(to_child_);
     std::string line;
     if (!read_line(line) || line.rfind("OK ", 0) != 0) throw std::runtime_error("RLOO_BATCH failed: " + line);
-    return std::stof(line.substr(3));
+    RlooStepOut out;
+    std::istringstream iss(line.substr(3));
+    iss >> out.loss >> out.kl_base >> out.entropy >> out.clip_frac;
+    return out;
   }
 
  private:
@@ -439,6 +457,9 @@ class RolloutNode {
   std::atomic<double> decode_s{0.0};
   std::atomic<int> policy_ver{0};
   std::atomic<bool> train_yield{false};
+  std::atomic<bool> healthy{true};
+  FlightRecorder* recorder = nullptr;
+  FrontierTelemetry* telemetry = nullptr;
 
   RolloutNode(WorkerRPC& w, TaskQueue& tq, ReplayQueue& rq, SandboxService& sb,
               const BpeTokenizer& tok,
@@ -503,6 +524,7 @@ class RolloutNode {
     EpisodeResult res;
     res.task_id = sl.task.task_id;
     res.group_id = sl.task.group_id;
+    res.family = sl.task.family;
     res.policy_ver = sl.policy_ver;
     res.turns = sl.turn;
     res.node_name = rpc.name;
@@ -531,6 +553,13 @@ class RolloutNode {
       std::filesystem::remove_all(sl.wd, ec);
     }
     episodes_done.fetch_add(1, std::memory_order_relaxed);
+    // Pillar 4: Feed outcome into Maxwell's Demon Active Information-Gain Curriculum!
+    tq_.record_outcome(res.family, res.passed, res.reward);
+    // Pillar 2B: Append full episode telemetry to Flight Recorder JSONL!
+    if (recorder) {
+      recorder->record_episode(res);
+      if (telemetry) telemetry->trajectories_recorded.fetch_add(1, std::memory_order_relaxed);
+    }
     rq_.put(std::move(res));
   }
 
@@ -584,6 +613,7 @@ class RolloutNode {
     };
 
     while (!stop_.load()) {
+      try {
       if (train_yield.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         continue;
@@ -719,6 +749,27 @@ class RolloutNode {
       } else if (slots.empty()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
+      } catch (const std::exception& e) {
+        // Pillar 3A: Self-Healing Fault Tolerance!
+        // On worker crash/disconnect, mark node unhealthy and re-queue ALL in-flight tasks with priority=0!
+        healthy.store(false);
+        size_t req_cnt = 0;
+        for (auto& [_, sl] : slots) {
+          if (sl.state != State::DONE) {
+            sl.task.priority = 0;  // highest priority recovery
+            tq_.push(std::move(sl.task));
+            req_cnt++;
+          }
+        }
+        slots.clear();
+        if (telemetry) {
+          telemetry->node_faults.fetch_add(1, std::memory_order_relaxed);
+          telemetry->requeued_tasks.fetch_add(req_cnt, std::memory_order_relaxed);
+        }
+        std::cerr << "  [Maxwell-SelfHeal] Node " << rpc.name << " faulted (" << e.what()
+                  << ") -> re-queued " << req_cnt << " in-flight tasks to healthy peers!\n" << std::flush;
+        break;
+      }
     }
   }
 
@@ -752,17 +803,25 @@ class TrainerService {
     double train_s = 0.0;
     int updates = 0;
     float avg_loss = 0.0f;
+    float avg_kl_base = 0.0f;
+    float avg_entropy = 0.0f;
+    float avg_clip_frac = 0.0f;
     int fresh_samples = 0;
     int stale_dropped = 0;
+    int zero_var_skipped = 0;
     std::string lora_bytes;
     double sync_ms = 0.0;
   };
 
   int max_staleness = 1;  // Drop trajectories older than (policy_ver - max_staleness)
+  float active_kl_beta = 0.02f;
+  float temp_boost = 0.0f;
+  FlightRecorder* recorder = nullptr;
+  FrontierTelemetry* telemetry = nullptr;
 
   TrainStats train_rloo_round(const std::vector<ReplayQueue::Group>& groups) {
     auto t0 = std::chrono::steady_clock::now();
-    for (auto* n : nodes) n->train_yield.store(true);
+    for (auto* n : nodes) if (n->healthy.load()) n->train_yield.store(true);
 
     struct Sample {
       std::vector<int> ids;
@@ -771,6 +830,17 @@ class TrainerService {
     };
     std::vector<Sample> samples;
     int stale_dropped = 0;
+    int zero_var_skipped = 0;
+    // Check if any group has non-zero reward variance (if so, skip zero-variance degenerate groups!)
+    bool any_nonzero_var = false;
+    for (const auto& [_, grp] : groups) {
+      float sum_r = 0.0f;
+      for (const auto& e : grp) sum_r += e.reward;
+      float mean_r = sum_r / std::max<size_t>(1, grp.size());
+      float var = 0.0f;
+      for (const auto& e : grp) var += (e.reward - mean_r) * (e.reward - mean_r);
+      if (var > 1e-6f) { any_nonzero_var = true; break; }
+    }
     for (const auto& [_, grp] : groups) {
       float sum_r = 0.0f;
       for (const auto& e : grp) sum_r += e.reward;
@@ -778,6 +848,10 @@ class TrainerService {
       float var = 0.0f;
       for (const auto& e : grp) var += (e.reward - mean_r) * (e.reward - mean_r);
       float sd = std::sqrt(var / std::max<size_t>(1, grp.size()));
+      if (any_nonzero_var && sd <= 1e-4f) {
+        zero_var_skipped++;
+        continue;
+      }
       for (size_t j = 0; j < grp.size(); ++j) {
         if (grp[j].full_token_ids.size() < 16) continue;
         // Staleness Gate: drop trajectories too far off-policy, damp 1-step stale trajectories!
@@ -803,9 +877,9 @@ class TrainerService {
     if (samples.size() > 12) samples.resize(12);
     std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) { return a.ids.size() < b.ids.size(); });
 
-    std::vector<float> losses;
+    std::vector<WorkerRPC::RlooStepOut> outs;
     auto run_slice = [](WorkerRPC& w, const std::vector<Sample>& sl) {
-      std::vector<float> ls;
+      std::vector<WorkerRPC::RlooStepOut> ls;
       for (size_t b0 = 0; b0 < sl.size(); b0 += 4) {
         size_t b1 = std::min(b0 + 4, sl.size());
         std::vector<std::vector<int>> seqs;
@@ -821,7 +895,12 @@ class TrainerService {
       return ls;
     };
 
-    if (mini && samples.size() >= 6) {
+    bool mini_ok = (mini != nullptr);
+    for (auto* n : nodes) {
+      if (!n->rpc.ssh_host.empty() && !n->healthy.load()) mini_ok = false;
+    }
+
+    if (mini_ok && samples.size() >= 6) {
       size_t n_j = std::max<size_t>(4, (samples.size() * 2) / 3);
       std::vector<Sample> s_j(samples.begin(), samples.begin() + n_j);
       std::vector<Sample> s_m(samples.begin() + n_j, samples.end());
@@ -829,14 +908,14 @@ class TrainerService {
       auto fm = std::async(std::launch::async, [&] { return run_slice(*mini, s_m); });
       auto lj = fj.get();
       auto lm = fm.get();
-      losses.insert(losses.end(), lj.begin(), lj.end());
-      losses.insert(losses.end(), lm.begin(), lm.end());
+      outs.insert(outs.end(), lj.begin(), lj.end());
+      outs.insert(outs.end(), lm.begin(), lm.end());
       // Zero-scp raw binary LoRA gather & average!
       std::string mini_bytes = mini->get_lora_bin();
       float wj = static_cast<float>(s_j.size()) / static_cast<float>(samples.size());
       jarvis.avg_lora_bin(wj, 1.0f - wj, mini_bytes);
     } else if (!samples.empty()) {
-      losses = run_slice(jarvis, samples);
+      outs = run_slice(jarvis, samples);
     }
 
     auto t_sync = std::chrono::steady_clock::now();
@@ -844,24 +923,55 @@ class TrainerService {
     jarvis.merge();
     std::string lbytes = jarvis.get_lora_bin();
     for (auto* n : nodes) {
-      n->notify_new_lora_bytes(policy_ver, n->rpc.ssh_host.empty() ? std::string() : lbytes);
+      if (n->healthy.load()) {
+        n->notify_new_lora_bytes(policy_ver, n->rpc.ssh_host.empty() ? std::string() : lbytes);
+      }
       n->train_yield.store(false);
     }
     double sync_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sync).count();
 
     TrainStats st;
     st.policy_ver = policy_ver;
-    st.updates = static_cast<int>(losses.size());
+    st.updates = static_cast<int>(outs.size());
     st.fresh_samples = fresh_samples;
     st.stale_dropped = stale_dropped;
+    st.zero_var_skipped = zero_var_skipped;
     st.lora_bytes = std::move(lbytes);
     st.sync_ms = sync_ms;
-    if (!losses.empty()) {
-      float s = 0.0f;
-      for (float x : losses) s += x;
-      st.avg_loss = s / static_cast<float>(losses.size());
+    if (!outs.empty()) {
+      float sl = 0.0f, sk = 0.0f, se = 0.0f, sc = 0.0f;
+      for (const auto& x : outs) { sl += x.loss; sk += x.kl_base; se += x.entropy; sc += x.clip_frac; }
+      float inv = 1.0f / static_cast<float>(outs.size());
+      st.avg_loss = sl * inv;
+      st.avg_kl_base = sk * inv;
+      st.avg_entropy = se * inv;
+      st.avg_clip_frac = sc * inv;
+    }
+    // Pillar 1: Entropy Collapse Guard! If policy entropy drops < 0.15 nats, auto-raise KL anchor & temp!
+    if (st.avg_entropy > 0.0f && st.avg_entropy < 0.15f) {
+      active_kl_beta = std::min(0.08f, active_kl_beta * 1.5f);
+      temp_boost = std::min(0.25f, temp_boost + 0.08f);
+      jarvis.set_kl_beta(active_kl_beta);
+      if (mini_ok) mini->set_kl_beta(active_kl_beta);
+      if (telemetry) telemetry->entropy_interventions.fetch_add(1, std::memory_order_relaxed);
+      std::cout << "  [EntropyGuard] Low entropy H=" << st.avg_entropy
+                << " -> raised kl_beta=" << active_kl_beta << " temp_boost=+" << temp_boost << "\n" << std::flush;
     }
     st.train_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (telemetry) {
+      telemetry->policy_ver.store(policy_ver);
+      telemetry->last_loss.store(st.avg_loss);
+      telemetry->last_kl_base.store(st.avg_kl_base);
+      telemetry->last_entropy.store(st.avg_entropy);
+      telemetry->last_clip_frac.store(st.avg_clip_frac);
+      telemetry->active_kl_beta.store(active_kl_beta);
+      telemetry->temp_boost.store(temp_boost);
+      telemetry->zero_var_groups_skipped.fetch_add(zero_var_skipped, std::memory_order_relaxed);
+    }
+    if (recorder) {
+      recorder->record_train_step(policy_ver, st.train_s, sync_ms, st.avg_loss, st.avg_kl_base,
+                                  st.avg_entropy, st.avg_clip_frac, fresh_samples, stale_dropped, zero_var_skipped);
+    }
     return st;
   }
 };

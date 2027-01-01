@@ -2841,12 +2841,22 @@ struct RLWorker {
     return x;
   }
 
-  // Assistant-gathered batched (K, max_L, D) tail L28..41:
-  // Runs L28..40 in ONE batched tensor (4x fewer weight reads!), then gathers ONLY scored assistant tokens
+  struct RlooMetrics {
+    float loss = 0.0f;
+    float kl_base = 0.0f;
+    float entropy = 0.0f;
+    float clip_frac = 0.0f;
+  };
+  float rloo_kl_beta = 0.02f;
+
+  // Assistant-gathered batched (K, max_L, D) tail L34..41:
+  // Runs L34..40 in ONE batched tensor (4x fewer weight reads!), then gathers ONLY scored assistant tokens
   // before L41 MLP + lm_head (ZERO wasted vocab projection on prompt/pad tokens!).
+  // When fast_nograd==true, LoRA is skipped -> computes EXACT frozen-base (LoRA=0) reference logprobs!
   std::vector<mx::array> tail_logps_batched_compact(
       const mx::array& xp_all, const mx::array& asst_idx, const mx::array& asst_tgts,
-      const std::vector<int>& offs, const std::vector<mx::array>& p, bool fast_nograd = false) {
+      const std::vector<int>& offs, const std::vector<mx::array>& p, bool fast_nograd = false,
+      mx::array* out_entropy = nullptr) {
     const int K = xp_all.shape(0), L = xp_all.shape(1);
     mx::array x = xp_all;
     mx::array h = fast_nograd
@@ -2895,6 +2905,12 @@ struct RLWorker {
         ? mx::fast::rms_norm(x, eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS)
         : mx::astype(mx::fast::rms_norm(x, eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS), mx::bfloat16);
     mx::array logits = eng.lm_head.forward(h_asst);  // (N_asst, V)
+    if (out_entropy != nullptr) {
+      // Exact mean assistant-token Shannon entropy H(pi) = -mean_t sum_v p * log p (for Entropy Collapse Guard!)
+      mx::array lg32 = mx::astype(mx::stop_gradient(logits), mx::float32);
+      mx::array lp = mx::subtract(lg32, mx::logsumexp(lg32, -1, true));
+      *out_entropy = mx::negative(mx::mean(mx::sum(mx::multiply(mx::exp(lp), lp), -1)));
+    }
     mx::array ce_all = mx::fast::cross_entropy(logits, asst_tgts);  // (N_asst,)
     std::vector<mx::array> lps;
     lps.reserve(K);
@@ -2904,13 +2920,14 @@ struct RLWorker {
     return lps;
   }
 
-  // Fast un-padded RLOO with batched (K, max_L) frozen prefix + zero-pad L30..41 compact-tail!
-  float step_rloo_batch(
+  // Frontier-Lab Off-Policy Clipped Importance-Weighted RLOO + Real Frozen-Base KL (LoRA=0) + Policy Entropy!
+  RlooMetrics step_rloo_batch(
       const std::vector<std::vector<int>>& seqs,
       const std::vector<int>& plens,
       const std::vector<float>& advs,
       float lr,
-      float kl_beta = 0.02f) {
+      float kl_beta = -1.0f) {
+    if (kl_beta < 0.0f) kl_beta = rloo_kl_beta;
     const int K = static_cast<int>(seqs.size());
     int max_L = 0;
     for (const auto& s : seqs) max_L = std::max(max_L, static_cast<int>(s.size()) - 1);
@@ -2942,22 +2959,52 @@ struct RLWorker {
     mx::array asst_idx = mx::array(asst_idx_v.data(), {static_cast<int>(asst_idx_v.size())}, mx::int32);
     mx::array asst_tgts = mx::array(asst_tgt_v.data(), {static_cast<int>(asst_tgt_v.size())}, mx::int32);
 
-    // Note: at p == params, (lps - stop_gradient(lps))^2 has identically zero value & zero gradient;
-    // skipping the redundant extra tail_logps_batched_compact pass gives bit-exact gradients ~25% faster!
-    (void)kl_beta;
+    // True Frozen-Base (LoRA=0) reference logprobs for real KL(pi_theta || pi_base) drift anchor!
+    auto base_lps_raw = tail_logps_batched_compact(xp_all, asst_idx, asst_tgts, offs, params, /*fast_nograd=*/true);
+    std::vector<mx::array> base_lps;
+    base_lps.reserve(K);
+    for (int k = 0; k < K; ++k) base_lps.push_back(mx::stop_gradient(base_lps_raw[k]));
+    mx::eval(base_lps);
+
+    mx::array ent_arr = mx::array(0.0f, mx::float32);
+    mx::array kl_arr = mx::array(0.0f, mx::float32);
+    mx::array clip_arr = mx::array(0.0f, mx::float32);
+    constexpr float CLIP_EPS = 0.20f;
+
     auto vg = mx::value_and_grad([&](const std::vector<mx::array>& p) -> std::vector<mx::array> {
-      auto lps = tail_logps_batched_compact(xp_all, asst_idx, asst_tgts, offs, p, /*fast_nograd=*/false);
+      auto lps = tail_logps_batched_compact(xp_all, asst_idx, asst_tgts, offs, p, /*fast_nograd=*/false, &ent_arr);
       mx::array total_loss = mx::array(0.0f, mx::float32);
+      mx::array total_kl = mx::array(0.0f, mx::float32);
+      mx::array total_clip = mx::array(0.0f, mx::float32);
       for (int k = 0; k < K; ++k) {
-        total_loss = total_loss + mx::negative(mx::array(advs[k]) * lps[k]);
+        mx::array diff = lps[k] - base_lps[k];
+        mx::array kl_k = mx::multiply(diff, diff);
+        mx::array ratio = mx::exp(mx::clip(diff, mx::array(-2.0f), mx::array(2.0f)));
+        mx::array ratio_clip = mx::clip(ratio, mx::array(1.0f - CLIP_EPS), mx::array(1.0f + CLIP_EPS));
+        mx::array adv_k = mx::array(advs[k]);
+        // Clipped Importance-Weighted surrogate (prevents large off-policy policy jumps) + real Base-KL anchor!
+        mx::array surr1 = adv_k * ratio;
+        mx::array surr2 = adv_k * ratio_clip;
+        mx::array pg_loss = mx::negative(mx::minimum(surr1, surr2));
+        total_loss = total_loss + pg_loss + kl_beta * kl_k;
+        total_kl = total_kl + mx::stop_gradient(kl_k);
+        mx::array was_clipped = mx::astype(mx::greater(mx::abs(ratio - mx::array(1.0f)), mx::array(CLIP_EPS)), mx::float32);
+        total_clip = total_clip + mx::stop_gradient(was_clipped);
       }
+      kl_arr = total_kl / static_cast<float>(K);
+      clip_arr = total_clip / static_cast<float>(K);
       return {total_loss / static_cast<float>(K)};
     }, argnums);
 
     auto [vals, grads] = vg(params);
     adamw_step(grads, lr);
-    mx::eval(vals);
-    return vals[0].item<float>();
+    mx::eval({vals[0], kl_arr, ent_arr, clip_arr});
+    RlooMetrics m;
+    m.loss = vals[0].item<float>();
+    m.kl_base = kl_arr.item<float>();
+    m.entropy = ent_arr.item<float>();
+    m.clip_frac = clip_arr.item<float>();
+    return m;
   }
 };
 
@@ -3203,6 +3250,11 @@ int main(int argc, char** argv) {
       auto s_ids = read_int_line();
       float loss = worker.step_rloo(s_ids, plen, adv, lr, 0.02f);
       std::cout << "OK " << std::fixed << std::setprecision(4) << loss << "\n" << std::flush;
+    } else if (cmd == "SET_KL_BETA") {
+      float b = 0.02f;
+      std::cin >> b;
+      worker.rloo_kl_beta = std::clamp(b, 0.0f, 0.5f);
+      std::cout << "OK\n" << std::flush;
     } else if (cmd == "RLOO_BATCH") {
       int K;
       float lr;
@@ -3214,8 +3266,9 @@ int main(int argc, char** argv) {
       std::getline(std::cin, dummy);
       std::vector<std::vector<int>> seqs(K);
       for (int k = 0; k < K; ++k) seqs[k] = read_int_line();
-      float loss = worker.step_rloo_batch(seqs, plens, advs, lr, 0.02f);
-      std::cout << "OK " << std::fixed << std::setprecision(4) << loss << "\n" << std::flush;
+      auto m = worker.step_rloo_batch(seqs, plens, advs, lr);
+      std::cout << "OK " << std::fixed << std::setprecision(5) << m.loss << ' '
+                << m.kl_base << ' ' << m.entropy << ' ' << m.clip_frac << "\n" << std::flush;
     } else if (cmd == "MERGE") {
       worker.sync_lora_to_inference();
       std::cout << "OK\n" << std::flush;
