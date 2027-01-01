@@ -2,7 +2,7 @@
 
 Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL (`STaR + ORPO`) engine for Apple Silicon clusters (`Jarvis M4 Pro` + `Mac Mini M4`).
 
-## Performance Progression (`v0` Baseline → `v16`)
+## Performance Progression (`v0` Baseline → `v17`)
 
 ![Performance Progression](benchmarks/perf_curve.svg)
 
@@ -25,7 +25,8 @@ Pure **C++20 + `libmlx` + custom `.metal` fused kernel** unified inference & RL 
 | **`v13-12`** | Same configuration, 12 timed ORPO steps | `156.6 tok/s` | `709.8 tok/s` | `1,823.3 tok/s` | `1,030.7 tok/s` Q4 |
 | **`v14`** | Same-pair ORPO comparison, 4 steps | — | — | — | **`1,339.1 tok/s` Q4** |
 | **`v15`** | Shared prompts, BF16 blocks, 12 steps | `156.0 tok/s` | `832.0 tok/s` | `1,822.9 tok/s` | **`1,491.1 tok/s` Q4** |
-| **`v16`** | 2:1 ORPO, full cache on both ranks | `156.2 tok/s` | `825.0 tok/s` | `1,801.7 tok/s` | **`1,571.9 tok/s` Q4** |
+| **`v16`** | 2:1 ORPO, full cache on both ranks | `156.2 tok/s` | `825.0 tok/s` | `1,801.7 tok/s` | `1,571.9 tok/s` Q4 |
+| **`v17`** | **`--bf16-head` + `--cache-decode-all` + `L=1` zero-copy reshape** | `156.3 tok/s` | `714.9 tok/s` | **`1,818.8 tok/s`** (`620.6` Mini!) | **`1,642.5 tok/s` Q4 (`9.07` TFLOPS, `-1 GiB` RAM!)** |
 
 ### Two training pairs on M4 Pro and one on M4
 

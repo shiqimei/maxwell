@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
   bool run_orpo = true;
   bool test_kernels = false;
   bool cache_gate_up = false;
+  bool cache_decode_all = false;
   bool cache_head = false;
   bool cache_train = false;
   bool cache_train_all = false;
@@ -51,9 +52,11 @@ int main(int argc, char** argv) {
     else if (a == "--paired-prompts") orpo.prompts = mrl::PromptMode::paired;
     else if (a == "--share-prompts") orpo.prompts = mrl::PromptMode::shared;
     else if (a == "--bf16-blocks") orpo.bf16_blocks = true;
+    else if (a == "--bf16-head") orpo.bf16_head = true;
     else if (a == "--cache-train") cache_train = true;
     else if (a == "--cache-train-all") cache_train_all = true;
     else if (a == "--cache-gate-up") cache_gate_up = true;
+    else if (a == "--cache-decode-all") cache_decode_all = true;
     else if (a == "--cache-head") cache_head = true;
     else if (a == "--test-kernels") test_kernels = true;
   }
@@ -67,7 +70,8 @@ int main(int argc, char** argv) {
 
   mrl::MiniCPM5Engine eng(model_path, use_q4, cluster.rank, q4_group, q_bits);
 
-  if (cache_gate_up) eng.cache_gate_up();
+  if (cache_decode_all) eng.cache_batch_weights(/*full=*/true, /*include_head=*/cache_head);
+  else if (cache_gate_up) eng.cache_gate_up();
   if (cache_head && local_b >= mrl::LinearWeight::DENSE_MIN_ROWS) eng.cache_decode_head();
   if (test_kernels) {
     bool pass = eng.verify_custom_kernels();
@@ -103,8 +107,14 @@ int main(int argc, char** argv) {
   }
 
   if (run_orpo) {
-    if (cache_train_all || !cache_train || cluster.rank != 0) eng.lm_head.dense_batch.reset();
-    if (cache_train_all) eng.cache_all_for_training();
+    if (!orpo.bf16_head && (cache_train_all || !cache_train || cluster.rank != 0)) eng.lm_head.dense_batch.reset();
+    if (cache_train_all) {
+      if (orpo.bf16_head) {
+        eng.cache_batch_weights(/*full=*/true, /*include_head=*/true);
+      } else {
+        eng.cache_all_for_training();
+      }
+    }
     else if (cache_train) eng.cache_batch_weights(/*full=*/cluster.rank == 0);
     mlx::core::reset_peak_memory();
     constexpr int seq_len = 512;

@@ -302,7 +302,8 @@ struct MiniCPM5Engine {
           mx::slice(k_cache[i], {0, 0, 0, 0}, {B, N_KV, next_pos, HEAD_DIM}),
           mx::slice(v_cache[i], {0, 0, 0, 0}, {B, N_KV, next_pos, HEAD_DIM}),
           ATTN_SCALE, "");
-      mx::array attn_out = L.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B, 1, Q_DIM}));
+      // At L=1, (B, N_HEADS, 1, HEAD_DIM) and (B, 1, N_HEADS, HEAD_DIM) are identical in memory.
+      mx::array attn_out = L.w_o.forward(mx::reshape(o, {B, 1, Q_DIM}));
 
       auto [x1, h_mlp] = fused_res_rmsnorm(x, attn_out, L.post_norm);
       x = x1;
@@ -725,9 +726,15 @@ struct MiniCPM5Engine {
       }
       mx::array x_asst = layout.answers(x);
       auto normalized = mx::fast::rms_norm(x_asst, final_norm, RMS_EPS);
-      auto logits = train_head_fp32 && normalized.dtype() == mx::float32
-          ? mx::matmul(normalized, mx::transpose(*train_head_fp32))
-          : lm_head.forward(normalized);
+      mx::array logits{0};
+      if (opts.bf16_head) {
+        auto h_bf16 = mx::astype(normalized, mx::bfloat16);
+        logits = lm_head.forward(h_bf16);
+      } else if (train_head_fp32 && normalized.dtype() == mx::float32) {
+        logits = mx::matmul(normalized, mx::transpose(*train_head_fp32));
+      } else {
+        logits = lm_head.forward(normalized);
+      }
       mx::array ce = mx::fast::cross_entropy(logits, tgt_asst);
       mx::array mean_lp = mx::negative(mx::mean(ce, 1));
 
