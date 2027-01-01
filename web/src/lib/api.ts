@@ -24,24 +24,28 @@ export type Pipeline = {
     sandbox: string;
     workers_total: number;
     workers_healthy: number;
-    checkpoint_dir?: string;
   };
+  /** Lifetime averages (completed ÷ uptime). */
   rollouts_per_s: number;
   tok_per_s: number;
+  /** Trailing-window rates; absent on servers older than the history sampler. */
+  rollouts_per_s_recent?: number;
+  tok_per_s_recent?: number;
+  rate_window_s?: number;
   gen_toks: number;
   policy_ver: number;
   kl_base: number;
   entropy: number;
-  clip_frac: number;
   audit_passed: number;
   audit_total: number;
   audit_rollbacks: number;
-  checkpoints_saved: number;
   node_faults: number;
   requeued_tasks: number;
   mcs?: { total: number; discovery: number; calibration_f1: number; discipline: number; audit_retention: number };
   stats?: { pushed: number; pending: number; completed: number; sandbox_execs: number; nodes: NodeStat[] };
 };
+
+export type HistorySample = { t_ms: number; rollouts_per_s: number; tok_per_s: number; completed: number; pending: number };
 
 export type Dataset = {
   name: string;
@@ -73,7 +77,6 @@ export type Job = {
   status: string;
   completed: number;
   total: number;
-  pending: number;
   rollouts_per_s: number;
   policy_ver: number;
   mcs: number;
@@ -89,6 +92,7 @@ export type TrialRow = {
   policy_ver: number;
   turns: number;
   steps_count?: number;
+  has_transcript?: boolean;
   passed: boolean;
   frac: number;
   reward: number;
@@ -101,6 +105,7 @@ export type TrialRow = {
   said_unknown?: boolean;
   overconf: boolean;
   underconf: boolean;
+  stalled?: boolean;
   wall_s: number;
   n_toks?: number;
   ts_ms?: number;
@@ -116,7 +121,46 @@ export type Step = {
   exec_ms: number;
 };
 
-export type Trial = TrialRow & { prompt: string; steps: Step[] };
+export type Trial = TrialRow & { prompt: string; steps: Step[]; group_size?: number };
+
+export type Outcome = "all" | "passed" | "failed" | "overconf" | "underconf" | "stalled" | "verified";
+export type SortKey = "ts" | "reward" | "wall" | "turns" | "frac" | "dataset";
+
+export type TrialQuery = {
+  offset?: number;
+  limit?: number;
+  q?: string;
+  outcome?: Outcome;
+  dataset?: string;
+  group?: string;
+  lane?: "train" | "eval";
+  transcript?: boolean;
+  sort?: SortKey;
+  dir?: "asc" | "desc";
+};
+
+export type TrialPage = {
+  total: number;
+  offset: number;
+  limit: number;
+  retained?: number;
+  counts?: Partial<Record<Outcome, number>>;
+  trials: TrialRow[];
+};
+
+export type EvalDataset = {
+  dataset: string;
+  total: number;
+  passed: number;
+  pass_rate: number;
+  avg_frac: number;
+  avg_reward: number;
+  avg_turns: number;
+  avg_wall_s: number;
+  overconf: number;
+  underconf: number;
+  policy_ver: number;
+};
 
 export type Evals = {
   summary: {
@@ -129,27 +173,13 @@ export type Evals = {
     calibration_f1: number;
     discipline: number;
   };
-  datasets: {
-    dataset: string;
-    total: number;
-    passed: number;
-    pass_rate: number;
-    avg_frac: number;
-    avg_reward: number;
-    avg_turns: number;
-    avg_wall_s: number;
-    overconf: number;
-    underconf: number;
-    policy_ver: number;
-  }[];
-  trials: TrialRow[];
+  datasets: EvalDataset[];
 };
 
 export type HarborRegistry = {
   total_datasets: number;
   local_seatbelt_count: number;
   harbor_container_count: number;
-  harbor_cli_installed: boolean;
   datasets: {
     id: string;
     name: string;
@@ -160,11 +190,11 @@ export type HarborRegistry = {
   }[];
 };
 
-async function getJSON<T>(path: string): Promise<T> {
-  const res = await fetch(path);
-  if (!res.ok) throw new Error(`${path} → HTTP ${res.status}`);
+async function getJSON<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(path, { signal });
+  if (!res.ok) throw new Error(`${path.split("?")[0]} → HTTP ${res.status}`);
   const text = await res.text();
-  if (!text) throw new Error(`${path} → empty response`);
+  if (!text) throw new Error(`${path.split("?")[0]} → empty response`);
   return JSON.parse(text) as T;
 }
 
@@ -174,18 +204,59 @@ async function postJSON<T>(path: string, body: unknown = {}): Promise<T> {
   return (await res.json()) as T;
 }
 
-const POLL_MS = 2000;
-const live = { refetchInterval: POLL_MS, placeholderData: <T,>(prev: T | undefined) => prev };
+// react-query pauses refetchInterval while the tab is hidden (refetchIntervalInBackground defaults to false).
+const live = (ms = 2000) => ({ refetchInterval: ms });
 
-export const usePipeline = () => useQuery({ queryKey: ["pipeline"], queryFn: () => getJSON<Pipeline>("/api/pipeline"), ...live });
-export const useDatasets = () => useQuery({ queryKey: ["datasets"], queryFn: () => getJSON<{ datasets: Dataset[] }>("/api/datasets").then((d) => d.datasets ?? []), ...live });
-export const useTasks = () => useQuery({ queryKey: ["tasks"], queryFn: () => getJSON<{ tasks: Task[] }>("/api/tasks").then((d) => d.tasks ?? []), ...live });
-export const useJobs = () => useQuery({ queryKey: ["jobs"], queryFn: () => getJSON<{ jobs: Job[] }>("/api/jobs").then((d) => d.jobs ?? []), ...live });
-export const useTrials = () => useQuery({ queryKey: ["trials"], queryFn: () => getJSON<{ trials: TrialRow[] }>("/api/trials").then((d) => d.trials ?? []), ...live });
-export const useEvals = () => useQuery({ queryKey: ["evals"], queryFn: () => getJSON<Evals>("/api/evals"), ...live });
-export const useHarborRegistry = () => useQuery({ queryKey: ["harbor-registry"], queryFn: () => getJSON<HarborRegistry>("/api/harbor/registry"), staleTime: 60_000 });
+export const usePipeline = () => useQuery({ queryKey: ["pipeline"], queryFn: ({ signal }) => getJSON<Pipeline>("/api/pipeline", signal), ...live() });
+export const useDatasets = () => useQuery({ queryKey: ["datasets"], queryFn: ({ signal }) => getJSON<{ datasets: Dataset[] }>("/api/datasets", signal).then((d) => d.datasets ?? []), ...live(4000) });
+export const useTasks = () => useQuery({ queryKey: ["tasks"], queryFn: ({ signal }) => getJSON<{ tasks: Task[] }>("/api/tasks", signal).then((d) => d.tasks ?? []), ...live(4000) });
+export const useJobs = () => useQuery({ queryKey: ["jobs"], queryFn: ({ signal }) => getJSON<{ jobs: Job[] }>("/api/jobs", signal).then((d) => d.jobs ?? []), ...live() });
+export const useEvals = () => useQuery({ queryKey: ["evals"], queryFn: ({ signal }) => getJSON<Evals>("/api/evals?trials=0", signal), ...live(5000) });
+export const useHarborRegistry = () => useQuery({ queryKey: ["harbor-registry"], queryFn: ({ signal }) => getJSON<HarborRegistry>("/api/harbor/registry", signal), staleTime: 60_000 });
+
+/** Server history of rates; null when the API predates /api/pipeline/history. */
+export const usePipelineHistory = () =>
+  useQuery({
+    queryKey: ["pipeline-history"],
+    queryFn: async ({ signal }) => {
+      const res = await fetch("/api/pipeline/history", { signal });
+      if (res.status === 404) return null;
+      const text = await res.text();
+      return text ? (JSON.parse(text) as { interval_ms: number; samples: HistorySample[] }) : null;
+    },
+    ...live(4000),
+  });
+
+function toSearch(q: TrialQuery) {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(q)) {
+    if (v === undefined || v === "" || v === false || (k === "outcome" && v === "all")) continue;
+    p.set(k, v === true ? "1" : String(v));
+  }
+  return p.toString();
+}
+
+/**
+ * Server-side filtered/sorted/paged trials. Falls back to client-side paging when the API is older
+ * than the paged endpoint (responses without `total`).
+ */
+export const useTrialPage = (q: TrialQuery, opts: { enabled?: boolean; interval?: number } = {}) =>
+  useQuery({
+    queryKey: ["trials", q],
+    enabled: opts.enabled ?? true,
+    queryFn: async ({ signal }): Promise<TrialPage> => {
+      const d = await getJSON<Partial<TrialPage> & { trials: TrialRow[] }>(`/api/trials?${toSearch(q)}`, signal);
+      if (typeof d.total === "number") return d as TrialPage;
+      const rows = d.trials ?? [];
+      const off = q.offset ?? 0;
+      const lim = q.limit ?? 200;
+      return { total: rows.length, offset: off, limit: lim, trials: rows.slice(off, off + lim) };
+    },
+    ...live(opts.interval ?? 3000),
+  });
+
 export const useTrial = (id: string | null) =>
-  useQuery({ queryKey: ["trial", id], queryFn: () => getJSON<Trial>(`/api/trials/${encodeURIComponent(id ?? "")}`), enabled: !!id });
+  useQuery({ queryKey: ["trial", id], queryFn: ({ signal }) => getJSON<Trial>(`/api/trials/${encodeURIComponent(id ?? "")}`, signal), enabled: !!id, staleTime: 30_000 });
 
 function useAction<TBody, TRes>(path: string) {
   const qc = useQueryClient();
@@ -198,4 +269,4 @@ function useAction<TBody, TRes>(path: string) {
 export const useStartJob = () => useAction<Record<string, never>, { ok: boolean; job_id?: string; enqueued?: number; error?: string }>("/api/jobs/start");
 export const useClearQueue = () => useAction<Record<string, never>, { ok?: boolean; cleared?: number }>("/api/queue/clear");
 export const useRunEval = () => useAction<{ dataset: string; n: number }, { ok: boolean }>("/api/evals/run");
-export const useRunAllEvals = () => useAction<{ n: number; route: string }, { ok?: boolean }>("/api/evals/run_all");
+export const useRunAllEvals = () => useAction<{ n: number; route: string }, { ok?: boolean; enqueued?: number }>("/api/evals/run_all");

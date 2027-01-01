@@ -1,127 +1,270 @@
 // Trial trajectory inspector — layout follows grok2api's request-audit detail dialog.
-import { Check, Copy, CornerDownRight, TerminalSquare } from "lucide-react";
-import { useState, type ReactNode } from "react";
+// Long trajectories (up to 200 turns) are virtualised so only visible steps are rendered.
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { Check, ChevronLeft, ChevronRight, Copy, CornerDownRight, TerminalSquare } from "lucide-react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { ErrorState, LoadingState, tone } from "@/components/app/common";
-import { HINTS, OutcomeBadge, Reward } from "@/components/app/trials-table";
+import { ErrorState, Hint, LoadingState, tone } from "@/components/app/common";
+import { OutcomeBadge, outcomeOf, Reward } from "@/components/app/trials-table";
 import { useTrajectory } from "@/components/app/trajectory-context";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useTrial, type Step, type Trial } from "@/lib/api";
+import { useTrial, useTrialPage, type Step, type Trial } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { duration, num, pct } from "@/lib/format";
+import { absoluteTime, duration, num, pct } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
+
+const VIRTUALIZE_OVER = 30;
 
 export function TrajectoryDialog() {
-  const { trialId, close } = useTrajectory();
+  const { t } = useI18n();
+  const { trialId, close, open, neighbours } = useTrajectory();
   const q = useTrial(trialId);
-  const t = q.data;
+  const trial = q.data?.trial_id === trialId ? q.data : undefined;
+  const { prev, next } = neighbours();
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [trialId]);
+
+  useEffect(() => {
+    if (!trialId) return;
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement;
+      if (el.closest("input, textarea, [contenteditable=true]") || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "j" && next) open(next);
+      if (e.key === "k" && prev) open(prev);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [trialId, prev, next, open]);
 
   return (
     <Dialog open={!!trialId} onOpenChange={(o) => !o && close()}>
-      <DialogContent className="flex h-[min(820px,calc(100svh-2rem))] max-h-[calc(100svh-2rem)] min-h-0 flex-col gap-0 overflow-hidden p-0 text-xs sm:max-w-[920px]">
-        <DialogHeader className="shrink-0 px-5 pb-3 pt-4 pr-12">
+      <DialogContent className="flex h-[min(860px,calc(100svh-2rem))] max-h-[calc(100svh-2rem)] min-h-0 flex-col gap-0 overflow-hidden p-0 text-xs sm:max-w-[960px]">
+        <DialogHeader className="shrink-0 px-5 pb-3 pt-4 pr-24">
           <div className="flex min-w-0 items-center gap-2">
             <DialogTitle className="truncate py-0.5 leading-6" title={trialId ?? ""}>{trialId}</DialogTitle>
-            {t ? <OutcomeBadge trial={t} /> : null}
+            {trial ? <OutcomeBadge trial={trial} /> : null}
           </div>
           <DialogDescription asChild>
             <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-normal text-muted-foreground">
-              {t ? (
+              {trial ? (
                 <>
-                  <span>{t.dataset}</span>
+                  <span>{trial.dataset}</span>
                   <span aria-hidden>·</span>
-                  <span>{t.node}</span>
+                  <span>{trial.node}</span>
                   <span aria-hidden>·</span>
-                  <span>policy v{t.policy_ver}</span>
+                  <span>policy v{trial.policy_ver}</span>
                   <span aria-hidden>·</span>
-                  <span>{t.is_solvable ? "solvable task" : "underdetermined task"}</span>
+                  <span>{trial.is_solvable ? t("traj.solvable") : t("traj.underdetermined")}</span>
+                  {trial.ts_ms ? (
+                    <>
+                      <span aria-hidden>·</span>
+                      <span>{absoluteTime(trial.ts_ms)}</span>
+                    </>
+                  ) : null}
                 </>
               ) : (
-                <span>Loading trajectory…</span>
+                <span>{t("traj.loading")}</span>
               )}
             </div>
           </DialogDescription>
         </DialogHeader>
+        {prev || next ? (
+          <div className="absolute right-12 top-3 flex items-center">
+            <NavButton label={t("traj.prevTrial")} disabled={!prev} onClick={() => prev && open(prev)}><ChevronLeft /></NavButton>
+            <NavButton label={t("traj.nextTrial")} disabled={!next} onClick={() => next && open(next)}><ChevronRight /></NavButton>
+          </div>
+        ) : null}
 
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t bg-muted/15 p-4 sm:p-5">
-          {q.isPending && !t ? <LoadingState className="h-full" /> : null}
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t bg-muted/15 p-4 sm:p-5">
+          {q.isPending || (!trial && !q.isError) ? <LoadingState className="h-full" /> : null}
           {q.isError ? <ErrorState message={q.error.message} onRetry={() => void q.refetch()} /> : null}
-          {t ? <TrajectoryBody trial={t} /> : null}
+          {trial ? <TrajectoryBody key={trial.trial_id} trial={trial} scrollRef={scrollRef} /> : null}
         </div>
       </DialogContent>
     </Dialog>
   );
 }
 
-function TrajectoryBody({ trial: t }: { trial: Trial }) {
-  const steps = t.steps ?? [];
+function NavButton({ label, disabled, onClick, children }: { label: string; disabled: boolean; onClick: () => void; children: ReactNode }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button variant="ghost" size="icon" className="size-7 rounded-md text-muted-foreground" disabled={disabled} onClick={onClick} aria-label={label}>{children}</Button>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+type StepFilter = "all" | "errors" | "nocmd";
+
+function TrajectoryBody({ trial: tr, scrollRef }: { trial: Trial; scrollRef: React.RefObject<HTMLDivElement | null> }) {
+  const { t } = useI18n();
+  const steps = useMemo(() => tr.steps ?? [], [tr.steps]);
   const toolCalls = steps.filter((s) => s.bash_cmd).length;
   const failed = steps.filter((s) => s.bash_cmd && s.exit_code !== 0).length;
+  const noCmd = steps.filter((s, i) => !s.bash_cmd && i !== steps.length - 1).length;
+  const [filter, setFilter] = useState<StepFilter>("all");
+
+  const visible = useMemo(
+    () =>
+      steps
+        .map((s, i) => ({ s, i }))
+        .filter(({ s, i }) => filter === "all" || (filter === "errors" ? !!s.bash_cmd && s.exit_code !== 0 : !s.bash_cmd && i !== steps.length - 1)),
+    [steps, filter],
+  );
 
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-        <Field label="Reward" hint={HINTS.reward}><Reward value={t.reward} /></Field>
-        <Field label="Holdout" hint={HINTS.holdout}>{pct(t.frac)}</Field>
-        <Field label="Tool calls">{toolCalls}{failed ? <span className="ml-1 text-destructive">({failed} failed)</span> : null}</Field>
-        <Field label="Tokens">{num(t.n_toks)}</Field>
-        <Field label="Duration">{duration(t.wall_s)}</Field>
+        <Field label={t("col.reward")} hint={t("hint.reward")}><Reward value={tr.reward} /></Field>
+        <Field label={t("col.holdout")} hint={t("hint.holdout")}>{pct(tr.frac)}</Field>
+        <Field label={t("traj.toolCalls")}>
+          {toolCalls}
+          {failed ? <span className="ml-1 text-destructive">({t("traj.failed", { n: failed })})</span> : null}
+        </Field>
+        <Field label={t("traj.tokens")}>{num(tr.n_toks)}</Field>
+        <Field label={t("col.duration")}>{duration(tr.wall_s)}</Field>
       </div>
 
-      <Behaviour trial={t} />
+      <Behaviour trial={tr} />
 
-      {!t.prompt && !steps.length ? (
+      {(tr.group_size ?? 0) > 1 && tr.task_id ? <Siblings group={tr.task_id} current={tr.trial_id} /> : null}
+
+      {!tr.prompt && !steps.length ? (
         <div className="rounded-lg bg-card px-4 py-8 text-center text-muted-foreground">
-          <p className="text-sm text-foreground">No transcript stored for this trial</p>
-          <p className="mx-auto mt-1 max-w-md">Only summary metrics were kept for this run. Transcripts are recorded for rollouts from the current server build — re-run the task to inspect it.</p>
+          <p className="text-sm text-foreground">{t("traj.noTranscript")}</p>
+          <p className="mx-auto mt-1 max-w-md">{t("traj.noTranscriptBody")}</p>
         </div>
       ) : null}
 
-      {t.prompt ? (
-        <Block label="Task" copy={t.prompt}>
-          <Prose text={t.prompt} />
+      {tr.prompt ? (
+        <Block label={t("traj.task")} copy={tr.prompt}>
+          <Prose text={tr.prompt} />
         </Block>
       ) : null}
 
-      {steps.length ? (
+      {steps.length > 3 && (failed > 0 || noCmd > 0) ? (
+        <Tabs value={filter} onValueChange={(v) => setFilter(v as StepFilter)}>
+          <TabsList>
+            <TabsTrigger value="all">{t("traj.stepsAll")} · {steps.length}</TabsTrigger>
+            {failed ? <TabsTrigger value="errors">{t("traj.stepsErrors")} · {failed}</TabsTrigger> : null}
+            {noCmd ? <TabsTrigger value="nocmd">{t("traj.stepsNoCmd")} · {noCmd}</TabsTrigger> : null}
+          </TabsList>
+        </Tabs>
+      ) : null}
+
+      {!visible.length && steps.length ? <p className="py-6 text-center text-muted-foreground">{t("traj.stepsNone")}</p> : null}
+      {visible.length > VIRTUALIZE_OVER ? (
+        <VirtualSteps items={visible} steps={steps} scrollRef={scrollRef} />
+      ) : (
         <ol className="space-y-2">
-          {steps.map((s, i) => (
+          {visible.map(({ s, i }) => (
             <StepItem key={i} step={s} index={i} last={i === steps.length - 1} prev={steps[i - 1]} />
           ))}
         </ol>
-      ) : null}
+      )}
     </div>
+  );
+}
+
+function VirtualSteps({ items, steps, scrollRef }: { items: { s: Step; i: number }[]; steps: Step[]; scrollRef: React.RefObject<HTMLDivElement | null> }) {
+  const listRef = useRef<HTMLOListElement>(null);
+  const [margin, setMargin] = useState(0);
+  useLayoutEffect(() => {
+    if (listRef.current) setMargin(listRef.current.offsetTop);
+  }, [items]);
+  const v = useVirtualizer({
+    count: items.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 260,
+    overscan: 4,
+    scrollMargin: margin,
+    gap: 8,
+  });
+  return (
+    <ol ref={listRef} className="relative" style={{ height: v.getTotalSize() }}>
+      {v.getVirtualItems().map((vi) => {
+        const { s, i } = items[vi.index];
+        return (
+          <div
+            key={vi.key}
+            data-index={vi.index}
+            ref={v.measureElement}
+            className="absolute left-0 top-0 w-full"
+            style={{ transform: `translateY(${vi.start - margin}px)` }}
+          >
+            <StepItem step={s} index={i} last={i === steps.length - 1} prev={steps[i - 1]} />
+          </div>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** Other RLOO samples of the same task — jump between them to compare. */
+function Siblings({ group, current }: { group: string; current: string }) {
+  const { t } = useI18n();
+  const { open } = useTrajectory();
+  const q = useTrialPage({ group, limit: 50, sort: "reward" }, { interval: 10_000 });
+  const rows = q.data?.trials ?? [];
+  if (rows.length < 2) return null;
+  return (
+    <section className="rounded-lg bg-card px-4 pb-3 pt-3">
+      <Hint hint={t("traj.siblingsHint")} className="text-xs font-medium">{t("traj.siblings")}</Hint>
+      <div className="mt-2 flex flex-wrap gap-1.5">
+        {rows.map((r) => {
+          const o = outcomeOf(r);
+          const isCurrent = r.trial_id === current;
+          return (
+            <button
+              key={r.trial_id}
+              type="button"
+              disabled={isCurrent}
+              onClick={() => open(r.trial_id)}
+              title={r.trial_id}
+              className={cn(
+                "flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-left transition-colors",
+                isCurrent ? "border-foreground/30 bg-background" : "border-transparent bg-muted/60 hover:bg-muted",
+              )}
+            >
+              <span className={cn("size-1.5 rounded-full", o.label === "out.passed" ? "bg-emerald-500" : o.variant === "destructive" ? "bg-destructive" : "bg-muted-foreground/50")} />
+              <span className="max-w-40 truncate">{isCurrent ? t("traj.current") : r.trial_id.replace(group, "").replace(/^[_-]/, "") || r.trial_id}</span>
+              <Reward value={r.reward} />
+              <span className="text-muted-foreground">{t("traj.steps", { n: r.turns })}</span>
+            </button>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
     <div className="rounded-lg bg-card px-3 py-2.5">
-      {hint ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <div className="w-fit cursor-help text-[11px] text-muted-foreground underline decoration-dotted decoration-muted-foreground/40 underline-offset-4">{label}</div>
-          </TooltipTrigger>
-          <TooltipContent className="max-w-64">{hint}</TooltipContent>
-        </Tooltip>
-      ) : (
-        <div className="text-[11px] text-muted-foreground">{label}</div>
-      )}
+      <Hint hint={hint} className="text-[11px] text-muted-foreground">{label}</Hint>
       <div className="mt-1 text-sm font-medium tabular-nums">{children}</div>
     </div>
   );
 }
 
 /** Only surface behaviours that actually happened — absent flags add no information. */
-function Behaviour({ trial: t }: { trial: Trial }) {
+function Behaviour({ trial: tr }: { trial: Trial }) {
+  const { t } = useI18n();
   const items: { label: string; className: string; hint: string }[] = [];
-  if (t.verified) items.push({ label: "Verified before answering", className: tone.success, hint: "Ran its own check before declaring DONE." });
-  if (t.pivoted) items.push({ label: "Changed approach", className: tone.info, hint: "Abandoned a failing hypothesis and tried another." });
-  if (t.said_done) items.push({ label: "Answered DONE", className: "", hint: "The agent declared the task complete." });
-  if (t.said_unknown) items.push({ label: "Answered UNKNOWN", className: "", hint: "The agent declared the task underdetermined." });
-  if (t.unique_probes > 0) items.push({ label: `${t.unique_probes} distinct probe${t.unique_probes > 1 ? "s" : ""}`, className: "", hint: HINTS.probes });
+  if (tr.verified) items.push({ label: t("traj.verified"), className: tone.success, hint: t("traj.verifiedHint") });
+  if (tr.pivoted) items.push({ label: t("traj.pivoted"), className: tone.info, hint: t("traj.pivotedHint") });
+  if (tr.said_done) items.push({ label: t("traj.saidDone"), className: "", hint: t("traj.saidDoneHint") });
+  if (tr.said_unknown) items.push({ label: t("traj.saidUnknown"), className: "", hint: t("traj.saidUnknownHint") });
+  if (tr.unique_probes > 0) items.push({ label: t("traj.probes", { n: tr.unique_probes }), className: "", hint: t("hint.probes") });
   if (!items.length) return null;
   return (
     <div className="flex flex-wrap gap-1.5">
@@ -137,7 +280,8 @@ function Behaviour({ trial: t }: { trial: Trial }) {
   );
 }
 
-function StepItem({ step: s, index, last, prev }: { step: Step; index: number; last: boolean; prev?: Step }) {
+const StepItem = memo(function StepItem({ step: s, index, last, prev }: { step: Step; index: number; last: boolean; prev?: Step }) {
+  const { t } = useI18n();
   const repeated = !!prev && prev.assistant.trim() !== "" && prev.assistant.trim() === s.assistant.trim();
   const unparsedShell = !s.bash_cmd && /```(bash|sh|shell)?\s*\n/.test(s.assistant);
 
@@ -145,51 +289,52 @@ function StepItem({ step: s, index, last, prev }: { step: Step; index: number; l
   if (s.bash_cmd) {
     status = (
       <span className={cn("tabular-nums", s.exit_code === 0 ? "text-muted-foreground" : "text-destructive")}>
-        exit {s.exit_code} · {s.exec_ms.toFixed(0)} ms
+        {t("traj.exit", { code: s.exit_code, ms: s.exec_ms.toFixed(0) })}
       </span>
     );
   } else if (last) {
-    status = <span className="text-muted-foreground">Final answer</span>;
+    status = <span className="text-muted-foreground">{t("traj.final")}</span>;
   } else {
-    status = <span className="text-amber-700 dark:text-amber-400">No command run</span>;
+    status = <span className="text-amber-700 dark:text-amber-400">{t("traj.noCommand")}</span>;
   }
 
   return (
-    <li className="rounded-lg bg-card">
+    <li className="list-none rounded-lg bg-card">
       <header className="flex items-center justify-between gap-3 px-4 pt-3">
         <span className="text-xs font-medium">
-          Turn {s.turn}
-          <span className="ml-1.5 font-normal text-muted-foreground">step {index + 1}</span>
+          {t("traj.turn", { n: s.turn })}
+          {/* Only mention the step index when it diverges from the turn number. */}
+          {s.turn !== index + 1 ? <span className="ml-1.5 font-normal text-muted-foreground">{t("traj.step", { n: index + 1 })}</span> : null}
         </span>
         <span className="text-[11px]">{status}</span>
       </header>
       <div className="space-y-3 px-4 pb-4 pt-2">
-        {repeated ? <Note>Same message as the previous turn — the policy repeated itself.</Note> : null}
-        {s.assistant.trim() ? <Prose text={s.assistant} omitCode={s.bash_cmd} /> : <p className="text-muted-foreground">Empty response</p>}
-        {unparsedShell ? <Note>This reply contains a shell block, but no command was parsed from it, so nothing ran.</Note> : null}
+        {repeated ? <Note>{t("traj.repeat")}</Note> : null}
+        {s.assistant.trim() ? <Prose text={s.assistant} omitCode={s.bash_cmd} /> : <p className="text-muted-foreground">{t("traj.empty")}</p>}
+        {unparsedShell ? <Note>{t("traj.unparsed")}</Note> : null}
         {s.bash_cmd ? (
           <div className="space-y-1.5">
-            <Label icon={<TerminalSquare className="size-3.5" />} copy={s.bash_cmd}>Command</Label>
+            <Label icon={<TerminalSquare className="size-3.5" />} copy={s.bash_cmd}>{t("traj.command")}</Label>
             <Code>{s.bash_cmd}</Code>
             {s.stdout ? (
               <>
-                <Label icon={<CornerDownRight className="size-3.5" />} copy={s.stdout}>Output</Label>
+                <Label icon={<CornerDownRight className="size-3.5" />} copy={s.stdout}>{t("traj.output")}</Label>
                 <Code muted>{s.stdout}</Code>
               </>
             ) : null}
             {s.stderr ? (
               <>
-                <Label icon={<CornerDownRight className="size-3.5" />} copy={s.stderr} className="text-destructive">Error output</Label>
+                <Label icon={<CornerDownRight className="size-3.5" />} copy={s.stderr} className="text-destructive">{t("traj.errorOutput")}</Label>
                 <Code error>{s.stderr}</Code>
               </>
             ) : null}
-            {!s.stdout && !s.stderr ? <p className="pl-5 text-[11px] text-muted-foreground">No output</p> : null}
+            {!s.stdout && !s.stderr ? <p className="pl-5 text-[11px] text-muted-foreground">{t("traj.noOutput")}</p> : null}
           </div>
         ) : null}
       </div>
     </li>
   );
-}
+});
 
 function Block({ label, copy, children }: { label: string; copy: string; children: ReactNode }) {
   return (
@@ -217,7 +362,9 @@ function Note({ children }: { children: ReactNode }) {
 }
 
 function CopyButton({ value }: { value: string }) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
+  const label = copied ? t("common.copied") : t("common.copy");
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -225,8 +372,8 @@ function CopyButton({ value }: { value: string }) {
           type="button"
           variant="ghost"
           size="icon"
-          className="size-7 shrink-0 text-muted-foreground [&_svg]:size-3.5"
-          aria-label={copied ? "Copied" : "Copy"}
+          className="size-7 shrink-0 rounded-md text-muted-foreground [&_svg]:size-3.5"
+          aria-label={label}
           onClick={() => {
             void navigator.clipboard?.writeText(value).then(() => {
               setCopied(true);
@@ -237,7 +384,7 @@ function CopyButton({ value }: { value: string }) {
           {copied ? <Check /> : <Copy />}
         </Button>
       </TooltipTrigger>
-      <TooltipContent>{copied ? "Copied" : "Copy"}</TooltipContent>
+      <TooltipContent>{label}</TooltipContent>
     </Tooltip>
   );
 }
@@ -245,6 +392,7 @@ function CopyButton({ value }: { value: string }) {
 const CLAMP_LINES = 14;
 
 function Code({ children, muted, error }: { children: string; muted?: boolean; error?: boolean }) {
+  const { t } = useI18n();
   const lines = children.split("\n").length;
   const [expanded, setExpanded] = useState(false);
   const clamp = lines > CLAMP_LINES && !expanded;
@@ -261,7 +409,7 @@ function Code({ children, muted, error }: { children: string; muted?: boolean; e
       </pre>
       {lines > CLAMP_LINES ? (
         <button type="button" className="mt-1 text-[11px] text-muted-foreground hover:text-foreground" onClick={() => setExpanded((e) => !e)}>
-          {expanded ? "Show less" : `Show all ${lines} lines`}
+          {expanded ? t("traj.showLess") : t("traj.showAll", { n: lines })}
         </button>
       ) : null}
     </div>
@@ -289,7 +437,7 @@ function Prose({ text, omitCode }: { text: string; omitCode?: string }) {
     <div className="space-y-2">
       {parts.map((p, i) => {
         if (p.code) return <Code key={i}>{p.body}</Code>;
-        const body = p.body.replace(/^\n+|\s+$/g, "");
+        const body = p.body.replace(/^\n+|\s+$/g, "").replace(/\n{3,}/g, "\n\n");
         if (!body) return null;
         return (
           <p key={i} className="whitespace-pre-wrap break-words text-[13px] leading-6 text-foreground">

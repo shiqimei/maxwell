@@ -1,26 +1,30 @@
-import { Brain, Database, Target } from "lucide-react";
+import { Brain, ChevronRight, Database, Target } from "lucide-react";
 import { useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { toast } from "sonner";
 
 import { ConfirmAction } from "@/components/app/confirm-action";
-import { EmptyState, ErrorState, HintHead, LoadingState, Meter, Metric, PageHeader, SearchInput, tone } from "@/components/app/common";
-import { HINTS, Reward, TrialsTable } from "@/components/app/trials-table";
+import { EmptyState, ErrorState, HintHead, LoadingState, Meter, Metric, PageHeader, Pagination, SearchInput, tone } from "@/components/app/common";
+import { Reward, TrialsTable } from "@/components/app/trials-table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useEvals, useHarborRegistry, useRunAllEvals, useRunEval, type Evals, type HarborRegistry } from "@/lib/api";
+import { useEvals, useHarborRegistry, useRunAllEvals, useRunEval, useTrialPage, type Evals, type HarborRegistry, type SortKey } from "@/lib/api";
 import { duration, num, pct } from "@/lib/format";
+import { useI18n, type Key } from "@/lib/i18n";
 
 export function EvalsPage() {
+  const { t } = useI18n();
   const evals = useEvals();
   const [tab, setTab] = useState("results");
   const e = evals.data;
 
   return (
     <div className="space-y-5">
-      <PageHeader title="Evals" />
+      <PageHeader title={t("nav.evals")} />
       {evals.isError && !e ? (
         <ErrorState message={evals.error.message} onRetry={() => void evals.refetch()} />
       ) : (
@@ -28,28 +32,29 @@ export function EvalsPage() {
           <div className="grid gap-2 sm:grid-cols-3">
             <Metric
               icon={Target}
-              label="Pass rate"
-              hint="Held-out agentic benchmarks run at temperature 0 on the EVAL lane — results never feed back into training."
+              label={t("ev.passRate")}
+              hint={t("ev.passRateHint")}
               value={pct(e?.summary.overall_pass_rate, 1)}
-              detail={`${num(e?.summary.total_passed)} of ${num(e?.summary.total_trials)} trials passed`}
+              detail={t("ev.passDetail", { p: num(e?.summary.total_passed), t: num(e?.summary.total_trials) })}
               loading={!e}
             />
-            <Metric icon={Database} label="Benchmarks evaluated" value={num(e?.summary.datasets_count)} detail="Datasets with at least one eval trial" loading={!e} />
+            <Metric icon={Database} label={t("ev.benchmarks")} value={num(e?.summary.datasets_count)} detail={t("ev.benchmarksDetail")} loading={!e} />
             <Metric
               icon={Brain}
-              label="Eval meta-cognition score"
+              label={t("ev.mcs")}
+              hint={t("ov.mcsHint")}
               value={num(e?.summary.mcs, 1)}
               unit="/ 100"
-              detail={`Discovery ${num(e?.summary.discovery)} · Calibration ${num(e?.summary.calibration_f1)} · Discipline ${num(e?.summary.discipline)}`}
+              detail={t("ov.mcsDetail", { d: num(e?.summary.discovery), c: num(e?.summary.calibration_f1), x: num(e?.summary.discipline) })}
               loading={!e}
             />
           </div>
 
           <Tabs value={tab} onValueChange={setTab} className="gap-4">
             <TabsList>
-              <TabsTrigger value="results">Results</TabsTrigger>
-              <TabsTrigger value="run">Run benchmarks</TabsTrigger>
-              <TabsTrigger value="trials">Trials</TabsTrigger>
+              <TabsTrigger value="results">{t("ev.results")}</TabsTrigger>
+              <TabsTrigger value="run">{t("ev.run")}</TabsTrigger>
+              <TabsTrigger value="trials">{t("ev.trials")}</TabsTrigger>
             </TabsList>
             <TabsContent value="results">{e ? <Results evals={e} onRun={() => setTab("run")} /> : <LoadingState />}</TabsContent>
             <TabsContent value="run"><Registry /></TabsContent>
@@ -62,25 +67,27 @@ export function EvalsPage() {
 }
 
 function Results({ evals, onRun }: { evals: Evals; onRun: () => void }) {
-  if (!evals.datasets.length)
-    return <EmptyState message="No benchmark results yet." action={<Button size="sm" variant="secondary" onClick={onRun}>Run a benchmark</Button>} />;
+  const { t } = useI18n();
+  const navigate = useNavigate();
+  if (!evals.datasets.length) return <EmptyState message={t("ev.noResults")} action={<Button size="sm" variant="secondary" onClick={onRun}>{t("ev.runOne")}</Button>} />;
   const rows = [...evals.datasets].sort((a, b) => b.pass_rate - a.pass_rate || a.dataset.localeCompare(b.dataset));
   return (
     <Table>
       <TableHeader>
         <TableRow className="hover:bg-transparent">
-          <TableHead>Benchmark</TableHead>
-          <TableHead className="w-[240px]">Pass rate</TableHead>
-          <HintHead hint={HINTS.holdout} className="text-right">Holdout</HintHead>
-          <HintHead hint={HINTS.reward} className="text-right">Reward</HintHead>
-          <TableHead className="text-right">Turns</TableHead>
-          <TableHead className="text-right">Duration</TableHead>
-          <HintHead hint="Overconfident (claimed success but failed) / gave up (answered UNKNOWN on a solvable task)." className="text-right">Miscalibrated</HintHead>
+          <TableHead>{t("col.benchmark")}</TableHead>
+          <TableHead className="w-[240px]">{t("col.passRate")}</TableHead>
+          <HintHead hint={t("hint.holdout")} className="text-right">{t("col.holdout")}</HintHead>
+          <HintHead hint={t("hint.reward")} className="text-right">{t("col.reward")}</HintHead>
+          <TableHead className="text-right">{t("col.turns")}</TableHead>
+          <TableHead className="text-right">{t("col.duration")}</TableHead>
+          <HintHead hint={t("hint.miscal")} className="text-right">{t("col.miscalibrated")}</HintHead>
+          <TableHead className="w-6" />
         </TableRow>
       </TableHeader>
       <TableBody>
         {rows.map((r) => (
-          <TableRow key={r.dataset}>
+          <TableRow key={r.dataset} className="group cursor-pointer" onClick={() => navigate(`/trials?dataset=${encodeURIComponent(r.dataset)}&lane=eval`)}>
             <TableCell className="font-medium">{r.dataset}</TableCell>
             <TableCell>
               <div className="flex items-center gap-3">
@@ -95,6 +102,7 @@ function Results({ evals, onRun }: { evals: Evals; onRun: () => void }) {
             <TableCell className="text-right tabular-nums">{num(r.avg_turns, 1)}</TableCell>
             <TableCell className="text-right tabular-nums text-muted-foreground">{duration(r.avg_wall_s)}</TableCell>
             <TableCell className="text-right tabular-nums text-muted-foreground">{r.overconf + r.underconf ? `${r.overconf} / ${r.underconf}` : "—"}</TableCell>
+            <TableCell className="w-6 pr-0 text-muted-foreground/0 transition-colors group-hover:text-muted-foreground"><ChevronRight className="size-4" /></TableCell>
           </TableRow>
         ))}
       </TableBody>
@@ -102,12 +110,13 @@ function Results({ evals, onRun }: { evals: Evals; onRun: () => void }) {
   );
 }
 
-const ROUTES: Record<string, { label: string; hint: string; className?: string }> = {
-  LOCAL_SEATBELT: { label: "Local sandbox", hint: "Runs directly on the cluster in a macOS sandbox-exec jail — fastest path.", className: tone.success },
-  HARBOR_CONTAINER: { label: "Container", hint: "Needs a container runtime; dispatched through the Harbor CLI." },
+const ROUTES: Record<string, { label: Key; hint: Key; className?: string }> = {
+  LOCAL_SEATBELT: { label: "ev.local", hint: "ev.localHint", className: tone.success },
+  HARBOR_CONTAINER: { label: "ev.container", hint: "ev.containerHint" },
 };
 
 function Registry() {
+  const { t } = useI18n();
   const reg = useHarborRegistry();
   const run = useRunEval();
   const runAll = useRunAllEvals();
@@ -131,51 +140,51 @@ function Registry() {
     <div className="space-y-4">
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex flex-wrap items-center gap-2">
-          <SearchInput value={q} onChange={setQ} placeholder={`Search ${r.total_datasets} benchmarks`} />
+          <SearchInput value={q} onChange={setQ} placeholder={t("ev.searchN", { n: r.total_datasets })} delay={0} />
           <Select value={route} onValueChange={setRoute}>
-            <SelectTrigger className="h-8 w-[160px] text-xs"><SelectValue /></SelectTrigger>
+            <SelectTrigger className="h-8 w-[170px] text-xs"><SelectValue /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All sandboxes</SelectItem>
-              <SelectItem value="LOCAL_SEATBELT">Local sandbox ({r.local_seatbelt_count})</SelectItem>
-              <SelectItem value="HARBOR_CONTAINER">Container ({r.harbor_container_count})</SelectItem>
+              <SelectItem value="all">{t("ev.allSandboxes")}</SelectItem>
+              <SelectItem value="LOCAL_SEATBELT">{t("ev.local")} ({r.local_seatbelt_count})</SelectItem>
+              <SelectItem value="HARBOR_CONTAINER">{t("ev.container")} ({r.harbor_container_count})</SelectItem>
             </SelectContent>
           </Select>
         </div>
         <div className="flex items-center gap-2">
           <Select value={n} onValueChange={setN}>
-            <SelectTrigger className="h-8 w-[150px] text-xs"><SelectValue /></SelectTrigger>
+            <SelectTrigger className="h-8 w-[160px] text-xs"><SelectValue /></SelectTrigger>
             <SelectContent>
               {["5", "10", "25"].map((v) => (
-                <SelectItem key={v} value={v}>{v} tasks per benchmark</SelectItem>
+                <SelectItem key={v} value={v}>{t("ev.perBenchmark", { n: v })}</SelectItem>
               ))}
             </SelectContent>
           </Select>
           <ConfirmAction
-            trigger={<Button size="sm" disabled={runAll.isPending}>{runAll.isPending ? "Queuing…" : "Run all local"}</Button>}
-            title={`Run all ${r.local_seatbelt_count} local benchmarks?`}
-            description={<p>Samples {n} random tasks from every benchmark that runs in the local sandbox and queues them on the EVAL lane (≈{num(r.local_seatbelt_count * Number(n))} rollouts).</p>}
-            confirmLabel="Run all"
-            onConfirm={() => runAll.mutate({ n: Number(n), route: "LOCAL_SEATBELT" })}
+            trigger={<Button size="sm" disabled={runAll.isPending}>{runAll.isPending ? t("ev.queuing") : t("ev.runAll")}</Button>}
+            title={t("ev.runAllTitle", { n: r.local_seatbelt_count })}
+            description={<p>{t("ev.runAllBody", { k: n, total: num(r.local_seatbelt_count * Number(n)) })}</p>}
+            confirmLabel={t("ev.runAllConfirm")}
+            onConfirm={() => runAll.mutate({ n: Number(n), route: "LOCAL_SEATBELT" }, { onSuccess: () => toast.success(t("ev.runAllQueued")), onError: (e) => toast.error(e.message) })}
           />
         </div>
       </div>
 
       {!rows.length ? (
-        <EmptyState message="No benchmarks match." />
+        <EmptyState message={t("ev.noBenchmarks")} />
       ) : (
         <Table viewportRows={12} rowHeight={49}>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <TableHead>Benchmark</TableHead>
-              <TableHead className="text-right">Tasks</TableHead>
-              <HintHead hint="Where the benchmark's tasks execute.">Sandbox</HintHead>
-              <TableHead>Description</TableHead>
-              <TableHead className="w-20" />
+              <TableHead>{t("col.benchmark")}</TableHead>
+              <TableHead className="text-right">{t("col.tasks")}</TableHead>
+              <HintHead hint={t("hint.sandbox")}>{t("col.sandbox")}</HintHead>
+              <TableHead>{t("col.description")}</TableHead>
+              <TableHead className="w-24" />
             </TableRow>
           </TableHeader>
           <TableBody>
             {rows.map((d) => {
-              const rt = ROUTES[d.sandbox_route] ?? { label: d.sandbox_route, hint: "" };
+              const rt = ROUTES[d.sandbox_route];
               const id = d.id || `${d.name}@${d.version}`;
               const isQueued = queued.has(id);
               return (
@@ -188,9 +197,9 @@ function Registry() {
                   <TableCell>
                     <Tooltip>
                       <TooltipTrigger asChild>
-                        <Badge variant="secondary" className={`cursor-default whitespace-nowrap ${rt.className ?? ""}`}>{rt.label}</Badge>
+                        <Badge variant="secondary" className={`cursor-default whitespace-nowrap ${rt?.className ?? ""}`}>{rt ? t(rt.label) : d.sandbox_route}</Badge>
                       </TooltipTrigger>
-                      <TooltipContent className="max-w-64">{rt.hint}</TooltipContent>
+                      {rt ? <TooltipContent className="max-w-64">{t(rt.hint)}</TooltipContent> : null}
                     </Tooltip>
                   </TableCell>
                   <TableCell className="max-w-[420px] truncate text-muted-foreground" title={d.description}>{d.description}</TableCell>
@@ -200,11 +209,11 @@ function Registry() {
                       size="sm"
                       disabled={isQueued}
                       onClick={() => {
-                        run.mutate({ dataset: id, n: Number(n) });
+                        run.mutate({ dataset: id, n: Number(n) }, { onSuccess: () => toast.success(t("ev.queuedToast", { n, ds: id })), onError: (e) => toast.error(e.message) });
                         setQueued((s) => new Set(s).add(id));
                       }}
                     >
-                      {isQueued ? "Queued" : `Run ${n}`}
+                      {isQueued ? t("ev.queued") : t("ev.runN", { n })}
                     </Button>
                   </TableCell>
                 </TableRow>
@@ -217,21 +226,33 @@ function Registry() {
   );
 }
 
+const PAGE_SIZE = 50;
+
 function EvalTrials({ evals }: { evals: Evals }) {
+  const { t } = useI18n();
   const [ds, setDs] = useState("all");
-  const rows = ds === "all" ? evals.trials : evals.trials.filter((t) => t.dataset === ds);
+  const [page, setPage] = useState(1);
+  const [sort, setSort] = useState<{ sort: SortKey; dir: "asc" | "desc" }>({ sort: "ts", dir: "desc" });
+  const q = useTrialPage({ lane: "eval", dataset: ds === "all" ? undefined : ds, offset: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE, ...sort }, { interval: 5000 });
   return (
     <div className="space-y-4">
-      <Select value={ds} onValueChange={setDs}>
-        <SelectTrigger className="h-8 w-[260px] text-xs"><SelectValue /></SelectTrigger>
+      <Select value={ds} onValueChange={(v) => { setDs(v); setPage(1); }}>
+        <SelectTrigger className="h-8 w-[280px] text-xs"><SelectValue /></SelectTrigger>
         <SelectContent>
-          <SelectItem value="all">All benchmarks ({evals.trials.length})</SelectItem>
+          <SelectItem value="all">{t("ev.allBenchmarks")} ({num(evals.summary.total_trials)})</SelectItem>
           {evals.datasets.map((d) => (
-            <SelectItem key={d.dataset} value={d.dataset}>{d.dataset} · {d.passed}/{d.total} passed</SelectItem>
+            <SelectItem key={d.dataset} value={d.dataset}>{t("ev.dsPassed", { ds: d.dataset, p: d.passed, t: d.total })}</SelectItem>
           ))}
         </SelectContent>
       </Select>
-      <TrialsTable trials={rows} empty="No eval trials yet." />
+      {!q.data ? (
+        <LoadingState />
+      ) : (
+        <>
+          <TrialsTable trials={q.data.trials} empty={t("ev.noEvalTrials")} sorting={{ ...sort, onSort: (k, d) => { setSort({ sort: k, dir: d }); setPage(1); } }} />
+          <Pagination page={page} pageSize={PAGE_SIZE} total={q.data.total} onPageChange={setPage} />
+        </>
+      )}
     </div>
   );
 }

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Maxwell Web UI (Vite dev server, HMR) supervised by launchd on the jarvis Mac.
+     Install: make web-launchd-install  (copies to ~/Library/LaunchAgents and bootstraps it)
+     Logs:    /tmp/maxwell/web-vite.log -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.maxwell.web</string>
+  <key>WorkingDirectory</key><string>/tmp/maxwell/web</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>node_modules/vite/bin/vite.js</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin</string>
+    <key>MAXWELL_API</key><string>http://127.0.0.1:5173</string>
+    <key>WEB_PORT</key><string>5174</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>/tmp/maxwell/web-vite.log</string>
+  <key>StandardErrorPath</key><string>/tmp/maxwell/web-vite.log</string>
+</dict>
+</plist>

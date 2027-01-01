@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
+import { useI18n } from "@/lib/i18n";
 
 /** Actions that spend cluster time or drop work always say what will happen before doing it. */
 export function ConfirmAction({
@@ -30,6 +31,7 @@ export function ConfirmAction({
   destructive?: boolean;
   onConfirm: () => void;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   return (
     <AlertDialog open={open} onOpenChange={setOpen}>
@@ -42,7 +44,7 @@ export function ConfirmAction({
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel className={buttonVariants({ variant: "secondary", size: "sm" })}>Cancel</AlertDialogCancel>
+          <AlertDialogCancel className={buttonVariants({ variant: "secondary", size: "sm" })}>{t("common.cancel")}</AlertDialogCancel>
           <AlertDialogAction
             className={cn(buttonVariants({ variant: destructive ? "destructive" : "default", size: "sm" }))}
             onClick={onConfirm}

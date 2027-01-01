@@ -1,4 +1,5 @@
 import { Play } from "lucide-react";
+import { toast } from "sonner";
 
 import { ConfirmAction } from "@/components/app/confirm-action";
 import { EmptyState, ErrorState, LoadingState, Meter, PageHeader, tone } from "@/components/app/common";
@@ -7,48 +8,53 @@ import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useClearQueue, useJobs, usePipeline, useStartJob } from "@/lib/api";
 import { duration, num } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 
 export function JobsPage() {
+  const { t } = useI18n();
   const jobs = useJobs();
   const pipeline = usePipeline();
   const start = useStartJob();
   const clear = useClearQueue();
   const pending = pipeline.data?.stats?.pending ?? 0;
 
+  const startJob = () =>
+    start.mutate({}, {
+      onSuccess: (r) => (r.ok ? toast.success(t("jobs.started", { n: num(r.enqueued), id: r.job_id ?? "" })) : toast.error(r.error ?? t("jobs.rejected"))),
+      onError: (e) => toast.error(e.message),
+    });
+
   const startButton = (
     <ConfirmAction
       trigger={
         <Button size="sm" disabled={start.isPending}>
           <Play />
-          {start.isPending ? "Starting…" : "Start RL job"}
+          {start.isPending ? t("jobs.starting") : t("jobs.start")}
         </Button>
       }
-      title="Start an RL job?"
-      description={
-        <p>
-          Enqueues 240 multi-turn rollouts — 5 task families × 12 groups × 4 samples — on the live cluster. Rollouts feed policy updates as
-          they complete.
-        </p>
-      }
-      confirmLabel="Start job"
-      onConfirm={() => start.mutate({})}
+      title={t("jobs.startTitle")}
+      description={<p>{t("jobs.startBody")}</p>}
+      confirmLabel={t("jobs.startConfirm")}
+      onConfirm={startJob}
     />
   );
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Jobs"
+        title={t("nav.jobs")}
         actions={
           <>
             {pending > 0 ? (
               <ConfirmAction
-                trigger={<Button variant="secondary" size="sm" disabled={clear.isPending}>Clear queue</Button>}
-                title={`Drop ${num(pending)} queued rollouts?`}
-                description={<p>Rollouts that haven't started yet are removed from the queue. Rollouts already running will finish.</p>}
-                confirmLabel="Clear queue"
+                trigger={<Button variant="secondary" size="sm" disabled={clear.isPending}>{t("jobs.clear")}</Button>}
+                title={t("jobs.clearTitle", { n: num(pending) })}
+                description={<p>{t("jobs.clearBody")}</p>}
+                confirmLabel={t("jobs.clear")}
                 destructive
-                onConfirm={() => clear.mutate({})}
+                onConfirm={() =>
+                  clear.mutate({}, { onSuccess: (r) => toast.success(t("jobs.cleared", { n: num(r.cleared) })), onError: (e) => toast.error(e.message) })
+                }
               />
             ) : null}
             {startButton}
@@ -56,32 +62,24 @@ export function JobsPage() {
         }
       />
 
-      {start.data ? (
-        <p className="text-xs text-muted-foreground">
-          {start.data.ok ? `Enqueued ${num(start.data.enqueued)} rollouts as ${start.data.job_id}.` : start.data.error ?? "The server rejected the job."}
-        </p>
-      ) : null}
-      {start.isError ? <p className="text-xs text-destructive">{start.error.message}</p> : null}
-      {clear.data ? <p className="text-xs text-muted-foreground">Removed {num(clear.data.cleared)} queued rollouts.</p> : null}
-
       {jobs.isError && !jobs.data ? (
         <ErrorState message={jobs.error.message} onRetry={() => void jobs.refetch()} />
       ) : !jobs.data ? (
         <LoadingState />
       ) : !jobs.data.length ? (
-        <EmptyState message="No jobs yet. An RL job runs rollouts across the task families and trains on them." action={startButton} />
+        <EmptyState message={t("jobs.empty")} action={startButton} />
       ) : (
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <TableHead>Job</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead className="w-[220px]">Progress</TableHead>
-              <TableHead className="text-right">Throughput</TableHead>
-              <TableHead className="text-right">Policy</TableHead>
-              <TableHead className="text-right">MCS</TableHead>
-              <TableHead className="text-right">Audit</TableHead>
-              <TableHead className="text-right">Elapsed</TableHead>
+              <TableHead>{t("col.job")}</TableHead>
+              <TableHead>{t("col.status")}</TableHead>
+              <TableHead className="w-[220px]">{t("col.progress")}</TableHead>
+              <TableHead className="text-right">{t("ov.throughput")}</TableHead>
+              <TableHead className="text-right">{t("col.policy")}</TableHead>
+              <TableHead className="text-right">{t("col.mcs")}</TableHead>
+              <TableHead className="text-right">{t("col.audit")}</TableHead>
+              <TableHead className="text-right">{t("col.elapsed")}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -95,7 +93,7 @@ export function JobsPage() {
                     <div className="text-[11px] text-muted-foreground">{j.job_id}</div>
                   </TableCell>
                   <TableCell>
-                    <Badge variant="secondary" className={running ? tone.success : undefined}>{j.status.charAt(0).toUpperCase() + j.status.slice(1)}</Badge>
+                    <Badge variant="secondary" className={running ? tone.success : undefined}>{running ? t("status.running") : j.status}</Badge>
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-3">

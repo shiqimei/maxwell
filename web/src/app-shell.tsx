@@ -1,8 +1,9 @@
 // App shell — mirrors grok2api's app-shell (224px sidebar, 1280px content column, mobile sheet).
-import { Boxes, Database, FlaskConical, LayoutDashboard, ListChecks, Menu, Play, type LucideIcon } from "lucide-react";
-import { useState } from "react";
+import { Boxes, Database, FlaskConical, Languages, LayoutDashboard, ListChecks, Menu, Play, type LucideIcon } from "lucide-react";
+import { Suspense, useState } from "react";
 import { Link, NavLink, Outlet } from "react-router-dom";
 
+import { LoadingState } from "@/components/app/common";
 import { TrajectoryDialog } from "@/components/app/trajectory-dialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -10,17 +11,19 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { usePipeline } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { duration } from "@/lib/format";
+import { useI18n, type Key } from "@/lib/i18n";
 
-const navigation: { href: string; label: string; icon: LucideIcon }[] = [
-  { href: "/", label: "Overview", icon: LayoutDashboard },
-  { href: "/trials", label: "Trials", icon: ListChecks },
-  { href: "/jobs", label: "Jobs", icon: Play },
-  { href: "/evals", label: "Evals", icon: FlaskConical },
-  { href: "/tasks", label: "Tasks", icon: Boxes },
-  { href: "/datasets", label: "Datasets", icon: Database },
+const navigation: { href: string; label: Key; icon: LucideIcon }[] = [
+  { href: "/", label: "nav.overview", icon: LayoutDashboard },
+  { href: "/trials", label: "nav.trials", icon: ListChecks },
+  { href: "/jobs", label: "nav.jobs", icon: Play },
+  { href: "/evals", label: "nav.evals", icon: FlaskConical },
+  { href: "/tasks", label: "nav.tasks", icon: Boxes },
+  { href: "/datasets", label: "nav.datasets", icon: Database },
 ];
 
 function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
+  const { t } = useI18n();
   return (
     <div className="space-y-1">
       {navigation.map(({ href, label, icon: Icon }) => (
@@ -41,7 +44,7 @@ function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
               <span className="flex size-5 shrink-0 items-center justify-center">
                 <Icon className={cn("size-4 text-sidebar-foreground/70", isActive && "text-sidebar-foreground")} fill={isActive ? "currentColor" : "none"} fillOpacity={isActive ? 0.14 : 0} strokeWidth={1.8} />
               </span>
-              {label}
+              {t(label)}
             </>
           )}
         </NavLink>
@@ -51,38 +54,50 @@ function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
 }
 
 /** Connection + cluster health, in the slot grok2api uses for the account control. */
-function ServerStatus() {
+function SidebarFooter() {
+  const { t, lang, setLang } = useI18n();
   const { data: p, isError } = usePipeline();
   const online = !isError && !!p;
   const s = p?.server;
   const healthy = s ? s.workers_healthy === s.workers_total && s.workers_total > 0 : false;
-  const label = !online ? "API unreachable" : p?.status === "running" ? "Running" : "Idle";
+  const label = !online ? t("status.unreachable") : p?.status === "running" ? t("status.running") : t("status.idle");
 
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <div className="flex h-9 cursor-default items-center gap-2 px-2.5 text-xs text-sidebar-foreground/70">
-          <span className={cn("size-1.5 shrink-0 rounded-full", !online ? "bg-destructive" : healthy ? "bg-emerald-500" : "bg-amber-500", online && p?.status === "running" && "animate-pulse")} />
-          <span className="text-foreground">{label}</span>
-          {online && s ? <span className="truncate">· {s.workers_healthy}/{s.workers_total} workers</span> : null}
-        </div>
-      </TooltipTrigger>
-      <TooltipContent side="top" align="start" className="max-w-72">
-        {online && s ? (
-          <div className="space-y-0.5">
-            <div>{s.model}</div>
-            <div className="opacity-70">{s.host}:{s.http_port} · TCP :{s.tcp_port}</div>
-            <div className="opacity-70">Up {duration(s.uptime_s)} · {s.sandbox}</div>
+    <div className="flex h-9 items-center gap-1 pl-2.5">
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <div className="flex min-w-0 flex-1 cursor-default items-center gap-2 text-xs text-sidebar-foreground/70">
+            <span className={cn("size-1.5 shrink-0 rounded-full", !online ? "bg-destructive" : healthy ? "bg-emerald-500" : "bg-amber-500", online && p?.status === "running" && "animate-pulse")} />
+            <span className="text-sidebar-foreground">{label}</span>
+            {online && s ? <span className="truncate">· {t("status.workers", { h: s.workers_healthy, t: s.workers_total })}</span> : null}
           </div>
-        ) : (
-          "The Maxwell API server is not responding. Start it with ./build/maxwell --http-port 5173."
-        )}
-      </TooltipContent>
-    </Tooltip>
+        </TooltipTrigger>
+        <TooltipContent side="top" align="start" className="max-w-72">
+          {online && s ? (
+            <div className="space-y-0.5">
+              <div>{s.model}</div>
+              <div className="opacity-70">{s.host}:{s.http_port} · TCP :{s.tcp_port}</div>
+              <div className="opacity-70">{t("status.up", { d: duration(s.uptime_s) })} · {s.sandbox}</div>
+            </div>
+          ) : (
+            t("status.down")
+          )}
+        </TooltipContent>
+      </Tooltip>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button variant="ghost" size="icon" className="size-7 shrink-0 rounded-md text-sidebar-foreground/70 hover:text-sidebar-foreground" onClick={() => setLang(lang === "zh" ? "en" : "zh")} aria-label={t("lang.switch")}>
+            <Languages />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="top">{t("lang.switch")}</TooltipContent>
+      </Tooltip>
+    </div>
   );
 }
 
 export function AppShell() {
+  const { t } = useI18n();
   const [mobileOpen, setMobileOpen] = useState(false);
   return (
     <div className="min-h-screen bg-background">
@@ -94,28 +109,30 @@ export function AppShell() {
           <NavLinks />
         </nav>
         <div className="relative z-10 mt-4 shrink-0 bg-sidebar pt-4">
-          <ServerStatus />
+          <SidebarFooter />
         </div>
       </aside>
 
       <div className="flex min-h-screen flex-col lg:pl-[224px]">
         <header className="sticky top-0 z-40 flex h-12 items-center justify-between border-b bg-background px-4 lg:hidden">
-          <Button variant="ghost" size="icon" className="size-8" aria-label="Open navigation" onClick={() => setMobileOpen(true)}>
+          <Button variant="ghost" size="icon" className="size-8" aria-label={t("nav.open")} onClick={() => setMobileOpen(true)}>
             <Menu className="size-4" />
           </Button>
           <span className="text-sm font-semibold">Maxwell</span>
           <span className="size-8" />
         </header>
         <Dialog open={mobileOpen} onOpenChange={setMobileOpen}>
-          <DialogContent className="left-0 top-0 h-dvh max-w-[224px] translate-x-0 translate-y-0 rounded-none bg-sidebar px-3 py-4">
+          <DialogContent className="left-0 top-0 flex h-dvh max-w-[224px] translate-x-0 translate-y-0 flex-col rounded-none bg-sidebar px-3 py-4">
             <DialogTitle className="px-2.5 text-base">Maxwell</DialogTitle>
             <nav className="mt-3 flex-1"><NavLinks onNavigate={() => setMobileOpen(false)} /></nav>
-            <ServerStatus />
+            <SidebarFooter />
           </DialogContent>
         </Dialog>
 
         <main className="mx-auto w-full max-w-[1280px] flex-1 px-5 py-8 sm:px-8 lg:py-20">
-          <Outlet />
+          <Suspense fallback={<LoadingState />}>
+            <Outlet />
+          </Suspense>
         </main>
       </div>
       <TrajectoryDialog />

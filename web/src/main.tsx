@@ -1,19 +1,23 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { StrictMode } from "react";
+import { lazy, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { createBrowserRouter, Outlet, RouterProvider } from "react-router-dom";
+import { Toaster } from "sonner";
 
 import { AppShell } from "@/app-shell";
 import { TrajectoryProvider } from "@/components/app/trajectory-context";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { DatasetsPage } from "@/pages/datasets";
-import { EvalsPage } from "@/pages/evals";
-import { JobsPage } from "@/pages/jobs";
-import { OverviewPage } from "@/pages/overview";
-import { TasksPage } from "@/pages/tasks";
-import { TrialsPage } from "@/pages/trials";
+import { I18nProvider } from "@/lib/i18n";
 
 import "./index.css";
+
+// Route-level code splitting: recharts only loads with the Overview page, etc.
+const OverviewPage = lazy(() => import("@/pages/overview").then((m) => ({ default: m.OverviewPage })));
+const TrialsPage = lazy(() => import("@/pages/trials").then((m) => ({ default: m.TrialsPage })));
+const JobsPage = lazy(() => import("@/pages/jobs").then((m) => ({ default: m.JobsPage })));
+const EvalsPage = lazy(() => import("@/pages/evals").then((m) => ({ default: m.EvalsPage })));
+const TasksPage = lazy(() => import("@/pages/tasks").then((m) => ({ default: m.TasksPage })));
+const DatasetsPage = lazy(() => import("@/pages/datasets").then((m) => ({ default: m.DatasetsPage })));
 
 // Follow the OS appearance (grok2api's light/dark tokens are both defined in index.css).
 const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -48,10 +52,13 @@ const router = createBrowserRouter([
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <TooltipProvider delayDuration={250}>
-        <RouterProvider router={router} />
-      </TooltipProvider>
-    </QueryClientProvider>
+    <I18nProvider>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider delayDuration={250}>
+          <RouterProvider router={router} />
+          <Toaster position="bottom-right" theme="system" toastOptions={{ className: "text-xs" }} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </I18nProvider>
   </StrictMode>,
 );

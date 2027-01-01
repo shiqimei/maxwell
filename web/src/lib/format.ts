@@ -16,11 +16,16 @@ export function duration(seconds: number | undefined) {
   return `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
-export function relativeTime(ms: number | undefined) {
-  if (!ms) return "";
-  const d = (Date.now() - ms) / 1000;
-  if (d < 60) return "just now";
-  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
-  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
-  return `${Math.floor(d / 86400)}d ago`;
+const rtf: Record<string, Intl.RelativeTimeFormat> = {};
+export function relativeTime(ms: number | undefined, lang: "en" | "zh", now = Date.now()) {
+  if (!ms) return "—";
+  const f = (rtf[lang] ??= new Intl.RelativeTimeFormat(lang === "zh" ? "zh-CN" : "en", { numeric: "auto", style: "short" }));
+  const d = Math.round((ms - now) / 1000);
+  const a = Math.abs(d);
+  if (a < 45) return f.format(d, "second");
+  if (a < 2700) return f.format(Math.round(d / 60), "minute");
+  if (a < 79200) return f.format(Math.round(d / 3600), "hour");
+  return f.format(Math.round(d / 86400), "day");
 }
+
+export const absoluteTime = (ms: number | undefined) => (ms ? new Date(ms).toLocaleString() : "");

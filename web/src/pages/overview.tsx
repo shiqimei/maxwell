@@ -3,135 +3,178 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Area, AreaChart, ResponsiveContainer, Tooltip as ChartTooltip, XAxis, YAxis } from "recharts";
 
-import { EmptyState, ErrorState, Meter, Metric, PageHeader, Panel } from "@/components/app/common";
+import { EmptyState, ErrorState, Meter, Metric, PageHeader, Panel, tone } from "@/components/app/common";
 import { TrialsTable } from "@/components/app/trials-table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { tone } from "@/components/app/common";
-import { usePipeline, useTrials, type NodeStat, type Pipeline } from "@/lib/api";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { usePipeline, usePipelineHistory, useTrialPage, type HistorySample, type NodeStat, type Pipeline } from "@/lib/api";
 import { duration, num } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 
 export function OverviewPage() {
+  const { t } = useI18n();
   const pipeline = usePipeline();
-  const trials = useTrials();
+  const recent = useTrialPage({ limit: 8 });
   const p = pipeline.data;
   const loading = pipeline.isPending;
 
-  if (pipeline.isError && !p) return <ErrorState message={`Can't reach the Maxwell API (${pipeline.error.message}).`} onRetry={() => void pipeline.refetch()} />;
+  if (pipeline.isError && !p) return <ErrorState message={t("common.apiDown", { msg: pipeline.error.message })} onRetry={() => void pipeline.refetch()} />;
 
   const running = p?.status === "running";
   const st = p?.stats;
   const mcs = p?.mcs;
+  const rps = p?.rollouts_per_s_recent ?? p?.rollouts_per_s;
+  const tps = p?.tok_per_s_recent ?? p?.tok_per_s;
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Overview"
-        meta={p ? <Badge variant="secondary" className={running ? tone.success : undefined}>{running ? "Running" : "Idle"}</Badge> : null}
+        title={t("nav.overview")}
+        meta={p ? <Badge variant="secondary" className={running ? tone.success : undefined}>{running ? t("status.running") : t("status.idle")}</Badge> : null}
       />
 
       <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
         <Metric
           icon={Activity}
-          label="Throughput"
-          value={num(p?.rollouts_per_s, 2)}
+          label={t("ov.throughput")}
+          hint={t("ov.throughputHint", { w: p?.rate_window_s ?? 30 })}
+          value={num(rps, 2)}
           unit="rollouts/s"
-          detail={`${num(p?.tok_per_s, 0)} tokens/s generated`}
+          detail={t("ov.throughputDetail", { tok: num(tps), avg: num(p?.rollouts_per_s, 2) })}
           loading={loading}
         />
         <Metric
           icon={Brain}
-          label="Meta-cognition score"
-          hint="MCS (0–100) = 40% OOD discovery + 25% calibration F1 + 20% experimental discipline + 15% audit retention. See docs/MCS.md."
+          label={t("ov.mcs")}
+          hint={t("ov.mcsHint")}
           value={num(mcs?.total, 1)}
           unit="/ 100"
-          detail={`Discovery ${num(mcs?.discovery)} · Calibration ${num(mcs?.calibration_f1)} · Discipline ${num(mcs?.discipline)}`}
+          detail={t("ov.mcsDetail", { d: num(mcs?.discovery), c: num(mcs?.calibration_f1), x: num(mcs?.discipline) })}
           loading={loading}
         />
         <Metric
           icon={GitBranch}
-          label="Policy"
-          hint="Current LoRA policy version produced by KL-regularised RLOO updates. KL is measured against the base model."
+          label={t("ov.policy")}
+          hint={t("ov.policyHint")}
           value={`v${p?.policy_ver ?? 0}`}
-          detail={`KL ${num(p?.kl_base, 4)} · entropy ${num(p?.entropy, 2)}`}
+          detail={t("ov.policyDetail", { kl: num(p?.kl_base, 4), h: num(p?.entropy, 2) })}
           loading={loading}
         />
         <Metric
           icon={ShieldCheck}
-          label="Audit gate"
-          hint="Regression probes every policy update must pass. A drop triggers an automatic rollback."
+          label={t("ov.audit")}
+          hint={t("ov.auditHint")}
           value={`${p?.audit_passed ?? 0}/${p?.audit_total ?? 0}`}
-          unit="probes passed"
-          detail={p?.audit_rollbacks ? `${p.audit_rollbacks} rollbacks` : "No rollbacks"}
+          unit={t("ov.auditUnit")}
+          detail={p?.audit_rollbacks ? t("ov.rollbacks", { n: p.audit_rollbacks }) : t("ov.noRollbacks")}
           loading={loading}
         />
         <Metric
           icon={Layers}
-          label="Rollouts"
+          label={t("ov.rollouts")}
           value={num(st?.completed)}
-          unit={`of ${num(st?.pushed)}`}
-          detail={`${num(st?.pending)} queued · ${num(st?.sandbox_execs)} sandbox runs`}
+          unit={t("ov.rolloutsUnit", { n: num(st?.pushed) })}
+          detail={t("ov.rolloutsDetail", { p: num(st?.pending), s: num(st?.sandbox_execs) })}
           loading={loading}
         />
       </div>
 
-      <div className="grid items-stretch gap-2 xl:grid-cols-[minmax(0,3fr)_minmax(360px,2fr)]">
+      <div className="grid items-stretch gap-2 xl:grid-cols-[minmax(0,3fr)_minmax(340px,2fr)]">
         <ThroughputPanel pipeline={p} />
         <WorkersPanel nodes={st?.nodes ?? []} faults={p?.node_faults ?? 0} requeued={p?.requeued_tasks ?? 0} />
       </div>
 
       <Panel
-        title="Recent trials"
+        title={t("ov.recent")}
         actions={
           <Button variant="ghost" size="sm" asChild>
-            <Link to="/trials">View all</Link>
+            <Link to="/trials">{t("common.viewAll")}</Link>
           </Button>
         }
         contentClassName="mt-2"
       >
-        {trials.data ? (
-          <TrialsTable trials={trials.data.slice(0, 8)} compact empty="No rollouts yet. Start a job to generate trials." />
-        ) : (
-          <EmptyState message="Loading trials…" />
-        )}
+        {recent.data ? <TrialsTable trials={recent.data.trials} compact empty={t("ov.noTrials")} /> : <EmptyState message={t("common.loading")} />}
       </Panel>
     </div>
   );
 }
 
-type Sample = { t: number; tok: number; rps: number };
+type Series = "rollouts_per_s" | "tok_per_s";
 
-/** The API exposes instantaneous rates only, so history is sampled client-side while the page is open. */
+/** Server-side history when available (/api/pipeline/history); otherwise sample locally while the page is open. */
 function ThroughputPanel({ pipeline }: { pipeline?: Pipeline }) {
-  const [samples, setSamples] = useState<Sample[]>([]);
+  const { t } = useI18n();
+  const history = usePipelineHistory();
+  const [series, setSeries] = useState<Series>("rollouts_per_s");
+  const [local, setLocal] = useState<HistorySample[]>([]);
+  const server = history.data?.samples;
+
   useEffect(() => {
-    if (!pipeline) return;
-    setSamples((s) => [...s, { t: Date.now(), tok: pipeline.tok_per_s ?? 0, rps: pipeline.rollouts_per_s ?? 0 }].slice(-90));
-  }, [pipeline]);
+    if (!pipeline || server) return;
+    setLocal((s) =>
+      [
+        ...s,
+        {
+          t_ms: Date.now(),
+          rollouts_per_s: pipeline.rollouts_per_s_recent ?? pipeline.rollouts_per_s ?? 0,
+          tok_per_s: pipeline.tok_per_s_recent ?? pipeline.tok_per_s ?? 0,
+          completed: pipeline.stats?.completed ?? 0,
+          pending: pipeline.stats?.pending ?? 0,
+        },
+      ].slice(-180),
+    );
+  }, [pipeline, server]);
+
+  const data = server ?? local;
+  const minutes = data.length > 1 ? Math.max(1, Math.round((data[data.length - 1].t_ms - data[0].t_ms) / 60000)) : 0;
+  const unit = series === "rollouts_per_s" ? "rollouts/s" : "tokens/s";
 
   return (
-    <Panel title="Tokens per second" actions={<span className="text-[11px] text-muted-foreground">Since this page opened</span>}>
-      {samples.length < 2 ? (
-        <div className="flex h-[220px] items-center justify-center text-xs text-muted-foreground">Collecting samples…</div>
+    <Panel
+      title={t("ov.chart")}
+      actions={
+        <div className="flex items-center gap-3">
+          <span className="hidden text-[11px] text-muted-foreground sm:inline">{server ? t("ov.chartRange", { m: minutes }) : t("ov.chartLocal")}</span>
+          <Tabs value={series} onValueChange={(v) => setSeries(v as Series)}>
+            <TabsList className="h-7">
+              <TabsTrigger value="rollouts_per_s" className="h-6 px-2.5 text-[11px]">{t("ov.rolloutsPerS")}</TabsTrigger>
+              <TabsTrigger value="tok_per_s" className="h-6 px-2.5 text-[11px]">{t("ov.tokensPerS")}</TabsTrigger>
+            </TabsList>
+          </Tabs>
+        </div>
+      }
+    >
+      {data.length < 2 ? (
+        <div className="flex h-[220px] items-center justify-center text-xs text-muted-foreground">{t("ov.chartCollecting")}</div>
       ) : (
         <div className="h-[220px]">
           <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={samples} margin={{ top: 4, right: 0, bottom: 0, left: 0 }}>
+            <AreaChart data={data} margin={{ top: 4, right: 0, bottom: 0, left: 0 }}>
               <defs>
-                <linearGradient id="tokFill" x1="0" y1="0" x2="0" y2="1">
+                <linearGradient id="tpFill" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stopColor="var(--foreground)" stopOpacity={0.12} />
                   <stop offset="100%" stopColor="var(--foreground)" stopOpacity={0} />
                 </linearGradient>
               </defs>
-              <XAxis dataKey="t" hide />
-              <YAxis width={36} tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} tickFormatter={(v: number) => num(v)} />
+              <XAxis
+                dataKey="t_ms"
+                type="number"
+                domain={["dataMin", "dataMax"]}
+                tickLine={false}
+                axisLine={false}
+                minTickGap={48}
+                tick={{ fontSize: 10, fill: "var(--muted-foreground)" }}
+                tickFormatter={(v: number) => new Date(v).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+              />
+              <YAxis width={40} tickLine={false} axisLine={false} allowDecimals={series === "rollouts_per_s"} tick={{ fontSize: 10, fill: "var(--muted-foreground)" }} tickFormatter={(v: number) => num(v, series === "rollouts_per_s" && v < 10 ? 1 : 0)} />
               <ChartTooltip
                 cursor={{ stroke: "var(--border)" }}
-                contentStyle={{ background: "var(--popover)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 11 }}
+                contentStyle={{ background: "var(--popover)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 11, color: "var(--foreground)" }}
                 labelFormatter={(v: number) => new Date(v).toLocaleTimeString()}
-                formatter={(v: number) => [`${num(v)} tok/s`, "Throughput"]}
+                formatter={(v: number) => [`${num(v, series === "rollouts_per_s" ? 2 : 0)} ${unit}`, t("ov.chart")]}
               />
-              <Area type="monotone" dataKey="tok" stroke="var(--foreground)" strokeWidth={1.5} fill="url(#tokFill)" isAnimationActive={false} />
+              <Area type="monotone" dataKey={series} stroke="var(--foreground)" strokeWidth={1.5} fill="url(#tpFill)" isAnimationActive={false} />
             </AreaChart>
           </ResponsiveContainer>
         </div>
@@ -141,13 +184,11 @@ function ThroughputPanel({ pipeline }: { pipeline?: Pipeline }) {
 }
 
 function WorkersPanel({ nodes, faults, requeued }: { nodes: NodeStat[]; faults: number; requeued: number }) {
+  const { t } = useI18n();
   return (
-    <Panel
-      title="Workers"
-      actions={faults || requeued ? <span className="text-[11px] text-destructive">{faults} faults · {requeued} requeued</span> : null}
-    >
+    <Panel title={t("ov.workers")} actions={faults || requeued ? <span className="text-[11px] text-destructive">{t("ov.faults", { f: faults, r: requeued })}</span> : null}>
       {!nodes.length ? (
-        <div className="flex h-[220px] items-center justify-center text-xs text-muted-foreground">No GPU workers connected</div>
+        <div className="flex h-[220px] items-center justify-center text-xs text-muted-foreground">{t("ov.workersNone")}</div>
       ) : (
         <div className="divide-y">
           {nodes.map((n) => (
@@ -155,13 +196,13 @@ function WorkersPanel({ nodes, faults, requeued }: { nodes: NodeStat[]; faults: 
               <div className="flex items-baseline justify-between gap-3">
                 <span className="text-xs font-medium">
                   {n.name}
-                  <span className="ml-1.5 font-normal text-muted-foreground">{n.maxB} slots</span>
+                  <span className="ml-1.5 font-normal text-muted-foreground">{t("ov.slots", { n: n.maxB })}</span>
                 </span>
                 <span className="text-sm font-medium tabular-nums">{num(n.util_pct)}%</span>
               </div>
               <Meter value={n.util_pct} />
               <p className="text-[11px] text-muted-foreground">
-                {num(n.avgB, 1)} slots busy on average · {num(n.eps)} episodes · {num(n.gen_toks)} tokens · prefill {duration(n.prefill_s)} / decode {duration(n.decode_s)}
+                {t("ov.nodeDetail", { b: num(n.avgB, 1), e: num(n.eps), t: num(n.gen_toks), p: duration(n.prefill_s), d: duration(n.decode_s) })}
               </p>
             </div>
           ))}

@@ -134,7 +134,7 @@ build/test_orpo_overlap: tests/orpo_overlap.cpp src/engine.hpp src/orpo_pairs.hp
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
 
 # Web UI (standalone Vite server w/ HMR on :5174, proxies /api + /metrics to MAXWELL_API)
-.PHONY: web-dev web-build web-preview
+.PHONY: web-dev web-build web-preview web-check web-launchd-install
 web/node_modules: web/package.json
 	cd web && npm install --no-audit --no-fund
 web-dev: web/node_modules
@@ -143,3 +143,11 @@ web-build: web/node_modules
 	cd web && npm run build
 web-preview: web-build
 	cd web && npm run preview
+# CI gate: clean install from the lockfile, strict typecheck, production build.
+web-check:
+	cd web && npm ci --no-audit --no-fund && npx tsc -b && npx vite build
+# macOS: keep the Web UI running under launchd (restarts on crash / login).
+web-launchd-install: web/node_modules
+	cp deploy/launchd/com.maxwell.web.plist ~/Library/LaunchAgents/
+	-launchctl bootout gui/$$(id -u)/com.maxwell.web 2>/dev/null
+	launchctl bootstrap gui/$$(id -u) ~/Library/LaunchAgents/com.maxwell.web.plist

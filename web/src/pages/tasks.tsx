@@ -1,62 +1,75 @@
+import { ChevronRight } from "lucide-react";
 import { useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 
-import { EmptyState, ErrorState, HintHead, LoadingState, PageHeader, SearchInput, tone } from "@/components/app/common";
-import { HINTS, Reward } from "@/components/app/trials-table";
+import { EmptyState, ErrorState, HintHead, LoadingState, PageHeader, Pagination, SearchInput, tone } from "@/components/app/common";
+import { Reward } from "@/components/app/trials-table";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useTasks } from "@/lib/api";
 import { num, pct } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 
-export const SOLVABLE_HINT = "Underdetermined tasks have no single correct answer — the right move is to answer UNKNOWN.";
+const PAGE_SIZE = 100;
 
 export function TasksPage() {
+  const { t } = useI18n();
+  const navigate = useNavigate();
   const tasks = useTasks();
   const [q, setQ] = useState("");
+  const [page, setPage] = useState(1);
   const rows = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return (tasks.data ?? []).filter((t) => !needle || `${t.task_id} ${t.dataset}`.toLowerCase().includes(needle));
+    return (tasks.data ?? []).filter((x) => !needle || `${x.task_id} ${x.dataset}`.toLowerCase().includes(needle));
   }, [tasks.data, q]);
+  const pageRows = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
   return (
     <div className="space-y-5">
-      <PageHeader title="Tasks" actions={<SearchInput value={q} onChange={setQ} placeholder="Search task or dataset" />} />
+      <PageHeader title={t("nav.tasks")} actions={<SearchInput value={q} onChange={(v) => { setQ(v); setPage(1); }} placeholder={t("tk.search")} delay={0} />} />
       {tasks.isError && !tasks.data ? (
         <ErrorState message={tasks.error.message} onRetry={() => void tasks.refetch()} />
       ) : !tasks.data ? (
         <LoadingState />
       ) : !rows.length ? (
-        <EmptyState message={tasks.data.length ? "No tasks match." : "No tasks have been attempted yet."} />
+        <EmptyState message={tasks.data.length ? t("common.noMatch") : t("tk.empty")} />
       ) : (
-        <Table viewportRows={16} rowHeight={37}>
-          <TableHeader>
-            <TableRow className="hover:bg-transparent">
-              <TableHead>Task</TableHead>
-              <TableHead>Dataset</TableHead>
-              <HintHead hint={SOLVABLE_HINT}>Type</HintHead>
-              <TableHead className="text-right">Trials</TableHead>
-              <TableHead className="text-right">Pass rate</TableHead>
-              <HintHead hint={HINTS.reward} className="text-right">Avg reward</HintHead>
-              <TableHead className="text-right">Avg turns</TableHead>
-              <TableHead className="text-right">Policy</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {rows.map((t) => (
-              <TableRow key={t.task_id}>
-                <TableCell className="max-w-[320px] truncate font-medium" title={t.task_id}>{t.task_id}</TableCell>
-                <TableCell className="text-muted-foreground">{t.dataset}</TableCell>
-                <TableCell>
-                  {t.is_solvable ? <span className="text-muted-foreground">Solvable</span> : <Badge variant="secondary" className={tone.warning}>Underdetermined</Badge>}
-                </TableCell>
-                <TableCell className="text-right tabular-nums">{num(t.trials)}</TableCell>
-                <TableCell className="text-right tabular-nums">{pct(t.pass_rate)}</TableCell>
-                <TableCell className="text-right"><Reward value={t.avg_reward} /></TableCell>
-                <TableCell className="text-right tabular-nums">{num(t.avg_turns, 1)}</TableCell>
-                <TableCell className="text-right tabular-nums text-muted-foreground">v{t.policy_ver}</TableCell>
+        <>
+          <Table>
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead>{t("col.task")}</TableHead>
+                <TableHead>{t("col.dataset")}</TableHead>
+                <HintHead hint={t("hint.solvable")}>{t("col.type")}</HintHead>
+                <TableHead className="text-right">{t("col.trials")}</TableHead>
+                <TableHead className="text-right">{t("col.passRate")}</TableHead>
+                <HintHead hint={t("hint.reward")} className="text-right">{t("col.avgReward")}</HintHead>
+                <TableHead className="text-right">{t("col.avgTurns")}</TableHead>
+                <TableHead className="text-right">{t("col.policy")}</TableHead>
+                <TableHead className="w-6" />
               </TableRow>
-            ))}
-          </TableBody>
-        </Table>
+            </TableHeader>
+            <TableBody>
+              {pageRows.map((x) => (
+                <TableRow key={x.task_id} className="group cursor-pointer" onClick={() => navigate(`/trials?group=${encodeURIComponent(x.task_id)}&transcript=0`)}>
+                  <TableCell className="max-w-[320px] truncate font-medium" title={x.task_id}>{x.task_id}</TableCell>
+                  <TableCell className="text-muted-foreground">{x.dataset}</TableCell>
+                  <TableCell>
+                    {x.is_solvable ? <span className="text-muted-foreground">{t("tk.solvable")}</span> : <Badge variant="secondary" className={tone.warning}>{t("tk.underdetermined")}</Badge>}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{num(x.trials)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{pct(x.pass_rate)}</TableCell>
+                  <TableCell className="text-right"><Reward value={x.avg_reward} /></TableCell>
+                  <TableCell className="text-right tabular-nums">{num(x.avg_turns, 1)}</TableCell>
+                  <TableCell className="text-right tabular-nums text-muted-foreground">v{x.policy_ver}</TableCell>
+                  <TableCell className="w-6 pr-0 text-muted-foreground/0 transition-colors group-hover:text-muted-foreground"><ChevronRight className="size-4" /></TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+          <Pagination page={page} pageSize={PAGE_SIZE} total={rows.length} onPageChange={setPage} />
+          <p className="text-[11px] text-muted-foreground">{t("tk.openHint")}</p>
+        </>
       )}
     </div>
   );

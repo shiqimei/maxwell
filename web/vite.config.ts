@@ -20,5 +20,19 @@ export default defineConfig({
   resolve: { alias: { "@": path.resolve(__dirname, "./src") } },
   server: { host: true, port, strictPort: true, proxy },
   preview: { host: true, port, strictPort: true, proxy },
-  build: { outDir: "dist", sourcemap: false },
+  build: {
+    outDir: "dist",
+    sourcemap: false,
+    rollupOptions: {
+      output: {
+        // Stable vendor chunks: app edits don't invalidate cached React/Radix/recharts bundles.
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (/recharts|d3-|victory/.test(id)) return "charts";
+          if (/@radix-ui|lucide-react|sonner/.test(id)) return "ui";
+          if (/react-dom|react-router|scheduler|@tanstack/.test(id)) return "react";
+        },
+      },
+    },
+  },
 });
