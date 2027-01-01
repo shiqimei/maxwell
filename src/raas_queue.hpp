@@ -42,6 +42,7 @@ struct RolloutTask {
   std::string setup_cmd;          // Shell command to initialize sandbox environment
   std::string grade_cmd;          // Shell command returning "<frac> <detail>" on stdout
   bool is_solvable = true;        // true = solvable (~80%), false = underdetermined trap (~20%)
+  bool is_eval = false;           // true = ZERO-LEAKAGE EVAL lane (never enters ReplayQueue or Trainer!)
 };
 
 struct EpisodeResult {
@@ -56,6 +57,7 @@ struct EpisodeResult {
   bool pivoted = false;
   bool premature = false;
   bool is_solvable = true;
+  bool is_eval = false;
   bool said_done = false;
   bool said_unknown = false;
   bool verified_before_done = false;

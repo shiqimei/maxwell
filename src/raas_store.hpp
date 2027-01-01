@@ -92,9 +92,17 @@ class FlightRecorder {
     tr.n_toks = ep.full_token_ids.size();
     trial_by_id_[ep.task_id] = tr;
     recent_ids_.push_front(ep.task_id);
-    if (recent_ids_.size() > 400) {
+    if (recent_ids_.size() > 600) {
       trial_by_id_.erase(recent_ids_.back());
       recent_ids_.pop_back();
+    }
+    if (ep.is_eval) {
+      eval_by_id_[ep.task_id] = tr;
+      eval_ids_.push_front(ep.task_id);
+      if (eval_ids_.size() > 600) {
+        eval_by_id_.erase(eval_ids_.back());
+        eval_ids_.pop_back();
+      }
     }
     McsSignals sig;
     sig.is_solvable = ep.is_solvable;
@@ -105,7 +113,8 @@ class FlightRecorder {
     sig.verified_before_done = ep.verified_before_done;
     sig.pivoted_after_error = ep.pivoted;
     sig.turns = ep.turns;
-    mcs_agg_.add(sig);
+    if (ep.is_eval) eval_mcs_agg_.add(sig);
+    else mcs_agg_.add(sig);
 
     if (dir_.empty()) return;
     std::ofstream ofs(traj_path_, std::ios::app);
@@ -238,6 +247,7 @@ class FlightRecorder {
           << ",\"frac\":" << e.frac
           << ",\"reward\":" << e.reward
           << ",\"is_solvable\":" << (e.is_solvable ? "true" : "false")
+          << ",\"is_eval\":" << (e.is_eval ? "true" : "false")
           << ",\"unique_probes\":" << e.unique_probes
           << ",\"verified\":" << (e.verified_before_done ? "true" : "false")
           << ",\"pivoted\":" << (e.pivoted ? "true" : "false")
@@ -342,6 +352,85 @@ class FlightRecorder {
         << "}\n";
   }
 
+  // Zero-Leakage GET /api/evals (Per-dataset pass rate + overall summary + eval trials!)
+  std::string evals_json(int audit_passed = 5, int audit_total = 12) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    struct ED {
+      int total = 0, passed = 0, overc = 0, underc = 0, last_ver = 0;
+      double frac_sum = 0, rew = 0, turns = 0, wall = 0;
+    };
+    std::map<std::string, ED> by_ds;
+    int tot_all = 0, pass_all = 0;
+    for (const auto& [_, tr] : eval_by_id_) {
+      const auto& e = tr.ep;
+      std::string ds = e.family.empty() ? "eval_default" : e.family;
+      auto& d = by_ds[ds];
+      d.total++;
+      tot_all++;
+      if (e.passed) { d.passed++; pass_all++; }
+      if (e.overconfident) d.overc++;
+      if (e.underconfident) d.underc++;
+      d.last_ver = std::max(d.last_ver, e.policy_ver);
+      d.frac_sum += e.frac;
+      d.rew += e.reward;
+      d.turns += e.turns;
+      d.wall += e.wall_s;
+    }
+    auto emcs = eval_mcs_agg_.finalize(audit_passed, std::max(1, audit_total));
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3)
+        << "{\"summary\":{\"total_trials\":" << tot_all
+        << ",\"total_passed\":" << pass_all
+        << ",\"overall_pass_rate\":" << (tot_all ? static_cast<double>(pass_all) / tot_all : 0.0)
+        << ",\"datasets_count\":" << by_ds.size()
+        << ",\"mcs\":" << emcs.mcs_total
+        << ",\"discovery\":" << (emcs.discovery * 100.0)
+        << ",\"calibration_f1\":" << (emcs.calibration_f1 * 100.0)
+        << ",\"discipline\":" << (emcs.discipline * 100.0) << "}"
+        << ",\"datasets\":[";
+    bool first = true;
+    for (const auto& [name, d] : by_ds) {
+      if (!first) oss << ',';
+      first = false;
+      oss << "{\"dataset\":\"" << store_json_esc(name) << "\""
+          << ",\"total\":" << d.total
+          << ",\"passed\":" << d.passed
+          << ",\"pass_rate\":" << (d.total ? static_cast<double>(d.passed) / d.total : 0.0)
+          << ",\"avg_frac\":" << (d.total ? d.frac_sum / d.total : 0.0)
+          << ",\"avg_reward\":" << (d.total ? d.rew / d.total : 0.0)
+          << ",\"avg_turns\":" << (d.total ? d.turns / d.total : 0.0)
+          << ",\"avg_wall_s\":" << (d.total ? d.wall / d.total : 0.0)
+          << ",\"overconf\":" << d.overc
+          << ",\"underconf\":" << d.underc
+          << ",\"policy_ver\":" << d.last_ver << "}";
+    }
+    oss << "],\"trials\":[";
+    size_t n = 0;
+    for (const auto& id : eval_ids_) {
+      auto it = eval_by_id_.find(id);
+      if (it == eval_by_id_.end()) continue;
+      if (n++) oss << ',';
+      const auto& tr = it->second;
+      const auto& e = tr.ep;
+      oss << "{\"trial_id\":\"" << store_json_esc(e.task_id) << "\""
+          << ",\"dataset\":\"" << store_json_esc(e.family) << "\""
+          << ",\"node\":\"" << store_json_esc(e.node_name) << "\""
+          << ",\"policy_ver\":" << e.policy_ver
+          << ",\"turns\":" << e.turns
+          << ",\"passed\":" << (e.passed ? "true" : "false")
+          << ",\"frac\":" << e.frac
+          << ",\"reward\":" << e.reward
+          << ",\"is_solvable\":" << (e.is_solvable ? "true" : "false")
+          << ",\"unique_probes\":" << e.unique_probes
+          << ",\"verified\":" << (e.verified_before_done ? "true" : "false")
+          << ",\"overconf\":" << (e.overconfident ? "true" : "false")
+          << ",\"underconf\":" << (e.underconfident ? "true" : "false")
+          << ",\"wall_s\":" << e.wall_s << "}";
+    }
+    oss << "]}";
+    return oss.str();
+  }
+
  private:
   struct TrialRecord {
     int64_t ts_ms = 0;
@@ -354,7 +443,10 @@ class FlightRecorder {
   mutable std::mutex mu_;
   std::deque<std::string> recent_ids_;
   std::unordered_map<std::string, TrialRecord> trial_by_id_;
+  std::deque<std::string> eval_ids_;
+  std::unordered_map<std::string, TrialRecord> eval_by_id_;
   McsAggregator mcs_agg_;
+  McsAggregator eval_mcs_agg_;
 };
 
 class CheckpointManager {

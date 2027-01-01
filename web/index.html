@@ -367,6 +367,11 @@
       <span>Trials</span>
       <span class="nav-badge" id="nav-trials">0</span>
     </div>
+    <div class="nav-item" data-view="evals" onclick="switchView('evals')">
+      <svg viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+      <span>Evals</span>
+      <span class="nav-badge" id="nav-evals">0%</span>
+    </div>
 
     <div class="sidebar-footer">
       <div><span class="live-dot" id="live-dot"></span><span id="live-status">Connecting...</span></div>
@@ -542,6 +547,62 @@
           </table>
         </div>
       </section>
+      <!-- 6. EVALS VIEW (Zero-Leakage Agentic Benchmark Pass Rates) -->
+      <section id="view-evals" style="display:none;">
+        <div class="kpi-grid">
+          <div class="card">
+            <div class="kpi-label">Overall Agentic Pass Rate</div>
+            <div class="kpi-val" id="ev-overall">0.0%</div>
+            <div class="kpi-sub" id="ev-overall-sub">0 / 0 passed (Zero-Leakage EVAL Lane)</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Agentic Eval Datasets</div>
+            <div class="kpi-val" id="ev-dscnt">0</div>
+            <div class="kpi-sub">10 random tasks sampled / dataset</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">Eval OOD MCS</div>
+            <div class="kpi-val" id="ev-mcs">0.0 <span style="font-size:13px;font-weight:400;">/ 100</span></div>
+            <div class="kpi-sub" id="ev-mcs-sub">Disc 0% · Calib 0% · Discip 0%</div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:18px;">
+          <div class="card-title">
+            <span>Per-Dataset Agentic Pass Rate (Zero Gradient Leakage)</span>
+            <span class="pill blue">split = EVAL · temp = 0.0</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Agentic Dataset</th><th>Pass Rate</th><th>Passed / Total</th><th>Avg Holdout</th><th>Avg MCS Reward</th><th>Avg Turns</th><th>Avg Wall</th><th>Overconf / Underconf</th><th>Policy</th>
+                </tr>
+              </thead>
+              <tbody id="evals-ds-body"><tr><td colspan="9" class="empty">No eval results yet — enqueue an agentic eval suite!</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Eval Trials (Click any trial to inspect full Agent Trajectory)</span>
+            <select class="btn" id="eval-ds-filter" onchange="renderEvalTrials()">
+              <option value="all">All Datasets</option>
+            </select>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Trial ID</th><th>Dataset</th><th>Node</th><th>Ver</th><th>Turns</th><th>Probes</th><th>Holdout</th><th>MCS Reward</th><th>Result</th><th>Wall</th>
+                </tr>
+              </thead>
+              <tbody id="evals-trials-body"><tr><td colspan="10" class="empty">No eval trials yet</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
     </div>
   </main>
 
@@ -565,13 +626,15 @@
     let rpsHistory = [];
     let cachedTasks = [];
     let cachedTrials = [];
+    let cachedEvalTrials = [];
 
     const VIEW_TITLES = {
       pipeline: 'Live Pipeline Observatory',
       datasets: 'Datasets (Task Families & Curriculum)',
       tasks: 'Tasks',
       jobs: 'Jobs',
-      trials: 'Trials & Agent Trajectories'
+      trials: 'Trials & Agent Trajectories',
+      evals: 'Evals (Zero-Leakage Agentic Benchmarks)'
     };
 
     function switchView(v) {
@@ -863,8 +926,68 @@
       document.getElementById('traj-drawer').classList.remove('open');
     }
 
+    async function fetchEvals() {
+      try {
+        const d = await (await fetch('/api/evals')).json();
+        const s = d.summary || {};
+        const pr = Number(s.overall_pass_rate || 0) * 100;
+        document.getElementById('nav-evals').textContent = s.total_trials ? (pr.toFixed(0) + '%') : '0%';
+        document.getElementById('ev-overall').textContent = pr.toFixed(1) + '%';
+        document.getElementById('ev-overall-sub').textContent = `${s.total_passed ?? 0} / ${s.total_trials ?? 0} passed (Zero-Leakage EVAL Lane)`;
+        document.getElementById('ev-dscnt').textContent = s.datasets_count ?? 0;
+        document.getElementById('ev-mcs').innerHTML = `${Number(s.mcs || 0).toFixed(1)} <span style="font-size:13px;font-weight:400;">/ 100</span>`;
+        document.getElementById('ev-mcs-sub').textContent = `Disc ${(s.discovery||0).toFixed(0)}% · Calib ${(s.calibration_f1||0).toFixed(0)}% · Discip ${(s.discipline||0).toFixed(0)}%`;
+
+        const dss = d.datasets || [];
+        document.getElementById('evals-ds-body').innerHTML = dss.length ? dss.map(r => {
+          const p = (r.pass_rate * 100);
+          const col = p >= 70 ? 'green' : (p >= 30 ? 'blue' : '');
+          return `<tr>
+            <td><strong>${esc(r.dataset)}</strong></td>
+            <td style="min-width:150px;">
+              <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><strong>${p.toFixed(1)}%</strong></div>
+              <div class="bar-bg"><div class="bar-fill ${col}" style="width:${Math.min(100, p)}%"></div></div>
+            </td>
+            <td><strong>${r.passed}</strong> / ${r.total}</td>
+            <td>${(r.avg_frac * 100).toFixed(1)}%</td>
+            <td>${Number(r.avg_reward).toFixed(2)}</td>
+            <td>${Number(r.avg_turns).toFixed(1)}</td>
+            <td>${Number(r.avg_wall_s).toFixed(1)}s</td>
+            <td>${r.overconf} / ${r.underconf}</td>
+            <td>v${r.policy_ver}</td>
+          </tr>`;
+        }).join('') : '<tr><td colspan="9" class="empty">No eval results yet</td></tr>';
+
+        const sel = document.getElementById('eval-ds-filter');
+        const cur = sel.value || 'all';
+        sel.innerHTML = '<option value="all">All Datasets</option>' + dss.map(r => `<option value="${esc(r.dataset)}">${esc(r.dataset)} (${r.passed}/${r.total})</option>`).join('');
+        sel.value = cur;
+
+        cachedEvalTrials = d.trials || [];
+        renderEvalTrials();
+      } catch (e) {}
+    }
+
+    function renderEvalTrials() {
+      const f = document.getElementById('eval-ds-filter')?.value || 'all';
+      const rows = cachedEvalTrials.filter(t => f === 'all' || t.dataset === f);
+      document.getElementById('evals-trials-body').innerHTML = rows.length ? rows.map(t => `
+        <tr class="clickable" onclick="openTrajectory('${esc(t.trial_id)}')">
+          <td><strong>${esc(t.trial_id)}</strong></td>
+          <td>${esc(t.dataset)}</td>
+          <td>${esc(t.node)}</td>
+          <td>v${t.policy_ver}</td>
+          <td>${t.turns}</td>
+          <td>${t.unique_probes}${t.verified ? ' ✓' : ''}</td>
+          <td>${(t.frac * 100).toFixed(0)}%</td>
+          <td><strong>${Number(t.reward).toFixed(2)}</strong></td>
+          <td>${t.passed ? '<span class="pill green">PASS</span>' : '<span class="pill red">FAIL</span>'}</td>
+          <td>${Number(t.wall_s).toFixed(1)}s</td>
+        </tr>`).join('') : '<tr><td colspan="10" class="empty">No eval trials yet</td></tr>';
+    }
+
     async function refreshAll() {
-      await Promise.all([fetchPipeline(), fetchDatasets(), fetchTasks(), fetchJobs(), fetchTrials()]);
+      await Promise.all([fetchPipeline(), fetchDatasets(), fetchTasks(), fetchJobs(), fetchTrials(), fetchEvals()]);
     }
 
     refreshAll();

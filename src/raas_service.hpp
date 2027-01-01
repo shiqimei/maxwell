@@ -550,6 +550,7 @@ class RolloutNode {
     res.pivoted = sl.pivoted;
     res.premature = sl.premature;
     res.is_solvable = sl.task.is_solvable;
+    res.is_eval = sl.task.is_eval;
     res.said_done = sl.said_done;
     res.said_unknown = sl.said_unknown;
     res.verified_before_done = sl.verified_before_done;
@@ -587,14 +588,15 @@ class RolloutNode {
       std::filesystem::remove_all(sl.wd, ec);
     }
     episodes_done.fetch_add(1, std::memory_order_relaxed);
-    // Pillar 4: Feed outcome into Maxwell's Demon Active Information-Gain Curriculum!
-    tq_.record_outcome(res.family, res.passed, res.reward);
-    // Pillar 2B: Append full episode telemetry to Flight Recorder JSONL!
+    // Zero-Leakage EVAL Lane: eval episodes ONLY go to FlightRecorder/EvalStore — NEVER to ReplayQueue or Curriculum!
     if (recorder) {
       recorder->record_episode(res);
       if (telemetry) telemetry->trajectories_recorded.fetch_add(1, std::memory_order_relaxed);
     }
-    rq_.put(std::move(res));
+    if (!res.is_eval) {
+      tq_.record_outcome(res.family, res.passed, res.reward);
+      rq_.put(std::move(res));
+    }
   }
 
   void run_loop() {

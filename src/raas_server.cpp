@@ -44,6 +44,30 @@ static std::vector<int> load_prompt_ids(const std::string& path) {
   return ids;
 }
 
+static std::string b64_decode(const std::string& in) {
+  static const int T[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  std::string out;
+  int val = 0, valb = -8;
+  for (unsigned char c : in) {
+    if (T[c] == -1) break;
+    val = (val << 6) + T[c];
+    valb += 6;
+    if (valb >= 0) {
+      out.push_back(static_cast<char>((val >> valb) & 0xFF));
+      valb -= 8;
+    }
+  }
+  return out;
+}
+
 static std::string make_stats_json(const TaskQueue& tq, const ReplayQueue& rq, const SandboxService& sb,
                                    const std::vector<RolloutNode*>& nodes, int policy_ver, double elapsed_s) {
   std::ostringstream oss;
@@ -144,6 +168,49 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
             std::fputs("OK\n", fp);
           } catch (const std::exception& e) {
             std::fprintf(fp, "ERR %s\n", e.what());
+          }
+          std::fflush(fp);
+        } else if (cmd == "RUN_EVAL_FILE") {
+          // Format per line (TSV): dataset \t task_id \t is_solvable(1/0) \t prompt_b64 \t setup_b64 \t grade_b64
+          std::string path;
+          iss >> path;
+          std::ifstream efs(path);
+          if (!efs) {
+            std::fprintf(fp, "ERR cannot open %s\n", path.c_str());
+          } else {
+            std::vector<RolloutTask> etasks;
+            std::string eline;
+            while (std::getline(efs, eline)) {
+              if (eline.empty() || eline[0] == '#') continue;
+              std::vector<std::string> cols;
+              size_t p0 = 0;
+              while (true) {
+                size_t tab = eline.find('\t', p0);
+                if (tab == std::string::npos) { cols.push_back(eline.substr(p0)); break; }
+                cols.push_back(eline.substr(p0, tab - p0));
+                p0 = tab + 1;
+              }
+              if (cols.size() < 6) continue;
+              RolloutTask t;
+              t.family = cols[0];
+              t.task_id = cols[1];
+              t.group_id = cols[1];
+              t.is_solvable = (cols[2] != "0");
+              t.is_eval = true;   // ZERO-LEAKAGE EVAL LANE!
+              t.priority = 0;     // Highest priority!
+              t.temp = 0.0f;      // Deterministic greedy Pass@1
+              t.max_turns = 6;
+              t.max_new_t1 = 160;
+              t.max_new_tn = 160;
+              t.prompt_text = b64_decode(cols[3]);
+              t.prompt_ids = tok.apply_chat_template(sys_prompt, t.prompt_text);
+              t.setup_cmd = b64_decode(cols[4]);
+              t.grade_cmd = b64_decode(cols[5]);
+              etasks.push_back(std::move(t));
+            }
+            size_t cnt = etasks.size();
+            tq.push_batch(std::move(etasks));
+            std::fprintf(fp, "OK ENQUEUED %zu\n", cnt);
           }
           std::fflush(fp);
         } else if (cmd == "STATS") {
@@ -426,6 +493,7 @@ int main(int argc, char** argv) {
         return {"application/json", js.str()};
       }
       if (path == "/api/datasets") return {"application/json", recorder.datasets_json()};
+      if (path == "/api/evals") return {"application/json", recorder.evals_json(telemetry.audit_passed.load(), std::max(1, telemetry.audit_total.load()))};
       if (path == "/api/tasks") return {"application/json", recorder.tasks_json()};
       if (path == "/api/jobs") {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
