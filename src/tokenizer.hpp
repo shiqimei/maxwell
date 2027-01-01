@@ -96,8 +96,9 @@ class BpeTokenizer {
     return raw;
   }
 
-  // Exact MiniCPM5-2B chat template (enable_thinking=false)
+  // Exact MiniCPM5-2B chat template (enable_thinking=false); omits system block entirely when sys_prompt is empty!
   std::vector<int> apply_chat_template(const std::string& sys_prompt, const std::string& user_prompt) const {
+    if (sys_prompt.empty()) return apply_user_only_template(user_prompt);
     std::string s = "<s><|im_start|>system\n" + sys_prompt +
                     "<|im_end|>\n<|im_start|>user\n" + user_prompt +
                     "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";

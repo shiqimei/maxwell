@@ -387,10 +387,9 @@ int main(int argc, char** argv) {
   }
   if (!bench_144 && !bench_pipeline && port == 0 && http_port == 0) bench_pipeline = true;
 
-  // Minimal mechanical tool spec ONLY — zero pre-baked task/strategy coaching injected into the agent!
-  const std::string SYS_PROMPT =
-      "You have access to a bash tool in the working directory.\n"
-      "To execute a shell command, emit a ```bash ... ``` block.";
+  // Pure Agentic RL: ZERO pre-baked system prompt injected! Behavior is shaped purely by MCS reward.
+  // (External agents like Pi Agent pass their own system prompt & tools verbatim via /v1/responses.)
+  const std::string SYS_PROMPT = "";
   const std::string TOOLS_JSON =
       "[{\"type\":\"function\",\"name\":\"bash\",\"description\":\"Execute a shell command in the working directory\","
       "\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}]";
@@ -468,8 +467,8 @@ int main(int argc, char** argv) {
     }
   }
 
-  // Pre-warm shared SYS_PROMPT Prefix-KV once on BOTH nodes (~80ms) so ALL 240 rollouts skip SYS_PROMPT prefill!
-  {
+  // Pre-warm shared SYS_PROMPT Prefix-KV only when a non-empty system prompt is configured
+  if (!SYS_PROMPT.empty()) {
     auto sys_pref_ids = tok.encode("<s><|im_start|>system\n" + SYS_PROMPT + "<|im_end|>\n<|im_start|>user\n", false);
     auto pj = std::async(std::launch::async, [&] { return jarvis->prefix_warm(sys_pref_ids); });
     double pm_ms = 0.0;
