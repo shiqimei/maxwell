@@ -539,17 +539,19 @@ struct RLWorker {
     return mx::subtract(chosen, lse);
   }
 
-  // ---- Continuous Multi-Turn Slot Pool (Rollout-as-a-Service / RaaS) ----
-  // Allows brand-new tasks and bash-completed Turn t+1 slots to be admitted mid-flight
-  // without waiting for slow stragglers to hit max_new (breaks the 6-turn lockstep barrier!).
+  // ---- Per-Slot Paged KV Cache Pool (Rollout-as-a-Service / RaaS, supports full 131K context!) ----
+  // Each slot allocates ONLY its own PAGE_SIZE=512-aligned KV pages on demand and frees them immediately
+  // on pool_free() -> ZERO rectangular (max_slots x max_len) OOM, ZERO valid_mask, ZERO compaction thrashing!
   struct PoolState {
+    static constexpr int PAGE_SIZE = 512;
+    static constexpr int MAX_CTX = 131072;
     bool active = false;
     int max_slots = 0;
     int max_len = 0;
-    std::vector<mx::array> k;   // [N_LAYERS] (max_slots, N_KV, max_len, HEAD_DIM)
-    std::vector<mx::array> v;   // [N_LAYERS]
-    mx::array vm{0};            // (max_slots, 1, 1, max_len) bool
-    std::vector<int> wptr;
+    std::vector<std::vector<mx::array>> sk;  // [max_slots][N_LAYERS] (1, N_KV, cap[s], HEAD_DIM), empty when free
+    std::vector<std::vector<mx::array>> sv;  // [max_slots][N_LAYERS]
+    std::vector<int> cap;                    // [max_slots] allocated page-aligned token capacity (0 when free)
+    std::vector<int> wptr;                   // [max_slots] exact contiguous valid token length (ZERO holes!)
     std::vector<int> rope;
     std::vector<int> cur_tok;
     std::vector<float> temp;
@@ -560,30 +562,21 @@ struct RLWorker {
     std::vector<std::vector<int>> outs;
     std::vector<std::vector<float>> out_logps;
     int pf_calls = 0;
-    int pf_compacts = 0;
     int pf_cont_groups = 0;
-    long long pf_cont_pad_toks = 0;
     long long pf_cont_real_toks = 0;
     long long pf_cont_hist_sum = 0;
     double pf_new_s = 0.0;
     double pf_cont_s = 0.0;
     double pf_eval_s = 0.0;
-    double pf_compact_s = 0.0;
   } pool;
 
   void pool_init(int max_slots, int max_len) {
     pool.active = true;
     pool.max_slots = max_slots;
     pool.max_len = max_len;
-    pool.k.clear();
-    pool.v.clear();
-    pool.k.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-    pool.v.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-      pool.k.push_back(mx::zeros({max_slots, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
-      pool.v.push_back(mx::zeros({max_slots, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
-    }
-    pool.vm = mx::zeros({max_slots, 1, 1, max_len}, mx::bool_);
+    pool.sk.assign(max_slots, {});
+    pool.sv.assign(max_slots, {});
+    pool.cap.assign(max_slots, 0);
     pool.wptr.assign(max_slots, 0);
     pool.rope.assign(max_slots, 0);
     pool.cur_tok.assign(max_slots, PAD_ID);
@@ -594,117 +587,61 @@ struct RLWorker {
     pool.decoding.assign(max_slots, false);
     pool.outs.assign(max_slots, {});
     pool.out_logps.assign(max_slots, {});
-    mx::eval(pool.vm);
-    mx::eval(pool.k);
-    mx::eval(pool.v);
   }
 
   void pool_end() {
     if (pool.pf_calls > 0) {
       int avg_h = pool.pf_cont_groups > 0 ? static_cast<int>(pool.pf_cont_hist_sum / pool.pf_cont_groups) : 0;
-      std::cerr << "  [PrefillProf] calls=" << pool.pf_calls
+      std::cerr << "  [PagedKVProf] calls=" << pool.pf_calls
                 << " new=" << std::fixed << std::setprecision(2) << pool.pf_new_s
                 << "s cont=" << pool.pf_cont_s << "s (grp=" << pool.pf_cont_groups
-                << " pad_tok=" << pool.pf_cont_pad_toks << " real_tok=" << pool.pf_cont_real_toks
-                << " avg_hist=" << avg_h << ") eval=" << pool.pf_eval_s
-                << "s compacts=" << pool.pf_compacts << "(" << pool.pf_compact_s
-                << "s) max_len=" << pool.max_len << "\n" << std::flush;
+                << " real_tok=" << pool.pf_cont_real_toks << " avg_hist=" << avg_h
+                << ") eval=" << pool.pf_eval_s << "s\n" << std::flush;
     }
     pool.active = false;
-    pool.k.clear();
-    pool.v.clear();
+    pool.sk.clear();
+    pool.sv.clear();
+    pool.cap.clear();
     pool.outs.clear();
+    pool.out_logps.clear();
   }
 
-  // Pack every active slot's valid KV columns left to [0 .. valid_len_s) -> constant GPU memory for 7x24 infinite RaaS!
-  void compact_pool_left() {
-    auto tc0 = mrl::Clock::now();
-    if (!pool.active) return;
-    mx::array vm_u8 = mx::astype(mx::reshape(pool.vm, {pool.max_slots, pool.max_len}), mx::uint8);
-    mx::eval(vm_u8);
-    const uint8_t* ptr = vm_u8.data<uint8_t>();
-
-    std::vector<std::vector<int>> vcols(pool.max_slots);
-    int max_v = 0;
-    for (int s = 0; s < pool.max_slots; ++s) {
-      if (pool.wptr[s] == 0) continue;
-      for (int c = 0; c < pool.max_len; ++c) {
-        if (ptr[s * pool.max_len + c]) vcols[s].push_back(c);
-      }
-      max_v = std::max(max_v, static_cast<int>(vcols[s].size()));
-    }
-    if (max_v == 0) {
-      pool.vm = mx::zeros({pool.max_slots, 1, 1, pool.max_len}, mx::bool_);
-      std::fill(pool.wptr.begin(), pool.wptr.end(), 0);
-      mx::eval(pool.vm);
-      return;
-    }
-
-    std::vector<uint8_t> new_vm(pool.max_slots * pool.max_len, 0);
-    std::vector<mx::array> new_k, new_v;
-    new_k.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-    new_v.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-      new_k.push_back(mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, pool.max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
-      new_v.push_back(mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, pool.max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
-    }
-
-    for (int s = 0; s < pool.max_slots; ++s) {
-      int nv = static_cast<int>(vcols[s].size());
-      pool.wptr[s] = nv;
-      if (nv == 0) continue;
-      for (int c = 0; c < nv; ++c) new_vm[s * pool.max_len + c] = 1;
-      mx::array c_idx = mx::array(vcols[s].data(), {nv}, mx::int32);
+  // On-demand per-slot page growth (multiples of PAGE_SIZE=512, up to 131,072 tokens).
+  // Growing one long slot NEVER allocates memory for any other slot!
+  void slot_ensure_cap(int s, int needed) {
+    if (needed <= pool.cap[s]) return;
+    int target = std::max(needed, pool.cap[s] == 0 ? PoolState::PAGE_SIZE : pool.cap[s] * 2);
+    target = ((target + PoolState::PAGE_SIZE - 1) / PoolState::PAGE_SIZE) * PoolState::PAGE_SIZE;
+    target = std::min(target, PoolState::MAX_CTX);
+    if (target <= pool.cap[s]) return;
+    int extra = target - pool.cap[s];
+    if (pool.cap[s] == 0) {
+      pool.sk[s].clear();
+      pool.sv[s].clear();
+      pool.sk[s].reserve(mrl::MiniCPM5Engine::N_LAYERS);
+      pool.sv[s].reserve(mrl::MiniCPM5Engine::N_LAYERS);
       for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-        mx::array ks = mx::take(mx::slice(pool.k[i], {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, pool.max_len, mrl::MiniCPM5Engine::HEAD_DIM}), c_idx, 2);
-        mx::array vs = mx::take(mx::slice(pool.v[i], {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, pool.max_len, mrl::MiniCPM5Engine::HEAD_DIM}), c_idx, 2);
-        new_k[i] = mx::slice_update(new_k[i], ks, {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, nv, mrl::MiniCPM5Engine::HEAD_DIM});
-        new_v[i] = mx::slice_update(new_v[i], vs, {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, nv, mrl::MiniCPM5Engine::HEAD_DIM});
+        pool.sk[s].push_back(mx::zeros({1, mrl::MiniCPM5Engine::N_KV, target, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+        pool.sv[s].push_back(mx::zeros({1, mrl::MiniCPM5Engine::N_KV, target, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+      }
+    } else {
+      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        pool.sk[s][i] = mx::concatenate({pool.sk[s][i], mx::zeros({1, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+        pool.sv[s][i] = mx::concatenate({pool.sv[s][i], mx::zeros({1, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
       }
     }
-    pool.k = std::move(new_k);
-    pool.v = std::move(new_v);
-    pool.vm = mx::astype(mx::reshape(mx::array(new_vm.data(), {pool.max_slots, pool.max_len}, mx::uint8), {pool.max_slots, 1, 1, pool.max_len}), mx::bool_);
-    mx::eval(pool.vm);
-    mx::eval(pool.k);
-    mx::eval(pool.v);
-    pool.pf_compacts++;
-    pool.pf_compact_s += mrl::elapsed_s(tc0);
-  }
-
-  int compact_cooldown_ = 0;
-
-  void pool_ensure_cap(int needed) {
-    if (needed <= pool.max_len) return;
-    // Only compact left when we have meaningful slack (>= 256 cols) to reclaim — avoids thrashing!
-    if (pool.max_len >= 1280 && compact_cooldown_ == 0) {
-      int old_max = 0;
-      for (int s = 0; s < pool.max_slots; ++s) old_max = std::max(old_max, pool.wptr[s]);
-      compact_pool_left();
-      int new_max = 0;
-      for (int s = 0; s < pool.max_slots; ++s) new_max = std::max(new_max, pool.wptr[s]);
-      if (new_max + 256 <= pool.max_len) return;
-      if (old_max - new_max < 256) compact_cooldown_ = 16;  // grow instead of thrashing!
-    } else if (compact_cooldown_ > 0) {
-      compact_cooldown_--;
-    }
-    int extra = (needed + 512) - pool.max_len;
-    pool.vm = mx::concatenate({pool.vm, mx::zeros({pool.max_slots, 1, 1, extra}, mx::bool_)}, 3);
-    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-      pool.k[i] = mx::concatenate({pool.k[i], mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
-      pool.v[i] = mx::concatenate({pool.v[i], mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
-    }
-    pool.max_len += extra;
-    mx::eval(pool.vm);
-    mx::eval(pool.k);
-    mx::eval(pool.v);
+    pool.cap[s] = target;
+    mx::eval(pool.sk[s]);
+    mx::eval(pool.sv[s]);
   }
 
   void pool_free(const std::vector<int>& slots) {
     if (!pool.active || slots.empty()) return;
-    mx::array zrow = mx::zeros({1, 1, 1, pool.max_len}, mx::bool_);
     for (int s : slots) {
       if (s < 0 || s >= pool.max_slots) continue;
+      pool.sk[s].clear();
+      pool.sv[s].clear();
+      pool.cap[s] = 0;
       pool.wptr[s] = 0;
       pool.rope[s] = 0;
       pool.cur_tok[s] = PAD_ID;
@@ -713,13 +650,10 @@ struct RLWorker {
       pool.decoding[s] = false;
       pool.outs[s].clear();
       pool.out_logps[s].clear();
-      pool.vm = mx::slice_update(pool.vm, zrow, {s, 0, 0, 0}, {s + 1, 1, 1, pool.max_len});
     }
-    mx::eval(pool.vm);
   }
 
   // Prefill a mixed batch of brand-new Turn-1 slots (wptr==0) and continuing Turn t+1 slots (wptr>0)!
-  // Returns prefill_ms and emits SLOT_DONE immediately for any slot whose first token already ends the turn.
   double pool_prefill(
       const std::vector<int>& slots, const std::vector<float>& temps,
       const std::vector<int>& max_news, const std::vector<std::vector<int>>& deltas) {
@@ -769,26 +703,20 @@ struct RLWorker {
     auto run_group = [&](const std::vector<int>& gidx, bool is_new) {
       int ng = static_cast<int>(gidx.size());
       if (ng == 0) return;
-      int hist = 0, max_d = 0;
+      int max_d = 0;
       std::vector<int> gslots(ng);
       for (int k = 0; k < ng; ++k) {
         int j = gidx[k];
         int s = slots[j];
         gslots[k] = s;
-        if (!is_new) hist = std::max(hist, pool.wptr[s]);
         max_d = std::max(max_d, static_cast<int>(deltas[j].size()));
+        slot_ensure_cap(s, (is_new ? 0 : pool.wptr[s]) + static_cast<int>(deltas[j].size()) + 64);
       }
       if (max_d == 0) return;
-      pool_ensure_cap(hist + max_d + 64);
-      if (!is_new) {
-        hist = 0;
-        for (int k = 0; k < ng; ++k) hist = std::max(hist, pool.wptr[gslots[k]]);
-      }
 
       bool did_tree = false;
       mx::array logits0{0};
-      // Fast SYS_PROMPT Prefix-KV Reuse for brand-new Turn-1 slots (skips ~90-tok SYS_PROMPT on ALL 240 rollouts!)
-      bool did_prefix_reuse = false;
+      // Fast SYS_PROMPT Prefix-KV Reuse for brand-new Turn-1 slots (skips 212-tok <tools> header on ALL rollouts!)
       if (is_new && warm_prefix.len >= 32) {
         int plen = warm_prefix.len;
         bool all_match = true;
@@ -801,28 +729,10 @@ struct RLWorker {
           }
         }
         if (all_match) {
-          did_prefix_reuse = true;
           if (warm_prefix.lora_ver != lora_ver_counter) prefix_warm(warm_prefix.ids);
           int max_suf = 0;
           for (int k = 0; k < ng; ++k) max_suf = std::max(max_suf, static_cast<int>(deltas[gidx[k]].size()) - plen);
-          pool_ensure_cap(plen + max_suf + 64);
 
-          // Broadcast warm_prefix KV into [0 .. plen) for gslots via O(1) mx::where
-          std::vector<uint8_t> um(pool.max_slots, 0);
-          for (int k = 0; k < ng; ++k) um[gslots[k]] = 1;
-          mx::array um_a = mx::reshape(mx::astype(mx::array(um.data(), {pool.max_slots}, mx::uint8), mx::bool_), {pool.max_slots, 1, 1, 1});
-          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-            mx::array kp_b = mx::broadcast_to(warm_prefix.k_pref[i], {pool.max_slots, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
-            mx::array vp_b = mx::broadcast_to(warm_prefix.v_pref[i], {pool.max_slots, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
-            mx::array ok_p = mx::slice(pool.k[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
-            mx::array ov_p = mx::slice(pool.v[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
-            pool.k[i] = mx::slice_update(pool.k[i], mx::where(um_a, kp_b, ok_p), {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
-            pool.v[i] = mx::slice_update(pool.v[i], mx::where(um_a, vp_b, ov_p), {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
-          }
-          mx::array ovm_p = mx::slice(pool.vm, {0, 0, 0, 0}, {pool.max_slots, 1, 1, plen});
-          pool.vm = mx::slice_update(pool.vm, mx::where(um_a, mx::ones({pool.max_slots, 1, 1, plen}, mx::bool_), ovm_p), {0, 0, 0, 0}, {pool.max_slots, 1, 1, plen});
-
-          // Deduplicate task suffixes (K=4 Tree-Prefix Fork on the suffix!)
           std::vector<int> u_first, g_of(ng, 0);
           for (int k = 0; k < ng; ++k) {
             int j = gidx[k];
@@ -834,11 +744,12 @@ struct RLWorker {
             g_of[k] = found;
           }
           int U = static_cast<int>(u_first.size());
-          std::vector<int> u_flat(U * max_suf, PAD_ID), u_pad(U, 0), u_rope(U, 0);
+          std::vector<int> u_flat(U * max_suf, PAD_ID), u_pad(U, 0), u_rope(U, 0), u_slen(U, 0);
           for (int u = 0; u < U; ++u) {
             const auto& d = deltas[gidx[u_first[u]]];
             int slen = static_cast<int>(d.size()) - plen;
             int pad = max_suf - slen;
+            u_slen[u] = slen;
             u_pad[u] = pad;
             u_rope[u] = plen - pad;
             std::copy(d.begin() + plen, d.end(), u_flat.begin() + u * max_suf + pad);
@@ -848,7 +759,6 @@ struct RLWorker {
           mx::array u_rope_off = mx::array(u_rope.data(), {U}, mx::int32);
           mx::array q_i = mx::reshape(mx::arange(0, max_suf, mx::int32), {1, 1, max_suf, 1});
           mx::array k_i = mx::reshape(mx::arange(0, max_suf, mx::int32), {1, 1, 1, max_suf});
-          mx::array u_dvalid = mx::greater_equal(k_i, u_pad_arr);
           mx::array u_dok = mx::logical_or(
               mx::logical_and(mx::less_equal(k_i, q_i), mx::greater_equal(k_i, u_pad_arr)),
               mx::logical_and(mx::less(q_i, u_pad_arr), mx::equal(k_i, q_i)));
@@ -882,123 +792,26 @@ struct RLWorker {
           mx::array g_arr = mx::array(g_of.data(), {ng}, mx::int32);
           logits0 = mx::take(u_lg, g_arr, 0);
 
-          std::vector<int> rmap(pool.max_slots, 0);
-          for (int k = 0; k < ng; ++k) rmap[gslots[k]] = g_of[k];
-          mx::array rmap_a = mx::array(rmap.data(), {pool.max_slots}, mx::int32);
-          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-            mx::array ok_s = mx::slice(pool.k[i], {0, 0, plen, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, plen + max_suf, mrl::MiniCPM5Engine::HEAD_DIM});
-            mx::array ov_s = mx::slice(pool.v[i], {0, 0, plen, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, plen + max_suf, mrl::MiniCPM5Engine::HEAD_DIM});
-            pool.k[i] = mx::slice_update(pool.k[i], mx::where(um_a, mx::take(uk_list[i], rmap_a, 0), ok_s), {0, 0, plen, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, plen + max_suf, mrl::MiniCPM5Engine::HEAD_DIM});
-            pool.v[i] = mx::slice_update(pool.v[i], mx::where(um_a, mx::take(uv_list[i], rmap_a, 0), ov_s), {0, 0, plen, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, plen + max_suf, mrl::MiniCPM5Engine::HEAD_DIM});
-          }
-          mx::array ovm_s = mx::slice(pool.vm, {0, 0, 0, plen}, {pool.max_slots, 1, 1, plen + max_suf});
-          pool.vm = mx::slice_update(pool.vm, mx::where(um_a, mx::take(u_dvalid, rmap_a, 0), ovm_s), {0, 0, 0, plen}, {pool.max_slots, 1, 1, plen + max_suf});
+          // Write contiguous (ZERO-padding!) prefix + unpadded suffix directly into each slot's paged KV!
           for (int k = 0; k < ng; ++k) {
-            int s = gslots[k];
-            pool.wptr[s] = plen + max_suf;
-            pool.rope[s] = static_cast<int>(deltas[gidx[k]].size());
+            int s = gslots[k], u = g_of[k], pad = u_pad[u], slen = u_slen[u];
+            for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+              pool.sk[s][i] = mx::slice_update(pool.sk[s][i], warm_prefix.k_pref[i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+              pool.sv[s][i] = mx::slice_update(pool.sv[s][i], warm_prefix.v_pref[i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+              mx::array ks = mx::slice(uk_list[i], {u, 0, pad, 0}, {u + 1, mrl::MiniCPM5Engine::N_KV, max_suf, mrl::MiniCPM5Engine::HEAD_DIM});
+              mx::array vs = mx::slice(uv_list[i], {u, 0, pad, 0}, {u + 1, mrl::MiniCPM5Engine::N_KV, max_suf, mrl::MiniCPM5Engine::HEAD_DIM});
+              pool.sk[s][i] = mx::slice_update(pool.sk[s][i], ks, {0, 0, plen, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen + slen, mrl::MiniCPM5Engine::HEAD_DIM});
+              pool.sv[s][i] = mx::slice_update(pool.sv[s][i], vs, {0, 0, plen, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen + slen, mrl::MiniCPM5Engine::HEAD_DIM});
+            }
+            pool.wptr[s] = plen + slen;
+            pool.rope[s] = plen + slen;
           }
           did_tree = true;
-        }
-      }
-
-      // Fast Tree-Prefix Fork for brand-new Turn-1 batches with shared prompts (e.g. K=4)!
-      if (!did_prefix_reuse && is_new && ng >= 4) {
-        std::vector<int> u_first, g_of(ng, 0);
-        for (int k = 0; k < ng; ++k) {
-          int j = gidx[k];
-          int found = -1;
-          for (int u = 0; u < static_cast<int>(u_first.size()); ++u) {
-            if (deltas[j] == deltas[gidx[u_first[u]]]) { found = u; break; }
-          }
-          if (found < 0) { found = static_cast<int>(u_first.size()); u_first.push_back(k); }
-          g_of[k] = found;
-        }
-        int U = static_cast<int>(u_first.size());
-        if (U <= ng / 2) {
-          did_tree = true;
-          std::vector<int> u_flat(U * max_d, PAD_ID), u_pad(U, 0), u_rope(U, 0);
-          for (int u = 0; u < U; ++u) {
-            const auto& d = deltas[gidx[u_first[u]]];
-            int pad = max_d - static_cast<int>(d.size());
-            u_pad[u] = pad;
-            u_rope[u] = -pad;
-            std::copy(d.begin(), d.end(), u_flat.begin() + u * max_d + pad);
-          }
-          mx::array u_inp = mx::array(u_flat.data(), {U, max_d}, mx::int32);
-          mx::array u_pad_arr = mx::reshape(mx::array(u_pad.data(), {U}, mx::int32), {U, 1, 1, 1});
-          mx::array u_rope_off = mx::array(u_rope.data(), {U}, mx::int32);
-          mx::array q_i = mx::reshape(mx::arange(0, max_d, mx::int32), {1, 1, max_d, 1});
-          mx::array k_i = mx::reshape(mx::arange(0, max_d, mx::int32), {1, 1, 1, max_d});
-          mx::array u_dvalid = mx::greater_equal(k_i, u_pad_arr);
-          mx::array u_dok = mx::logical_or(
-              mx::logical_and(mx::less_equal(k_i, q_i), mx::greater_equal(k_i, u_pad_arr)),
-              mx::logical_and(mx::less(q_i, u_pad_arr), mx::equal(k_i, q_i)));
-
-          mx::array xu = mx::take(eng.embed_w, u_inp, 0);
-          std::vector<mx::array> uk_list, uv_list;
-          uk_list.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-          uv_list.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-          for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-            const auto& L = eng.layers[i];
-            mx::array h = mx::fast::rms_norm(xu, L.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
-            mx::array qkv = L.w_qkv.forward(h);
-            mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {U, max_d, mrl::MiniCPM5Engine::Q_DIM}), {U, max_d, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-            mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {U, max_d, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {U, max_d, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-            mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {U, max_d, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {U, max_d, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-            q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, u_rope_off);
-            k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, u_rope_off);
-            uk_list.push_back(k);
-            uv_list.push_back(v);
-            mx::array o = eng.sdpa_compat(q, k, v, eng.ATTN_SCALE, "", true, u_dok);
-            o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {U, max_d, mrl::MiniCPM5Engine::Q_DIM});
-            xu = mx::add(xu, L.w_o.forward(o));
-            mx::array h2 = mx::fast::rms_norm(xu, L.post_norm, mrl::MiniCPM5Engine::RMS_EPS);
-            xu = mx::add(xu, L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h2))));
-          }
-          mx::array hl = mx::fast::rms_norm(mx::slice(xu, {0, max_d - 1, 0}, {U, max_d, mrl::MiniCPM5Engine::D_MODEL}), eng.final_norm, mrl::MiniCPM5Engine::RMS_EPS);
-          mx::array u_lg = mx::squeeze(eng.lm_head.forward(hl), 1);
-          mx::array g_arr = mx::array(g_of.data(), {ng}, mx::int32);
-          logits0 = mx::take(u_lg, g_arr, 0);
-
-          // Vectorized O(1)-depth scatter of forked KV into pool rows (replaces ng*84 sequential slice_updates!)
-          bool full_contig = (ng == pool.max_slots);
-          if (full_contig) {
-            for (int k = 0; k < ng; ++k) if (gslots[k] != k) { full_contig = false; break; }
-          }
-          if (full_contig) {
-            for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-              pool.k[i] = mx::slice_update(pool.k[i], mx::take(uk_list[i], g_arr, 0), {0, 0, 0, 0}, {ng, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM});
-              pool.v[i] = mx::slice_update(pool.v[i], mx::take(uv_list[i], g_arr, 0), {0, 0, 0, 0}, {ng, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM});
-            }
-            pool.vm = mx::slice_update(pool.vm, mx::take(u_dvalid, g_arr, 0), {0, 0, 0, 0}, {ng, 1, 1, max_d});
-          } else {
-            std::vector<int> rmap(pool.max_slots, 0);
-            std::vector<uint8_t> um(pool.max_slots, 0);
-            for (int k = 0; k < ng; ++k) { rmap[gslots[k]] = g_of[k]; um[gslots[k]] = 1; }
-            mx::array rmap_a = mx::array(rmap.data(), {pool.max_slots}, mx::int32);
-            mx::array um_a = mx::reshape(mx::astype(mx::array(um.data(), {pool.max_slots}, mx::uint8), mx::bool_), {pool.max_slots, 1, 1, 1});
-            for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-              mx::array ok_sl = mx::slice(pool.k[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM});
-              mx::array ov_sl = mx::slice(pool.v[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM});
-              pool.k[i] = mx::slice_update(pool.k[i], mx::where(um_a, mx::take(uk_list[i], rmap_a, 0), ok_sl), {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM});
-              pool.v[i] = mx::slice_update(pool.v[i], mx::where(um_a, mx::take(uv_list[i], rmap_a, 0), ov_sl), {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, max_d, mrl::MiniCPM5Engine::HEAD_DIM});
-            }
-            mx::array ovm = mx::slice(pool.vm, {0, 0, 0, 0}, {pool.max_slots, 1, 1, max_d});
-            pool.vm = mx::slice_update(pool.vm, mx::where(um_a, mx::take(u_dvalid, rmap_a, 0), ovm), {0, 0, 0, 0}, {pool.max_slots, 1, 1, max_d});
-          }
-          for (int k = 0; k < ng; ++k) {
-            int s = gslots[k];
-            pool.wptr[s] = max_d;
-            pool.rope[s] = static_cast<int>(deltas[gidx[k]].size());
-          }
         }
       }
 
       if (!did_tree) {
-        // Varlen Zero-Padding Packed Prefill: packs all ng slots' real tokens into [1, total_toks] so
-        // ALL 42-layer BF16 GEMMs (w_qkv, w_o, w_gate_up, w_down) run with 0.00% padding waste, AND each
-        // slot only attends to its OWN pool.wptr[s] history (no max_hist blowup, no 2-bucket double reads)!
+        // Varlen Zero-Padding Packed Prefill: packs all ng slots' real tokens into [1, total_toks] with 0.00% padding!
         std::vector<int> flat_ids, offs(ng), lens(ng), ws_v(ng), last_pos(ng);
         int total_toks = 0;
         for (int k = 0; k < ng; ++k) {
@@ -1012,7 +825,6 @@ struct RLWorker {
         }
         if (!is_new) {
           pool.pf_cont_groups++;
-          pool.pf_cont_pad_toks += total_toks;
           pool.pf_cont_real_toks += total_toks;
           int avg_w = 0;
           for (int k = 0; k < ng; ++k) avg_w += ws_v[k];
@@ -1021,13 +833,12 @@ struct RLWorker {
         std::vector<mx::array> slot_masks;
         slot_masks.reserve(ng);
         for (int k = 0; k < ng; ++k) {
-          int lk = lens[k], ws = ws_v[k], s = gslots[k];
+          int lk = lens[k], ws = ws_v[k];
           mx::array qi = mx::reshape(mx::arange(0, lk, mx::int32), {1, 1, lk, 1});
           mx::array ki = mx::reshape(mx::arange(0, lk, mx::int32), {1, 1, 1, lk});
           mx::array causal = mx::less_equal(ki, qi);
           if (ws > 0) {
-            mx::array hv = mx::slice(pool.vm, {s, 0, 0, 0}, {s + 1, 1, 1, ws});
-            slot_masks.push_back(mx::concatenate({mx::broadcast_to(hv, {1, 1, lk, ws}), causal}, 3));
+            slot_masks.push_back(mx::concatenate({mx::ones({1, 1, lk, ws}, mx::bool_), causal}, 3));
           } else {
             slot_masks.push_back(causal);
           }
@@ -1057,8 +868,8 @@ struct RLWorker {
             sv_l[k].push_back(vk);
             mx::array k_att = kk, v_att = vk;
             if (ws > 0) {
-              mx::array kh = mx::slice(pool.k[i], {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, ws, mrl::MiniCPM5Engine::HEAD_DIM});
-              mx::array vh = mx::slice(pool.v[i], {s, 0, 0, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, ws, mrl::MiniCPM5Engine::HEAD_DIM});
+              mx::array kh = mx::slice(pool.sk[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, ws, mrl::MiniCPM5Engine::HEAD_DIM});
+              mx::array vh = mx::slice(pool.sv[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, ws, mrl::MiniCPM5Engine::HEAD_DIM});
               k_att = mx::concatenate({kh, kk}, 2);
               v_att = mx::concatenate({vh, vk}, 2);
             }
@@ -1076,14 +887,12 @@ struct RLWorker {
         mx::array hl = mx::take(mx::squeeze(hb, 0), mx::array(last_pos.data(), {ng}, mx::int32), 0);
         logits0 = eng.lm_head.forward(hl);
 
-        // Zero-alias per-slot in-place KV scatter at each slot's OWN ws (creates ZERO gaps in pool.k/v!)
         for (int k = 0; k < ng; ++k) {
           int s = gslots[k], ws = ws_v[k], lk = lens[k];
           for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-            pool.k[i] = mx::slice_update(pool.k[i], sk_l[k][i], {s, 0, ws, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, ws + lk, mrl::MiniCPM5Engine::HEAD_DIM});
-            pool.v[i] = mx::slice_update(pool.v[i], sv_l[k][i], {s, 0, ws, 0}, {s + 1, mrl::MiniCPM5Engine::N_KV, ws + lk, mrl::MiniCPM5Engine::HEAD_DIM});
+            pool.sk[s][i] = mx::slice_update(pool.sk[s][i], sk_l[k][i], {0, 0, ws, 0}, {1, mrl::MiniCPM5Engine::N_KV, ws + lk, mrl::MiniCPM5Engine::HEAD_DIM});
+            pool.sv[s][i] = mx::slice_update(pool.sv[s][i], sv_l[k][i], {0, 0, ws, 0}, {1, mrl::MiniCPM5Engine::N_KV, ws + lk, mrl::MiniCPM5Engine::HEAD_DIM});
           }
-          pool.vm = mx::slice_update(pool.vm, mx::ones({1, 1, 1, lk}, mx::bool_), {s, 0, 0, ws}, {s + 1, 1, 1, ws + lk});
           pool.wptr[s] = ws + lk;
           pool.rope[s] += lk;
         }
@@ -1111,239 +920,63 @@ struct RLWorker {
     run_group(new_idx, true);
     pool.pf_new_s += mrl::elapsed_s(tn0);
     auto tc_start = mrl::Clock::now();
-    // Varlen Zero-Padding Packed Prefill handles ALL cont_idx slots in ONE single 42-layer pass with 0% padding!
     run_group(cont_idx, false);
     pool.pf_cont_s += mrl::elapsed_s(tc_start);
     auto te0 = mrl::Clock::now();
-    // Single fused eval of pool KV once per POOL_PREFILL (eliminates 2-3x redundant 2.2GB KV barriers!)
-    mx::eval(pool.vm);
-    mx::eval(pool.k);
-    mx::eval(pool.v);
+    std::vector<mx::array> to_ev;
+    to_ev.reserve(slots.size() * mrl::MiniCPM5Engine::N_LAYERS * 2);
+    for (int s : slots) {
+      if (!pool.sk[s].empty()) {
+        to_ev.insert(to_ev.end(), pool.sk[s].begin(), pool.sk[s].end());
+        to_ev.insert(to_ev.end(), pool.sv[s].begin(), pool.sv[s].end());
+      }
+    }
+    if (!to_ev.empty()) mx::eval(to_ev);
     pool.pf_eval_s += mrl::elapsed_s(te0);
     return mrl::elapsed_s(t0) * 1000.0;
   }
 
-  // Run up to n_steps continuous-batching decode steps on ALL active pool slots!
-  // Streams SLOT_DONE immediately on EOS/STOP_FENCE so Sandbox runs on CPU while GPU keeps decoding!
+  // Run up to n_steps continuous-batching decode steps on ALL active paged slots!
+  // Linear projections run 100% batched across all active slots; SDPA runs mask-free on each slot's exact paged KV!
   std::pair<double, int> pool_decode_tick(int n_steps) {
     auto t0 = mrl::Clock::now();
     std::vector<int> act;
     act.reserve(pool.max_slots);
-    int col_base = 0;
     for (int s = 0; s < pool.max_slots; ++s) {
-      if (pool.decoding[s]) {
-        act.push_back(s);
-        col_base = std::max(col_base, pool.wptr[s]);
-      }
-    }
-    const int n_act = static_cast<int>(act.size());
-    if (n_act == 0) return {0.0, 0};
-
-    pool_ensure_cap(col_base + n_steps + 16);
-    // Recompute col_base in case compact_pool_left() shifted valid columns back to 0!
-    col_base = 0;
-    for (int s : act) col_base = std::max(col_base, pool.wptr[s]);
-    if (col_base + n_steps + 4 > pool.max_len) {
-      int extra = (col_base + n_steps + 256) - pool.max_len;
-      pool.vm = mx::concatenate({pool.vm, mx::zeros({pool.max_slots, 1, 1, extra}, mx::bool_)}, 3);
-      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-        pool.k[i] = mx::concatenate({pool.k[i], mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
-        pool.v[i] = mx::concatenate({pool.v[i], mx::zeros({pool.max_slots, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
-      }
-      pool.max_len += extra;
-      mx::eval(pool.vm);
-      mx::eval(pool.k);
-      mx::eval(pool.v);
-    }
-    // Zero-Copy Full-Pool Fast Path: when > 50% of slots are decoding (e.g. 17..32 on Jarvis = same 2x16-row
-    // Metal Q4 tile cost as 32!), run all max_slots in-place with ZERO gather/scatter KV copies!
-    std::vector<bool> was_active(pool.max_slots, false);
-    for (int s : act) was_active[s] = true;
-    const bool full_pool = (n_act > pool.max_slots / 2);
-    if (full_pool && n_act < pool.max_slots) {
-      act.resize(pool.max_slots);
-      for (int s = 0; s < pool.max_slots; ++s) act[s] = s;
+      if (pool.decoding[s]) act.push_back(s);
     }
     const int run_B = static_cast<int>(act.size());
-    mx::array act_idx = mx::array(act.data(), {run_B}, mx::int32);
+    if (run_B == 0) return {0.0, 0};
 
-    std::vector<mx::array> wk, wv;
-    wk.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-    wv.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-    int cap_end = col_base + n_steps + 4;
-    if (full_pool) {
-      // std::move keeps refcount==1 -> MLX donates pool.k/v buffers IN-PLACE with ZERO 1.37GB copy!
-      wk = std::move(pool.k);
-      wv = std::move(pool.v);
-    } else {
-      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-        wk.push_back(mx::take(mx::slice(pool.k[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, cap_end, mrl::MiniCPM5Engine::HEAD_DIM}), act_idx, 0));
-        wv.push_back(mx::take(mx::slice(pool.v[i], {0, 0, 0, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, cap_end, mrl::MiniCPM5Engine::HEAD_DIM}), act_idx, 0));
-      }
-    }
-    mx::array wvm = full_pool
-        ? mx::slice(pool.vm, {0, 0, 0, 0}, {pool.max_slots, 1, 1, cap_end})
-        : mx::take(mx::slice(pool.vm, {0, 0, 0, 0}, {pool.max_slots, 1, 1, cap_end}), act_idx, 0);
-    // Pre-mark [col_base .. col_base + n_steps) valid during tick; exact per-slot dec_valid committed at tick end!
-    wvm = mx::slice_update(wvm, mx::ones({run_B, 1, 1, n_steps}, mx::bool_), {0, 0, 0, col_base}, {run_B, 1, 1, col_base + n_steps});
+    for (int s : act) slot_ensure_cap(s, pool.wptr[s] + n_steps + 8);
 
     std::vector<int> ctok_v(run_B, PAD_ID);
     std::vector<float> inv_t(run_B, 0.0f);
     std::vector<bool> done_local(run_B, false);
     for (int b = 0; b < run_B; ++b) {
       int s = act[b];
-      if (!was_active[s]) {
-        done_local[b] = true;
-      } else {
-        ctok_v[b] = pool.cur_tok[s];
-        inv_t[b] = (pool.temp[s] <= 1e-5f) ? 0.0f : (1.0f / pool.temp[s]);
-      }
+      ctok_v[b] = pool.cur_tok[s];
+      inv_t[b] = (pool.temp[s] <= 1e-5f) ? 0.0f : (1.0f / pool.temp[s]);
     }
     bool all_greedy = std::all_of(inv_t.begin(), inv_t.end(), [](float t) { return t == 0.0f; });
     mx::array cur_tok = mx::array(ctok_v.data(), {run_B}, mx::int32);
     mx::array inv_arr = mx::array(inv_t.data(), {run_B}, mx::float32);
 
-    std::vector<uint8_t> dec_valid(run_B * n_steps, 0);
     const int sync_chunk = std::min(16, n_steps);
     std::vector<mx::array> pending;
     pending.reserve(sync_chunk);
     std::vector<mx::array> pending_lp;
     pending_lp.reserve(sync_chunk);
-    std::vector<int> pending_step;
-    pending_step.reserve(sync_chunk);
-
-    int steps_run = 0;
     int rope_off_step = 0;
-    constexpr int SPEC_K = 4;
-    mx::array spec_q_i = mx::reshape(mx::arange(0, SPEC_K, mx::int32), {1, 1, SPEC_K, 1});
-    mx::array spec_k_i = mx::reshape(mx::arange(0, SPEC_K, mx::int32), {1, 1, 1, SPEC_K});
-    mx::array spec_causal = mx::less_equal(spec_k_i, spec_q_i);
 
-    for (int st = 0; st < n_steps; ) {
+    for (int st = 0; st < n_steps; ++st) {
       if (std::all_of(done_local.begin(), done_local.end(), [](bool d) { return d; })) break;
-
-      // Majority-Hit K=4 N-Gram Speculative Decoding inside continuous SlotPool when run_B <= 8!
-      bool use_spec = false;
-      std::vector<int> block_ids, sp_rope;
-      if (run_B <= 8 && pending.empty() && (st + SPEC_K) <= n_steps) {
-        block_ids.assign(run_B * SPEC_K, PAD_ID);
-        sp_rope.assign(run_B, 0);
-        int hit_cnt = 0;
-        for (int b = 0; b < run_B; ++b) {
-          int s = act[b];
-          int ct = pool.cur_tok[s];
-          auto [hit, d3] = draft_3(pool.outs[s], ct);
-          if (hit) hit_cnt++;
-          block_ids[b * SPEC_K + 0] = ct;
-          block_ids[b * SPEC_K + 1] = d3[0];
-          block_ids[b * SPEC_K + 2] = d3[1];
-          block_ids[b * SPEC_K + 3] = d3[2];
-          sp_rope[b] = pool.rope[s];
-        }
-        if (hit_cnt * 2 >= run_B) use_spec = true;
-      }
-
-      if (use_spec) {
-        int pos = col_base + st;
-        int next_pos = pos + SPEC_K;
-        steps_run = st + SPEC_K;
-        mx::array inp_blk = mx::array(block_ids.data(), {run_B, SPEC_K}, mx::int32);
-        mx::array spec_rope_off = mx::array(sp_rope.data(), {run_B}, mx::int32);
-        mx::array hist_vm = mx::broadcast_to(mx::slice(wvm, {0, 0, 0, 0}, {run_B, 1, 1, pos}), {run_B, 1, SPEC_K, pos});
-        mx::array blk_vm = mx::broadcast_to(spec_causal, {run_B, 1, SPEC_K, SPEC_K});
-        std::optional<mx::array> sp_mask = mx::concatenate({hist_vm, blk_vm}, 3);
-        mx::array xd = mx::take(eng.embed_w, inp_blk, 0);
-        mx::array hd = mx::fast::rms_norm(xd, eng.layers[0].in_norm, mrl::MiniCPM5Engine::RMS_EPS);
-        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-          const auto& L = eng.layers[i];
-          mx::array qkv = L.w_qkv.forward(hd);
-          mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {run_B, SPEC_K, mrl::MiniCPM5Engine::Q_DIM}), {run_B, SPEC_K, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-          mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {run_B, SPEC_K, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {run_B, SPEC_K, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-          mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {run_B, SPEC_K, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {run_B, SPEC_K, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-          q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, spec_rope_off);
-          k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, spec_rope_off);
-          wk[i] = mx::slice_update(wk[i], k, {0, 0, pos, 0}, {run_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
-          wv[i] = mx::slice_update(wv[i], v, {0, 0, pos, 0}, {run_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
-          mx::array o = eng.sdpa_compat(
-              q,
-              mx::slice(wk[i], {0, 0, 0, 0}, {run_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
-              mx::slice(wv[i], {0, 0, 0, 0}, {run_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM}),
-              eng.ATTN_SCALE, "", true, sp_mask);
-          mx::array attn_out = L.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {run_B, SPEC_K, mrl::MiniCPM5Engine::Q_DIM}));
-          auto [x1, h_mlp] = eng.fused_res_rmsnorm(xd, attn_out, L.post_norm);
-          xd = x1;
-          mx::array mlp_out = L.w_down.forward(eng.fused_swiglu(L.w_gate_up.forward(h_mlp)));
-          const mx::array& nw = (i + 1 < mrl::MiniCPM5Engine::N_LAYERS) ? eng.layers[i + 1].in_norm : eng.final_norm;
-          auto [x2, h_next] = eng.fused_res_rmsnorm(xd, mlp_out, nw);
-          xd = x2;
-          hd = h_next;
-        }
-        mx::array lg_blk = eng.lm_head.forward(hd);
-        mx::array pred_blk = all_greedy
-            ? mx::astype(mx::argmax(lg_blk, -1), mx::int32)
-            : mx::where(
-                mx::reshape(mx::greater(inv_arr, mx::array(0.0f)), {run_B, 1}),
-                mx::astype(mx::random::categorical(mx::multiply(mx::astype(lg_blk, mx::float32), mx::reshape(inv_arr, {run_B, 1, 1}))), mx::int32),
-                mx::astype(mx::argmax(lg_blk, -1), mx::int32));
-        mx::array lp_blk = gather_logp_3d(lg_blk, pred_blk, inv_arr);
-        mx::eval({pred_blk, lp_blk});
-        const int* pptr = pred_blk.data<int>();
-        const float* lptr = lp_blk.data<float>();
-        std::vector<uint8_t> bvu(run_B * SPEC_K, 0);
-        std::vector<int> next_tv(run_B, PAD_ID);
-        for (int b = 0; b < run_B; ++b) {
-          int s = act[b];
-          if (done_local[b]) { next_tv[b] = pool.cur_tok[s]; continue; }
-          for (int j = 0; j < SPEC_K; ++j) {
-            bvu[b * SPEC_K + j] = 1;
-            dec_valid[b * n_steps + st + j] = 1;
-            pool.fed[s]++;
-            pool.rope[s]++;
-            int pt = pptr[b * SPEC_K + j];
-            float plp = lptr[b * SPEC_K + j];
-            if (pt == EOS1 || pt == EOS2) {
-              done_local[b] = true;
-              pool.decoding[s] = false;
-              break;
-            }
-            pool.outs[s].push_back(pt);
-            pool.out_logps[s].push_back(plp);
-            pool.cur_tok[s] = pt;
-            bool no_fence = !stop_fence_ids.empty() && pool.fence[s] == 0 && pool.outs[s].size() >= 64;
-            if ((is_fence_tok(pt) && ++pool.fence[s] >= 2) || no_fence || is_repeat_loop(pool.outs[s]) || static_cast<int>(pool.outs[s].size()) >= pool.max_new[s]) {
-              done_local[b] = true;
-              pool.decoding[s] = false;
-              break;
-            }
-            if (j + 1 < SPEC_K && pt != block_ids[b * SPEC_K + j + 1]) break;
-          }
-          next_tv[b] = pool.cur_tok[s];
-          if (done_local[b]) {
-            index_ngrams(pool.outs[s]);
-            std::cout << "SLOT_DONE " << s << ' ' << pool.fed[s];
-            for (int tid : pool.outs[s]) std::cout << ' ' << tid;
-            std::cout << "\nSLOT_LOGP " << s << std::fixed << std::setprecision(4);
-            for (float lp : pool.out_logps[s]) std::cout << ' ' << lp;
-            std::cout << "\n" << std::flush;
-          }
-        }
-        mx::array bv_arr = mx::astype(mx::reshape(mx::array(bvu.data(), {run_B, SPEC_K}, mx::uint8), {run_B, 1, 1, SPEC_K}), mx::bool_);
-        wvm = mx::slice_update(wvm, bv_arr, {0, 0, 0, pos}, {run_B, 1, 1, next_pos});
-        cur_tok = mx::array(next_tv.data(), {run_B}, mx::int32);
-        st += SPEC_K;
-        continue;
-      }
-
-      int pos = col_base + st;
-      int next_pos = pos + 1;
-      steps_run = st + 1;
 
       std::vector<int> r_cur(run_B);
       for (int b = 0; b < run_B; ++b) r_cur[b] = pool.rope[act[b]] + rope_off_step;
       mx::array dec_rope_off = mx::array(r_cur.data(), {run_B}, mx::int32);
       mx::array xd = mx::reshape(mx::take(eng.embed_w, cur_tok, 0), {run_B, 1, mrl::MiniCPM5Engine::D_MODEL});
       mx::array hd = mx::fast::rms_norm(xd, eng.layers[0].in_norm, mrl::MiniCPM5Engine::RMS_EPS);
-      std::optional<mx::array> dec_mask = mx::slice(wvm, {0, 0, 0, 0}, {run_B, 1, 1, next_pos});
 
       for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
         const auto& L = eng.layers[i];
@@ -1357,11 +990,23 @@ struct RLWorker {
             {run_B * 20 * 64, 1, 1}, {256, 1, 1},
             {{"T", qkv.dtype()}}, std::nullopt, false, {});
         mx::array q = qkv_outs[0], k = qkv_outs[1], v = qkv_outs[2];
-        wk[i] = mx::slice_update(wk[i], k, {0, 0, pos, 0}, {run_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
-        wv[i] = mx::slice_update(wv[i], v, {0, 0, pos, 0}, {run_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
-        mx::array k_sl = mx::slice(wk[i], {0, 0, 0, 0}, {run_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
-        mx::array v_sl = mx::slice(wv[i], {0, 0, 0, 0}, {run_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
-        mx::array o = eng.sdpa_compat(q, k_sl, v_sl, eng.ATTN_SCALE, "", true, dec_mask);
+        std::vector<mx::array> o_parts;
+        o_parts.reserve(run_B);
+        for (int b = 0; b < run_B; ++b) {
+          int s = act[b];
+          int pos_s = pool.wptr[s] + rope_off_step;
+          int next_s = pos_s + 1;
+          mx::array qb = mx::slice(q, {b, 0, 0, 0}, {b + 1, mrl::MiniCPM5Engine::N_HEADS, 1, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array kb = mx::slice(k, {b, 0, 0, 0}, {b + 1, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array vb = mx::slice(v, {b, 0, 0, 0}, {b + 1, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM});
+          pool.sk[s][i] = mx::slice_update(pool.sk[s][i], kb, {0, 0, pos_s, 0}, {1, mrl::MiniCPM5Engine::N_KV, next_s, mrl::MiniCPM5Engine::HEAD_DIM});
+          pool.sv[s][i] = mx::slice_update(pool.sv[s][i], vb, {0, 0, pos_s, 0}, {1, mrl::MiniCPM5Engine::N_KV, next_s, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array k_sl = mx::slice(pool.sk[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, next_s, mrl::MiniCPM5Engine::HEAD_DIM});
+          mx::array v_sl = mx::slice(pool.sv[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, next_s, mrl::MiniCPM5Engine::HEAD_DIM});
+          // Mask-free Metal Flash-SDPA on slot s's exact contiguous paged KV [0 .. next_s)!
+          o_parts.push_back(eng.sdpa_compat(qb, k_sl, v_sl, eng.ATTN_SCALE, "", true, std::nullopt));
+        }
+        mx::array o = (run_B == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
         mx::array attn_out = L.w_o.forward(mx::reshape(o, {run_B, 1, mrl::MiniCPM5Engine::Q_DIM}));
         auto [x1, h_mlp] = eng.fused_res_rmsnorm(xd, attn_out, L.post_norm);
         xd = x1;
@@ -1381,7 +1026,6 @@ struct RLWorker {
       mx::array cur_lp = gather_logp_2d(lg, cur_tok, inv_arr);
       pending.push_back(cur_tok);
       pending_lp.push_back(cur_lp);
-      pending_step.push_back(st);
       rope_off_step++;
 
       if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < sync_chunk) {
@@ -1397,11 +1041,10 @@ struct RLWorker {
         for (size_t pi = 0; pi < pending.size(); ++pi) {
           const int* ptr = pending[pi].data<int>();
           const float* lptr = pending_lp[pi].data<float>();
-          int sc = pending_step[pi];
           for (int b = 0; b < run_B; ++b) {
             if (done_local[b]) continue;
             int s = act[b];
-            dec_valid[b * n_steps + sc] = 1;
+            pool.wptr[s]++;
             pool.fed[s]++;
             pool.rope[s]++;
             pool.cur_tok[s] = ptr[b];
@@ -1429,49 +1072,20 @@ struct RLWorker {
         }
         pending.clear();
         pending_lp.clear();
-        pending_step.clear();
         rope_off_step = 0;
       }
-      st++;
     }
 
-    // Commit [col_base .. col_base + steps_run) back into pool.k, pool.v, pool.vm
-    if (full_pool) {
-      pool.k = std::move(wk);
-      pool.v = std::move(wv);
-    }
-    if (steps_run > 0) {
-      int end_col = col_base + steps_run;
-      mx::array dv_all = mx::astype(
-          mx::reshape(mx::array(dec_valid.data(), {run_B, n_steps}, mx::uint8), {run_B, 1, 1, n_steps}),
-          mx::bool_);
-      mx::array dv_used = mx::slice(dv_all, {0, 0, 0, 0}, {run_B, 1, 1, steps_run});
-      if (full_pool) {
-        pool.vm = mx::slice_update(pool.vm, dv_used, {0, 0, 0, col_base}, {pool.max_slots, 1, 1, end_col});
-      } else {
-        std::vector<int> rmap(pool.max_slots, 0);
-        std::vector<uint8_t> um(pool.max_slots, 0);
-        for (int b = 0; b < run_B; ++b) { rmap[act[b]] = b; um[act[b]] = 1; }
-        mx::array rmap_a = mx::array(rmap.data(), {pool.max_slots}, mx::int32);
-        mx::array um_a = mx::reshape(mx::astype(mx::array(um.data(), {pool.max_slots}, mx::uint8), mx::bool_), {pool.max_slots, 1, 1, 1});
-        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-          mx::array new_k = mx::slice(wk[i], {0, 0, col_base, 0}, {run_B, mrl::MiniCPM5Engine::N_KV, end_col, mrl::MiniCPM5Engine::HEAD_DIM});
-          mx::array new_v = mx::slice(wv[i], {0, 0, col_base, 0}, {run_B, mrl::MiniCPM5Engine::N_KV, end_col, mrl::MiniCPM5Engine::HEAD_DIM});
-          mx::array old_k = mx::slice(pool.k[i], {0, 0, col_base, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, end_col, mrl::MiniCPM5Engine::HEAD_DIM});
-          mx::array old_v = mx::slice(pool.v[i], {0, 0, col_base, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, end_col, mrl::MiniCPM5Engine::HEAD_DIM});
-          pool.k[i] = mx::slice_update(pool.k[i], mx::where(um_a, mx::take(new_k, rmap_a, 0), old_k), {0, 0, col_base, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, end_col, mrl::MiniCPM5Engine::HEAD_DIM});
-          pool.v[i] = mx::slice_update(pool.v[i], mx::where(um_a, mx::take(new_v, rmap_a, 0), old_v), {0, 0, col_base, 0}, {pool.max_slots, mrl::MiniCPM5Engine::N_KV, end_col, mrl::MiniCPM5Engine::HEAD_DIM});
-        }
-        mx::array old_vm = mx::slice(pool.vm, {0, 0, 0, col_base}, {pool.max_slots, 1, 1, end_col});
-        pool.vm = mx::slice_update(pool.vm, mx::where(um_a, mx::take(dv_used, rmap_a, 0), old_vm), {0, 0, 0, col_base}, {pool.max_slots, 1, 1, end_col});
+    // Materialize active slots' updated paged KV once at tick end
+    std::vector<mx::array> to_ev;
+    to_ev.reserve(act.size() * mrl::MiniCPM5Engine::N_LAYERS * 2);
+    for (int s : act) {
+      if (pool.decoding[s] && !pool.sk[s].empty()) {
+        to_ev.insert(to_ev.end(), pool.sk[s].begin(), pool.sk[s].end());
+        to_ev.insert(to_ev.end(), pool.sv[s].begin(), pool.sv[s].end());
       }
-      for (int b = 0; b < run_B; ++b) {
-        if (was_active[act[b]]) pool.wptr[act[b]] = end_col;
-      }
-      mx::eval(pool.vm);
-      mx::eval(pool.k);
-      mx::eval(pool.v);
     }
+    if (!to_ev.empty()) mx::eval(to_ev);
 
     int still_dec = 0;
     for (int s = 0; s < pool.max_slots; ++s) if (pool.decoding[s]) still_dec++;

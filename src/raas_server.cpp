@@ -290,8 +290,8 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
               t.priority = 0;     // Highest priority!
               t.temp = 0.0f;      // Deterministic greedy Pass@1
               t.max_turns = 200;  // Frontier long-horizon budget (guarded by 3x consecutive Loop Guard!)
-              t.max_new_t1 = 8192;  // Frontier thinking budget: PhD-level <think> routinely needs 2K..8K tokens!
-              t.max_new_tn = 4096;
+              t.max_new_t1 = 32768;  // Full Frontier 32K thinking/output budget unlocked by Paged KV Cache!
+              t.max_new_tn = 16384;
               t.prompt_text = b64_decode(cols[3]);
               t.system_prompt = sys_prompt;
               t.tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a bash command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]";
@@ -759,8 +759,8 @@ int main(int argc, char** argv) {
               t.priority = (f + 1) * 10;
               t.temp = 1.0f;  // Frontier-Lab DAPO/DeepSeek-R1 uniform T=1.0 (zero temperature mismatch!)
               t.max_turns = 200;
-              t.max_new_t1 = 4096;
-              t.max_new_tn = 4096;
+              t.max_new_t1 = 16384;
+              t.max_new_tn = 8192;
               t.prompt_ids = gp;
               t.system_prompt = SYS_PROMPT;
               t.tools_json = TOOLS_JSON;
