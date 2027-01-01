@@ -1,4 +1,4 @@
-// App shell — mirrors grok2api's app-shell (288px sidebar, 1280px content column, mobile sheet).
+// App shell — mirrors grok2api's app-shell (224px sidebar, 1280px content column, mobile sheet).
 import { Boxes, Database, FlaskConical, LayoutDashboard, ListChecks, Menu, Play, type LucideIcon } from "lucide-react";
 import { useState } from "react";
 import { Link, NavLink, Outlet } from "react-router-dom";
@@ -31,15 +31,15 @@ function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
           onClick={onNavigate}
           className={({ isActive }) =>
             cn(
-              "group flex h-8 items-center gap-2 rounded-md px-2.5 text-xs font-normal text-muted-foreground transition-colors hover:bg-secondary/55 hover:text-foreground",
-              isActive && "bg-secondary/60 text-foreground",
+              "group flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[13px] font-normal text-sidebar-foreground/80 transition-colors hover:bg-sidebar-accent hover:text-sidebar-foreground",
+              isActive && "bg-sidebar-accent font-medium text-sidebar-foreground",
             )
           }
         >
           {({ isActive }) => (
             <>
               <span className="flex size-5 shrink-0 items-center justify-center">
-                <Icon className={cn("size-4 text-muted-foreground", isActive && "text-foreground")} fill={isActive ? "currentColor" : "none"} fillOpacity={isActive ? 0.14 : 0} strokeWidth={1.8} />
+                <Icon className={cn("size-4 text-sidebar-foreground/70", isActive && "text-sidebar-foreground")} fill={isActive ? "currentColor" : "none"} fillOpacity={isActive ? 0.14 : 0} strokeWidth={1.8} />
               </span>
               {label}
             </>
@@ -61,7 +61,7 @@ function ServerStatus() {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <div className="flex h-9 cursor-default items-center gap-2 px-2.5 text-xs text-muted-foreground">
+        <div className="flex h-9 cursor-default items-center gap-2 px-2.5 text-xs text-sidebar-foreground/70">
           <span className={cn("size-1.5 shrink-0 rounded-full", !online ? "bg-destructive" : healthy ? "bg-emerald-500" : "bg-amber-500", online && p?.status === "running" && "animate-pulse")} />
           <span className="text-foreground">{label}</span>
           {online && s ? <span className="truncate">· {s.workers_healthy}/{s.workers_total} workers</span> : null}
@@ -86,11 +86,11 @@ export function AppShell() {
   const [mobileOpen, setMobileOpen] = useState(false);
   return (
     <div className="min-h-screen bg-background">
-      <aside className="fixed inset-y-0 left-0 z-30 hidden h-screen w-[288px] flex-col overflow-hidden bg-sidebar px-4 py-6 lg:flex">
+      <aside className="fixed inset-y-0 left-0 z-30 hidden h-screen w-[224px] flex-col overflow-hidden border-r border-sidebar-border bg-sidebar px-3 py-6 lg:flex">
         <div className="flex h-7 shrink-0 items-center px-2.5">
           <Link to="/" className="text-base font-semibold text-foreground">Maxwell</Link>
         </div>
-        <nav className="mt-7 min-h-0 flex-1 overflow-y-auto overscroll-contain pr-2 pb-2" aria-label="Navigation">
+        <nav className="mt-7 min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2" aria-label="Navigation">
           <NavLinks />
         </nav>
         <div className="relative z-10 mt-4 shrink-0 bg-sidebar pt-4">
@@ -98,7 +98,7 @@ export function AppShell() {
         </div>
       </aside>
 
-      <div className="flex min-h-screen flex-col lg:pl-[288px]">
+      <div className="flex min-h-screen flex-col lg:pl-[224px]">
         <header className="sticky top-0 z-40 flex h-12 items-center justify-between border-b bg-background px-4 lg:hidden">
           <Button variant="ghost" size="icon" className="size-8" aria-label="Open navigation" onClick={() => setMobileOpen(true)}>
             <Menu className="size-4" />
@@ -107,7 +107,7 @@ export function AppShell() {
           <span className="size-8" />
         </header>
         <Dialog open={mobileOpen} onOpenChange={setMobileOpen}>
-          <DialogContent className="left-0 top-0 h-dvh max-w-72 translate-x-0 translate-y-0 rounded-none bg-sidebar px-3 py-4">
+          <DialogContent className="left-0 top-0 h-dvh max-w-[224px] translate-x-0 translate-y-0 rounded-none bg-sidebar px-3 py-4">
             <DialogTitle className="px-2.5 text-base">Maxwell</DialogTitle>
             <nav className="mt-3 flex-1"><NavLinks onNavigate={() => setMobileOpen(false)} /></nav>
             <ServerStatus />
