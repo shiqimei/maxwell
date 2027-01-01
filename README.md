@@ -53,7 +53,8 @@ Measured on real 6-turn procedural black-box agentic rollouts (`48` parallel epi
 | **`e2e-v6`** | Zero-Concat Prefill + `async_eval` Pipeline + Threshold Compaction + `32+16` (`dm=24`) | `5.6s` (`23.8x`, `dec=2.74s`) | `27.4s` (`17.04x`) | `30.9s` (`RLOO: 44.1s`) | `17.04x` (Round `15.8x`) |
 | **`e2e-v7`** | Group-Aware Tree-Prefix KV Fork + Exact Repetition-Loop Early Stop | `5.1s` (`26.0x`) | `26.3s` (`17.77x`) | `29.8s` (`<30s!`) | `17.77x` (Round `16.4x`) |
 | **`e2e-v9`** | `U=4` Active Tree-Prefix Fork + Zero-Concat T2–T6 + Prose Cutoff + `30+18` (`dm=32`) | `4.7s` (`28.3x`, `dec=2.20s`) | `21.9s` (`21.30x`) | `25.4s` (`19.2x`) | `21.30x` (Val `28.3x`) |
-| **`e2e-v10`** | **Full-Pipeline 2-Node Parallel (Audits + 2-Node RLOO `AVG_LORA` + `30+18`)** | **`4.6s` (`29.2x` combined!)** | **`20.8s` (`22.45x`)** | **`31.4s` (RLOO `9.6s`!)** | **`22.45x` (Audit `29.2x`)** |
+| **`e2e-v10`** | Full-Pipeline 2-Node Parallel (Audits + 2-Node RLOO `AVG_LORA` + `30+18`) | `4.6s` (`29.2x` combined!) | `20.8s` (`22.45x`) | `31.4s` (RLOO `9.6s`!) | `22.45x` (Audit `29.2x`) |
+| **`e2e-v11`** | **Streaming `SLOT_DONE` Bash Overlap + `L24..41` Batched-Prefix RLOO + `B=2` OOD** | **`4.55s` (`29.7x`!)** | **`20.2s` (`23.12x`, `bash=0.3s`!)** | **`28.4s` (RLOO `<30s`!)** | **`23.12x` (RLOO `17.2x`)** |
 
 - **Zero quality loss**: `CT25` stays lossless at **`15/25 (60.0%)`** across all 3 rounds (`2.35s`), with `SAVE_LORA` → `scp` → `LOAD_LORA` + hot merge syncing `L16..41` LoRA across Jarvis + Mac Mini in **`227–238 ms`**.
 - **Breakdown (`e2e-v5`, R1 / R2)**: `prefill = 9.4s / 9.3s` (~86% of sustained M4 Pro BF16 ceiling), `decode = 22.6s / 15.8s`, `bash = 2.8s / 2.9s`, `train = 3.5s (ORPO) / 16.4s (16 RLOO)`.

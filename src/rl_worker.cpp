@@ -43,7 +43,7 @@ static std::vector<int> read_int_line() {
 }
 
 struct RLWorker {
-  static constexpr int LORA_START = 16;
+  static constexpr int LORA_START = 24;  // Top-18 reasoning-hub layers L24..41 (31% less autograd FLOPs & RAM!)
   static constexpr int LORA_RANK = 16;
   static constexpr float LORA_SCALE = 2.0f / static_cast<float>(LORA_RANK);
   static constexpr int EOS1 = 1;
@@ -742,6 +742,10 @@ struct RLWorker {
     return run_sess_decode(res, cur_tok, inv_temps, all_greedy, n_act, prefill_end, max_new);
   }
 
+  // Streaming callback: emit finished slots immediately during decode so CPU bash overlaps GPU stragglers!
+  bool stream_done = false;
+  std::vector<int> cur_req_slots;
+
   SessStepResult run_sess_decode(
       SessStepResult& res, mx::array cur_tok, mx::array inv_temps, bool all_greedy,
       int n_act, int prefill_end, int max_new) {
@@ -752,18 +756,31 @@ struct RLWorker {
       mx::array samp = mx::astype(mx::random::categorical(scaled), mx::int32);
       return mx::where(mx::greater(inv_temps, mx::array(0.0f)), samp, greedy);
     };
-    // 3. Batched Decode with async_eval pipelining + Active-Slot Compaction + Tool-Fence & Repeat-Loop Stop!
+    // 3. Batched Decode with async_eval pipelining + Active-Slot Compaction + Streaming SLOT_DONE!
     auto t1 = mrl::Clock::now();
     std::vector<bool> done(n_act, false);
+    std::vector<bool> streamed(n_act, false);
     std::vector<int> fence_cnt(n_act, 0);
+    auto emit_slot_if_stream = [&](int orig) {
+      if (stream_done && !streamed[orig]) {
+        streamed[orig] = true;
+        std::cout << "SLOT_DONE " << orig << ' ' << res.fed_counts[orig];
+        for (int tid : res.outs[orig]) std::cout << ' ' << tid;
+        std::cout << "\n" << std::flush;
+      }
+    };
     {
       const int* ptr = cur_tok.data<int>();
       for (int b = 0; b < n_act; ++b) {
         if (ptr[b] == EOS1 || ptr[b] == EOS2) {
           done[b] = true;
+          emit_slot_if_stream(b);
         } else {
           res.outs[b].push_back(ptr[b]);
-          if (is_fence_tok(ptr[b]) && ++fence_cnt[b] >= 2) done[b] = true;
+          if (is_fence_tok(ptr[b]) && ++fence_cnt[b] >= 2) {
+            done[b] = true;
+            emit_slot_if_stream(b);
+          }
         }
       }
     }
@@ -867,11 +884,13 @@ struct RLWorker {
               res.fed_counts[orig]++;  // token fed at this decode step was valid!
               if (ptr[b] == EOS1 || ptr[b] == EOS2) {
                 done[orig] = true;
+                emit_slot_if_stream(orig);
               } else {
                 res.outs[orig].push_back(ptr[b]);
                 bool no_fence_ramble = !stop_fence_ids.empty() && fence_cnt[orig] == 0 && res.outs[orig].size() >= 128;
                 if ((is_fence_tok(ptr[b]) && ++fence_cnt[orig] >= 2) || no_fence_ramble || is_repeat_loop(res.outs[orig])) {
                   done[orig] = true;
+                  emit_slot_if_stream(orig);
                 }
               }
             }
@@ -994,6 +1013,7 @@ struct RLWorker {
     mx::eval(sess.v_cache);
 
     res.decode_ms = mrl::elapsed_s(t1) * 1000.0;
+    for (int b = 0; b < n_act; ++b) emit_slot_if_stream(b);
     return res;
   }
 
@@ -1367,7 +1387,36 @@ struct RLWorker {
     return mx::negative(mx::mean(mx::fast::cross_entropy(logits, tgt_asst)));
   }
 
-  // Micro-batched Online RLOO: zero pad waste, compact-tail L41 MLP, fast fused no-grad ref_lp, 1 fused AdamW step!
+  // True batched (B, max_L, D) frozen prefix L00..LORA_START-1 -> reads weights ONCE for all K sequences!
+  mx::array run_prefix_batched(const mx::array& inp_2d) {
+    const int B = inp_2d.shape(0), L = inp_2d.shape(1);
+    mx::array x = mx::take(eng.embed_w, inp_2d, 0);
+    mx::array h = mx::fast::rms_norm(x, eng.layers[0].in_norm, mrl::MiniCPM5Engine::RMS_EPS);
+    for (int i = 0; i < LORA_START; ++i) {
+      const auto& LW = eng.layers[i];
+      mx::array qkv = LW.w_qkv.forward(h);
+      mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {B, L, mrl::MiniCPM5Engine::Q_DIM}), {B, L, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {B, L, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {B, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {B, L, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {B, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
+      q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+      k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, 0);
+      mx::array o = mrl::MiniCPM5Engine::sdpa_compat(q, k, v, mrl::MiniCPM5Engine::ATTN_SCALE, std::string("causal"));
+      mx::array attn_out = LW.w_o.forward(mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {B, L, mrl::MiniCPM5Engine::Q_DIM}));
+      auto [x1, h_mlp] = eng.fused_res_rmsnorm(x, attn_out, LW.post_norm);
+      x = x1;
+      mx::array mlp_out = LW.w_down.forward(eng.fused_swiglu(LW.w_gate_up.forward(h_mlp)));
+      if (i + 1 < LORA_START) {
+        auto [x2, h_next] = eng.fused_res_rmsnorm(x, mlp_out, eng.layers[i + 1].in_norm);
+        x = x2;
+        h = h_next;
+      } else {
+        x = mx::add(x, mlp_out);
+      }
+    }
+    return x;
+  }
+
+  // Micro-batched Online RLOO: batched (K, max_L) frozen prefix + fast fused no-grad ref_lp + L24..41 compact-tail!
   float step_rloo_batch(
       const std::vector<std::vector<int>>& seqs,
       const std::vector<int>& plens,
@@ -1375,22 +1424,28 @@ struct RLWorker {
       float lr,
       float kl_beta = 0.02f) {
     const int K = static_cast<int>(seqs.size());
-    std::vector<mx::array> xps, tgts, ref_lps;
-    std::vector<int> eff_plens(K);
-    xps.reserve(K);
+    int max_L = 0;
+    for (const auto& s : seqs) max_L = std::max(max_L, static_cast<int>(s.size()) - 1);
+    std::vector<int> flat_inp(K * max_L, PAD_ID);
+    std::vector<int> sls(K), eff_plens(K);
+    std::vector<mx::array> tgts;
     tgts.reserve(K);
-    ref_lps.reserve(K);
     for (int k = 0; k < K; ++k) {
       int sl = static_cast<int>(seqs[k].size()) - 1;
       int pl = std::min(plens[k], sl - 1);
+      sls[k] = sl;
       eff_plens[k] = pl;
-      mx::array s_inp = mx::array(seqs[k].data(), {sl}, mx::int32);
+      std::copy(seqs[k].begin(), seqs[k].begin() + sl, flat_inp.begin() + k * max_L);
       tgts.push_back(mx::array(seqs[k].data() + pl + 1, {sl - pl}, mx::int32));
-      xps.push_back(run_prefix(s_inp));
     }
-    mx::eval(xps);
-
+    // 1 single batched prefix pass for all K sequences (reads L00..23 weights ONCE instead of K times!)
+    mx::array xp_all = run_prefix_batched(mx::array(flat_inp.data(), {K, max_L}, mx::int32));
+    mx::eval(xp_all);
+    std::vector<mx::array> xps, ref_lps;
+    xps.reserve(K);
+    ref_lps.reserve(K);
     for (int k = 0; k < K; ++k) {
+      xps.push_back(mx::slice(xp_all, {k, 0, 0}, {k + 1, sls[k], mrl::MiniCPM5Engine::D_MODEL}));
       ref_lps.push_back(mx::stop_gradient(tail_ref_logp_fast(xps[k], tgts[k], eff_plens[k])));
     }
     mx::eval(ref_lps);
@@ -1461,7 +1516,7 @@ int main(int argc, char** argv) {
       std::cin >> B >> max_len;
       worker.sess_init(B, max_len);
       std::cout << "OK\n" << std::flush;
-    } else if (cmd == "SESS_STEP") {
+    } else if (cmd == "SESS_STEP" || cmd == "SESS_STEP_STREAM") {
       int n_act, max_new;
       std::cin >> n_act >> max_new;
       std::vector<int> slots(n_act);
@@ -1471,15 +1526,22 @@ int main(int argc, char** argv) {
       std::getline(std::cin, dummy);
       std::vector<std::vector<int>> deltas(n_act);
       for (int b = 0; b < n_act; ++b) deltas[b] = read_int_line();
+      worker.stream_done = (cmd == "SESS_STEP_STREAM");
       auto sr = worker.sess_step(slots, deltas, max_new, temps);
-      std::cout << "OUT " << n_act << " " << std::fixed << std::setprecision(2)
-                << sr.prefill_ms << " " << sr.decode_ms << "\n";
-      for (int b = 0; b < n_act; ++b) {
-        std::cout << sr.fed_counts[b];
-        for (int tok_id : sr.outs[b]) std::cout << ' ' << tok_id;
-        std::cout << "\n";
+      if (worker.stream_done) {
+        std::cout << "STEP_END " << std::fixed << std::setprecision(2)
+                  << sr.prefill_ms << " " << sr.decode_ms << "\n" << std::flush;
+      } else {
+        std::cout << "OUT " << n_act << " " << std::fixed << std::setprecision(2)
+                  << sr.prefill_ms << " " << sr.decode_ms << "\n";
+        for (int b = 0; b < n_act; ++b) {
+          std::cout << sr.fed_counts[b];
+          for (int tok_id : sr.outs[b]) std::cout << ' ' << tok_id;
+          std::cout << "\n";
+        }
+        std::cout << std::flush;
       }
-      std::cout << std::flush;
+      worker.stream_done = false;
     } else if (cmd == "SESS_END") {
       worker.sess_end();
       std::cout << "OK\n" << std::flush;
