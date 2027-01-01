@@ -516,9 +516,11 @@ class RolloutNode {
     bool said_done = false;
     bool said_unknown = false;
     bool verified_before_done = false;
+    bool stalled = false;
     int unique_probes = 0;
     int total_cmds = 0;
     int repeat_cmds = 0;
+    int consec_repeats = 0;
     std::unordered_set<std::string> seen_cmds;
     std::string prev_cmd;
     std::vector<TrajectoryStep> steps;
@@ -554,6 +556,7 @@ class RolloutNode {
     res.said_done = sl.said_done;
     res.said_unknown = sl.said_unknown;
     res.verified_before_done = sl.verified_before_done;
+    res.stalled = sl.stalled;
     res.unique_probes = sl.unique_probes;
     res.prompt_text = sl.task.prompt_text;
     res.steps = std::move(sl.steps);
@@ -655,8 +658,24 @@ class RolloutNode {
           cmd.find("./solve.py") != std::string::npos) {
         sl.verified_before_done = true;
       }
+      // Smart Loop/Stall Guard: stop ONLY when the exact same command is emitted 3 consecutive times!
+      if (!sl.prev_cmd.empty() && cmd == sl.prev_cmd) {
+        sl.consec_repeats++;
+        if (sl.consec_repeats >= 2) {  // 1st + 2 repeats = 3 consecutive identical commands
+          sl.stalled = true;
+          sl.state = State::DONE;
+          return;
+        }
+      } else {
+        sl.consec_repeats = 0;
+      }
       if (sl.saw_err && is_new_cmd && cmd != sl.prev_cmd) sl.pivoted = true;
       sl.prev_cmd = cmd;
+      // Context safety ceiling for raw internal SlotPool rollouts (long-horizon compaction is delegated to Pi Agent!)
+      if (sl.full_ids.size() >= 3840) {
+        sl.state = State::DONE;
+        return;
+      }
       {
         TrajectoryStep st;
         st.turn = sl.turn;

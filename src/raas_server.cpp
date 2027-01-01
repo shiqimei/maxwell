@@ -202,7 +202,7 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
               t.is_eval = true;   // ZERO-LEAKAGE EVAL LANE!
               t.priority = 0;     // Highest priority!
               t.temp = 0.0f;      // Deterministic greedy Pass@1
-              t.max_turns = 6;
+              t.max_turns = 200;  // Frontier long-horizon budget (guarded by 3x consecutive Loop Guard!)
               t.max_new_t1 = 160;
               t.max_new_tn = 160;
               t.prompt_text = b64_decode(cols[3]);
@@ -617,7 +617,7 @@ int main(int argc, char** argv) {
               t.is_solvable = fams[f].solv;
               t.priority = (f + 1) * 10;
               t.temp = temps[k];
-              t.max_turns = 6;
+              t.max_turns = 200;
               t.max_new_t1 = 96;
               t.max_new_tn = 128;
               t.prompt_ids = gp;

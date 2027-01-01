@@ -140,6 +140,7 @@ class FlightRecorder {
         << ",\"said_unknown\":" << (ep.said_unknown ? "true" : "false")
         << ",\"overconf\":" << (ep.overconfident ? "true" : "false")
         << ",\"underconf\":" << (ep.underconfident ? "true" : "false")
+        << ",\"stalled\":" << (ep.stalled ? "true" : "false")
         << ",\"wall_s\":" << std::setprecision(3) << ep.wall_s
         << ",\"n_toks\":" << ep.full_token_ids.size()
         << ",\"prompt_len\":" << ep.prompt_len
@@ -270,6 +271,7 @@ class FlightRecorder {
           << ",\"said_unknown\":" << (e.said_unknown ? "true" : "false")
           << ",\"overconf\":" << (e.overconfident ? "true" : "false")
           << ",\"underconf\":" << (e.underconfident ? "true" : "false")
+          << ",\"stalled\":" << (e.stalled ? "true" : "false")
           << ",\"wall_s\":" << e.wall_s
           << ",\"n_toks\":" << tr.n_toks
           << ",\"ts_ms\":" << tr.ts_ms << "}";
@@ -440,6 +442,7 @@ class FlightRecorder {
           << ",\"verified\":" << (e.verified_before_done ? "true" : "false")
           << ",\"overconf\":" << (e.overconfident ? "true" : "false")
           << ",\"underconf\":" << (e.underconfident ? "true" : "false")
+          << ",\"stalled\":" << (e.stalled ? "true" : "false")
           << ",\"wall_s\":" << e.wall_s << "}";
     }
     oss << "]}";

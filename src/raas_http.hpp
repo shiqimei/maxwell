@@ -343,7 +343,8 @@ class OpenAIHttpServer {
     rest += "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     maybe_warm_system_prefix(sys_block);
     auto ids = tok_.encode(sys_block + rest, /*add_bos=*/false);
-    if (ids.size() > 3584) ids.erase(ids.begin(), ids.begin() + (ids.size() - 3584));
+    // High safety cap (8192) so Pi Agent's native Auto-Compaction always triggers cleanly first!
+    if (ids.size() > 8192) ids.erase(ids.begin(), ids.begin() + (ids.size() - 8192));
     return {std::move(ids), sys_block};
   }
 

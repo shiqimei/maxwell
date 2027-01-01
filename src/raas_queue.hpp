@@ -33,7 +33,7 @@ struct RolloutTask {
   int priority = 10;              // lower = higher priority (0 = recovery/audit, 10 = RL train)
   uint64_t seq = 0;               // FIFO tie-breaker
   float temp = 0.6f;
-  int max_turns = 6;
+  int max_turns = 200;
   int max_new_t1 = 128;
   int max_new_tn = 160;
   std::vector<int> prompt_ids;    // Pre-tokenized Turn-1 prompt IDs
@@ -63,6 +63,7 @@ struct EpisodeResult {
   bool verified_before_done = false;
   bool overconfident = false;
   bool underconfident = false;
+  bool stalled = false;
   int unique_probes = 0;
   int turns = 0;
   double wall_s = 0.0;
