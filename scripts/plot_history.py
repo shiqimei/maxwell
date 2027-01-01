@@ -88,12 +88,12 @@ def main():
             svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="{color}" stroke="#0f172a" stroke-width="1.5"><title>{escape(rows[i]["notes"])}</title></circle>')
             dy = -9 if key != "spec_b1" else 15
             if key == "cluster_decode" and i + 1 < len(rows) and rows[i + 1].get(key) is not None and y - sy(rows[i + 1][key]) > 48:
-                x -= 12
+                x -= 16
             if key == "train_orpo" and rows[i].get("cluster_decode") is not None and abs(y - sy(rows[i]["cluster_decode"])) < 18:
                 dy -= 15
             svg.append(
                 f'<text x="{x:.1f}" y="{y + dy:.1f}" text-anchor="middle" fill="{color}" '
-                f'font-family="ui-monospace,monospace" font-size="11" font-weight="700" paint-order="stroke" stroke="#0f172a" stroke-width="2" stroke-linejoin="round">{val:.1f}</text>'
+                f'font-family="ui-monospace,monospace" font-size="11" font-weight="700">{val:.1f}</text>'
             )
 
     svg.append("</svg>")
