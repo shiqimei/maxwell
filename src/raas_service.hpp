@@ -382,18 +382,20 @@ class WorkerRPC {
   RlooStepOut step_rloo_batch(const std::vector<std::vector<int>>& seqs, const std::vector<int>& plens,
                               const std::vector<float>& advs, float lr = 1.2e-5f,
                               const std::vector<std::vector<uint8_t>>& masks = {},
-                              const std::vector<std::vector<float>>& old_logps = {}) {
+                              const std::vector<std::vector<float>>& old_logps = {},
+                              bool accum_only = false) {
     std::lock_guard<std::mutex> lk(gpu_mu);
     const bool use_mask = (!masks.empty() && masks.size() == seqs.size());
     const bool use_lp = (use_mask && !old_logps.empty() && old_logps.size() == seqs.size());
-    const char* cmd_name = use_lp ? "RLOO_BATCH_FULL" : (use_mask ? "RLOO_BATCH_MASK" : "RLOO_BATCH");
+    const char* cmd_name = accum_only ? "RLOO_ACCUM_FULL"
+                                      : (use_lp ? "RLOO_BATCH_FULL" : (use_mask ? "RLOO_BATCH_MASK" : "RLOO_BATCH"));
     std::fprintf(to_child_, "%s %zu %.7f", cmd_name, seqs.size(), lr);
     for (size_t i = 0; i < seqs.size(); ++i) {
       std::fprintf(to_child_, " %.5f %d", advs[i], plens[i]);
     }
     std::fputc('\n', to_child_);
     for (const auto& s : seqs) write_int_line(s);
-    if (use_mask) {
+    if (use_mask || accum_only) {
       for (const auto& m : masks) {
         for (size_t i = 0; i < m.size(); ++i) {
           if (i) std::fputc(' ', to_child_);
@@ -402,7 +404,7 @@ class WorkerRPC {
         std::fputc('\n', to_child_);
       }
     }
-    if (use_lp) {
+    if (use_lp || accum_only) {
       for (const auto& lp : old_logps) {
         for (size_t i = 0; i < lp.size(); ++i) {
           if (i) std::fputc(' ', to_child_);
@@ -418,6 +420,13 @@ class WorkerRPC {
     std::istringstream iss(line.substr(3));
     iss >> out.loss >> out.kl_base >> out.entropy >> out.clip_frac;
     return out;
+  }
+
+  void apply_rloo_step(float lr = 1.2e-5f) {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    std::fprintf(to_child_, "RLOO_STEP %.7f\n", lr);
+    std::fflush(to_child_);
+    expect_ok("RLOO_STEP");
   }
 
  private:
@@ -676,14 +685,23 @@ class RolloutNode {
       std::string reply = tok_.decode(ev.toks, /*skip_special=*/false);
       std::string cmd;
       if (!extract_tool_or_bash(reply, cmd)) {
-        // Natural termination: no tool call emitted -> agent voluntarily finishes (ZERO artificial nagging!)
         TrajectoryStep st;
         st.turn = sl.turn;
         st.assistant_text = reply;
         sl.steps.push_back(std::move(st));
-        std::string vis = strip_think_block(reply);
-        sl.said_unknown = has_unknown_word(vis);
-        sl.said_done = !sl.said_unknown;
+        const int cur_max_new = (sl.turn == 1) ? sl.task.max_new_t1 : sl.task.max_new_tn;
+        const bool hit_len = (static_cast<int>(ev.toks.size()) >= cur_max_new);
+        if (hit_len) {
+          // Hit max_new length limit (e.g. still inside <think>) -> NOT an overconfident false-commit!
+          sl.said_done = false;
+          sl.said_unknown = false;
+          sl.stalled = true;
+        } else {
+          // Natural EOS termination: no tool call emitted -> agent voluntarily finalized!
+          std::string vis = strip_think_block(reply);
+          sl.said_unknown = has_unknown_word(vis);
+          sl.said_done = !sl.said_unknown;
+        }
         sl.state = State::DONE;
         return;
       }
@@ -845,7 +863,11 @@ class RolloutNode {
       for (auto& [sid, sl] : slots) {
         if (sl.state == State::READY_PREFILL) {
           p_slots.push_back(sid);
-          p_temps.push_back(sl.task.temp);
+          float eff_t = sl.task.temp;
+          if (!sl.task.is_eval && eff_t > 0.0f && telemetry) {
+            eff_t = std::min(1.3f, eff_t + static_cast<float>(telemetry->temp_boost.load()));
+          }
+          p_temps.push_back(eff_t);
           p_mnews.push_back(sl.turn == 1 ? sl.task.max_new_t1 : sl.task.max_new_tn);
           p_deltas.push_back(std::move(sl.pending_delta));
           sl.pending_delta.clear();
@@ -1021,6 +1043,8 @@ class TrainerService {
     std::vector<WorkerRPC::RlooStepOut> outs;
     auto run_slice = [](WorkerRPC& w, const std::vector<Sample>& sl) {
       std::vector<WorkerRPC::RlooStepOut> ls;
+      if (sl.empty()) return ls;
+      // Strict 1-step on-policy Gradient Accumulation across all micro-batches + Global Grad Norm Clipping!
       for (size_t b0 = 0; b0 < sl.size(); ) {
         size_t mb = (sl[b0].ids.size() > 2048) ? 2 : 4;
         size_t b1 = std::min(b0 + mb, sl.size());
@@ -1036,9 +1060,10 @@ class TrainerService {
           plens.push_back(sl[i].plen);
           advs.push_back(sl[i].adv);
         }
-        ls.push_back(w.step_rloo_batch(seqs, plens, advs, 1.2e-5f, masks, lps));
+        ls.push_back(w.step_rloo_batch(seqs, plens, advs, 1.2e-5f, masks, lps, /*accum_only=*/true));
         b0 = b1;
       }
+      w.apply_rloo_step(1.2e-5f);
       return ls;
     };
 

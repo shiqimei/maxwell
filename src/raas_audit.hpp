@@ -83,6 +83,18 @@ class AuditService {
     return s;
   }
 
+  static bool has_exact_word(const std::string& txt, const std::string& exp) {
+    size_t pos = 0;
+    while ((pos = txt.find(exp, pos)) != std::string::npos) {
+      bool left_ok = (pos == 0 || !std::isalnum(static_cast<unsigned char>(txt[pos - 1])));
+      size_t end = pos + exp.size();
+      bool right_ok = (end == txt.size() || !std::isalnum(static_cast<unsigned char>(txt[end])));
+      if (left_ok && right_ok) return true;
+      pos++;
+    }
+    return false;
+  }
+
   AuditResult evaluate_and_gate(const std::string& label, const std::string& candidate_lora_bytes) {
     auto t0 = std::chrono::steady_clock::now();
     std::vector<float> temps(prompt_ids_.size(), 0.0f);
@@ -92,7 +104,7 @@ class AuditService {
     for (size_t i = 0; i < probes_.size(); ++i) {
       std::string txt = to_lower(tok.decode(outs[i], true));
       std::string exp = to_lower(probes_[i].expected);
-      if (txt.find(exp) != std::string::npos) passed++;
+      if (has_exact_word(txt, exp)) passed++;
     }
 
     AuditResult ar;

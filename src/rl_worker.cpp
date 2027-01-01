@@ -209,11 +209,7 @@ struct RLWorker {
   void load_lora(const std::string& path) {
     auto [m, meta] = mx::load_safetensors(path);
     for (size_t i = 0; i < params.size(); ++i) {
-      std::string k = "p" + std::to_string(i);
-      auto it = m.find(k);
-      if (it != m.end() && it->second.shape() == params[i].shape()) {
-        params[i] = mx::astype(it->second, mx::float32);
-      }
+      params[i] = mx::astype(m.at("p" + std::to_string(i)), mx::float32);
     }
     mx::eval(params);
     sync_lora_to_inference();
@@ -222,12 +218,8 @@ struct RLWorker {
   void avg_lora(const std::string& other_path, float w_self, float w_other) {
     auto [m, meta] = mx::load_safetensors(other_path);
     for (size_t i = 0; i < params.size(); ++i) {
-      std::string k = "p" + std::to_string(i);
-      auto it = m.find(k);
-      if (it != m.end() && it->second.shape() == params[i].shape()) {
-        mx::array op = mx::astype(it->second, mx::float32);
-        params[i] = params[i] * w_self + op * w_other;
-      }
+      mx::array op = mx::astype(m.at("p" + std::to_string(i)), mx::float32);
+      params[i] = params[i] * w_self + op * w_other;
     }
     mx::eval(params);
     sync_lora_to_inference();
@@ -526,17 +518,21 @@ struct RLWorker {
     mx::eval(to_eval);
   }
 
-  // Exact per-token behavior policy logprobs log softmax(logits)[tok] for Frontier-Lab Token-Level IS!
-  static mx::array gather_logp_2d(const mx::array& logits, const mx::array& tok_ids) {
+  // Exact per-token behavior policy logprobs under actual sampling distribution log softmax(logits * inv_t)[tok]!
+  static mx::array gather_logp_2d(const mx::array& logits, const mx::array& tok_ids, const mx::array& inv_t) {
     mx::array lg32 = mx::astype(logits, mx::float32);
+    mx::array scale = mx::where(mx::greater(inv_t, mx::array(0.0f)), inv_t, mx::array(1.0f));
+    lg32 = mx::multiply(lg32, mx::reshape(scale, {logits.shape(0), 1}));
     mx::array lse = mx::logsumexp(lg32, -1);
     mx::array idx = mx::reshape(tok_ids, {tok_ids.shape(0), 1});
     mx::array chosen = mx::squeeze(mx::take_along_axis(lg32, idx, -1), -1);
     return mx::subtract(chosen, lse);
   }
 
-  static mx::array gather_logp_3d(const mx::array& logits, const mx::array& tok_ids) {
+  static mx::array gather_logp_3d(const mx::array& logits, const mx::array& tok_ids, const mx::array& inv_t) {
     mx::array lg32 = mx::astype(logits, mx::float32);
+    mx::array scale = mx::where(mx::greater(inv_t, mx::array(0.0f)), inv_t, mx::array(1.0f));
+    lg32 = mx::multiply(lg32, mx::reshape(scale, {logits.shape(0), 1, 1}));
     mx::array lse = mx::logsumexp(lg32, -1);
     mx::array idx = mx::reshape(tok_ids, {tok_ids.shape(0), tok_ids.shape(1), 1});
     mx::array chosen = mx::squeeze(mx::take_along_axis(lg32, idx, -1), -1);
@@ -1103,7 +1099,7 @@ struct RLWorker {
           : mx::where(mx::greater(inv_arr, mx::array(0.0f)),
                       mx::astype(mx::random::categorical(mx::multiply(mx::astype(logits0, mx::float32), mx::reshape(inv_arr, {ng, 1}))), mx::int32),
                       greedy);
-      mx::array lp0 = gather_logp_2d(logits0, tok0);
+      mx::array lp0 = gather_logp_2d(logits0, tok0, inv_arr);
       mx::eval({tok0, lp0});
       const int* ptr = tok0.data<int>();
       const float* lptr = lp0.data<float>();
@@ -1289,7 +1285,7 @@ struct RLWorker {
                 mx::reshape(mx::greater(inv_arr, mx::array(0.0f)), {run_B, 1}),
                 mx::astype(mx::random::categorical(mx::multiply(mx::astype(lg_blk, mx::float32), mx::reshape(inv_arr, {run_B, 1, 1}))), mx::int32),
                 mx::astype(mx::argmax(lg_blk, -1), mx::int32));
-        mx::array lp_blk = gather_logp_3d(lg_blk, pred_blk);
+        mx::array lp_blk = gather_logp_3d(lg_blk, pred_blk, inv_arr);
         mx::eval({pred_blk, lp_blk});
         const int* pptr = pred_blk.data<int>();
         const float* lptr = lp_blk.data<float>();
@@ -1382,7 +1378,7 @@ struct RLWorker {
           : mx::where(mx::greater(inv_arr, mx::array(0.0f)),
                       mx::astype(mx::random::categorical(mx::multiply(mx::astype(lg, mx::float32), mx::reshape(inv_arr, {run_B, 1}))), mx::int32),
                       greedy);
-      mx::array cur_lp = gather_logp_2d(lg, cur_tok);
+      mx::array cur_lp = gather_logp_2d(lg, cur_tok, inv_arr);
       pending.push_back(cur_tok);
       pending_lp.push_back(cur_lp);
       pending_step.push_back(st);
@@ -2789,6 +2785,29 @@ struct RLWorker {
     return mx::negative(mx::mean(mx::fast::cross_entropy(logits, tgt_asst)));
   }
 
+  std::vector<mx::array> grad_accum;
+  int grad_accum_toks = 0;
+
+  static void clip_grads_global_norm(std::vector<mx::array>& grads, float max_norm = 1.0f) {
+    mx::array sum_sq = mx::array(0.0f, mx::float32);
+    for (const auto& g : grads) {
+      sum_sq = mx::add(sum_sq, mx::sum(mx::multiply(g, g)));
+    }
+    mx::array norm = mx::sqrt(mx::add(sum_sq, mx::array(1e-12f, mx::float32)));
+    mx::array coef = mx::minimum(mx::array(1.0f, mx::float32), mx::divide(mx::array(max_norm, mx::float32), norm));
+    for (auto& g : grads) g = mx::multiply(g, coef);
+  }
+
+  void apply_accumulated_step(float lr) {
+    if (grad_accum.empty() || grad_accum_toks <= 0) return;
+    float inv = 1.0f / static_cast<float>(grad_accum_toks);
+    for (auto& g : grad_accum) g = mx::multiply(g, mx::array(inv, mx::float32));
+    clip_grads_global_norm(grad_accum, 1.0f);
+    adamw_step(grad_accum, lr);
+    grad_accum.clear();
+    grad_accum_toks = 0;
+  }
+
   void adamw_step(const std::vector<mx::array>& grads, float lr) {
     opt_step++;
     constexpr float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f, wd = 0.01f;
@@ -3020,7 +3039,8 @@ struct RLWorker {
       float lr,
       float kl_beta = -1.0f,
       const std::vector<std::vector<uint8_t>>& masks = {},
-      const std::vector<std::vector<float>>& old_logps = {}) {
+      const std::vector<std::vector<float>>& old_logps = {},
+      bool do_step = true) {
     if (kl_beta < 0.0f) kl_beta = rloo_kl_beta;
     const int K = static_cast<int>(seqs.size());
     int max_L = 0;
@@ -3112,7 +3132,23 @@ struct RLWorker {
     }, argnums);
 
     auto [vals, grads] = vg(params);
-    adamw_step(grads, lr);
+    if (do_step) {
+      clip_grads_global_norm(grads, 1.0f);
+      adamw_step(grads, lr);
+    } else {
+      // Exact token-weighted gradient accumulation across all micro-batches in a round!
+      mx::array w_tok = mx::array(static_cast<float>(n_asst), mx::float32);
+      if (grad_accum.empty()) {
+        grad_accum.reserve(grads.size());
+        for (const auto& g : grads) grad_accum.push_back(mx::multiply(g, w_tok));
+      } else {
+        for (size_t i = 0; i < grads.size(); ++i) {
+          grad_accum[i] = mx::add(grad_accum[i], mx::multiply(grads[i], w_tok));
+        }
+      }
+      grad_accum_toks += n_asst;
+      mx::eval(grad_accum);
+    }
     mx::eval({vals[0], kl_arr, ent_arr, clip_arr});
     RlooMetrics m;
     m.loss = vals[0].item<float>();
@@ -3370,7 +3406,7 @@ int main(int argc, char** argv) {
       std::cin >> b;
       worker.rloo_kl_beta = std::clamp(b, 0.0f, 0.5f);
       std::cout << "OK\n" << std::flush;
-    } else if (cmd == "RLOO_BATCH" || cmd == "RLOO_BATCH_MASK" || cmd == "RLOO_BATCH_FULL") {
+    } else if (cmd == "RLOO_BATCH" || cmd == "RLOO_BATCH_MASK" || cmd == "RLOO_BATCH_FULL" || cmd == "RLOO_ACCUM_FULL") {
       int K;
       float lr;
       std::cin >> K >> lr;
@@ -3382,7 +3418,7 @@ int main(int argc, char** argv) {
       std::vector<std::vector<int>> seqs(K);
       for (int k = 0; k < K; ++k) seqs[k] = read_int_line();
       std::vector<std::vector<uint8_t>> masks;
-      if (cmd == "RLOO_BATCH_MASK" || cmd == "RLOO_BATCH_FULL") {
+      if (cmd == "RLOO_BATCH_MASK" || cmd == "RLOO_BATCH_FULL" || cmd == "RLOO_ACCUM_FULL") {
         masks.resize(K);
         for (int k = 0; k < K; ++k) {
           auto ml = read_int_line();
@@ -3391,13 +3427,19 @@ int main(int argc, char** argv) {
         }
       }
       std::vector<std::vector<float>> old_lps;
-      if (cmd == "RLOO_BATCH_FULL") {
+      if (cmd == "RLOO_BATCH_FULL" || cmd == "RLOO_ACCUM_FULL") {
         old_lps.resize(K);
         for (int k = 0; k < K; ++k) old_lps[k] = read_float_line();
       }
-      auto m = worker.step_rloo_batch(seqs, plens, advs, lr, -1.0f, masks, old_lps);
+      bool do_step = (cmd != "RLOO_ACCUM_FULL");
+      auto m = worker.step_rloo_batch(seqs, plens, advs, lr, -1.0f, masks, old_lps, do_step);
       std::cout << "OK " << std::fixed << std::setprecision(5) << m.loss << ' '
                 << m.kl_base << ' ' << m.entropy << ' ' << m.clip_frac << "\n" << std::flush;
+    } else if (cmd == "RLOO_STEP") {
+      float lr = 1.2e-5f;
+      std::cin >> lr;
+      worker.apply_accumulated_step(lr);
+      std::cout << "OK\n" << std::flush;
     } else if (cmd == "MERGE") {
       worker.sync_lora_to_inference();
       std::cout << "OK\n" << std::flush;

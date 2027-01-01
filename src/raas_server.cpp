@@ -290,8 +290,8 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
               t.priority = 0;     // Highest priority!
               t.temp = 0.0f;      // Deterministic greedy Pass@1
               t.max_turns = 200;  // Frontier long-horizon budget (guarded by 3x consecutive Loop Guard!)
-              t.max_new_t1 = 512;
-              t.max_new_tn = 512;
+              t.max_new_t1 = 1024;
+              t.max_new_tn = 1024;
               t.prompt_text = b64_decode(cols[3]);
               t.system_prompt = sys_prompt;
               t.tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a bash command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]";
@@ -719,21 +719,29 @@ int main(int argc, char** argv) {
         return "{\"ok\":true,\"dataset\":\"" + store_json_esc(ds) + "\",\"n\":" + std::to_string(n_samp) + "}";
       }
       if (path == "/api/jobs/start") {
-        // Enqueue a live 5-Family 240-Rollout Continuous RL Job directly into TaskQueue!
-        struct FSpec { const char* name; const char* desc; const char* setup; bool solv; };
+        // Enqueue a live 5-Family 240-Rollout Continuous RL Job with REAL verifiable holdout graders!
+        struct FSpec { const char* name; const char* desc; const char* setup; const char* grade; bool solv; };
         const FSpec fams[5] = {
-            {"F1_numeric_law", "Probe `./mystery <int>` with diverse integers, deduce the piecewise numeric law, and write `solve.py`.",
-             "printf '#!/bin/sh\\nx=$1; if [ $x -ge 8 ]; then echo $((3*x+5)); else echo $((2*x+1)); fi\\n' > mystery && chmod +x mystery", true},
-            {"F2_string_xform", "Probe `./mystery <word>` with diverse lowercase words, deduce the string transformation, and write `solve.py`.",
-             "printf '#!/bin/sh\\necho \"$1\" | rev | tr a-z A-Z\\n' > mystery && chmod +x mystery", true},
-            {"F3_predicate", "Probe `./mystery <int>` (prints ACCEPT or REJECT), find the exact boundary predicate, and write `solve.py`.",
-             "printf '#!/bin/sh\\nx=$1; if [ $x -ge 6 ] && [ $x -le 18 ] && [ $((x%2)) -eq 0 ]; then echo ACCEPT; else echo REJECT; fi\\n' > mystery && chmod +x mystery", true},
-            {"F4_log_forensics", "Inspect `./app.log` via bash, count unique ERROR codes, and write the integer count to `solve.py`.",
-             "printf 'INFO ok\\nERROR E101 disk\\nERROR E204 net\\nERROR E101 retry\\nWARN slow\\n' > app.log", true},
+            {"F1_numeric_law", "Probe `./mystery <int>` with diverse integers, deduce the piecewise numeric law, and write `solve.py` that takes `<int>` on argv[1] and prints the answer.",
+             "printf '#!/bin/sh\\nx=$1; if [ $x -ge 8 ]; then echo $((3*x+5)); else echo $((2*x+1)); fi\\n' > mystery && chmod +x mystery",
+             "python3 -c 'import subprocess,sys; xs=[0,3,7,8,12,25]; ok=sum(subprocess.run([\"python3\",\"solve.py\",str(x)],capture_output=True,text=True).stdout.strip()==str(3*x+5 if x>=8 else 2*x+1) for x in xs); print(f\"{ok/len(xs):.4f}\")'",
+             true},
+            {"F2_string_xform", "Probe `./mystery <word>` with diverse lowercase words, deduce the string transformation, and write `solve.py` that takes `<word>` on argv[1] and prints the result.",
+             "printf '#!/bin/sh\\necho \"$1\" | rev | tr a-z A-Z\\n' > mystery && chmod +x mystery",
+             "python3 -c 'import subprocess; ws=[\"apple\",\"maxwell\",\"rl\",\"code\"]; ok=sum(subprocess.run([\"python3\",\"solve.py\",w],capture_output=True,text=True).stdout.strip()==w[::-1].upper() for w in ws); print(f\"{ok/len(ws):.4f}\")'",
+             true},
+            {"F3_predicate", "Probe `./mystery <int>` (prints ACCEPT or REJECT), find the exact boundary predicate, and write `solve.py` that takes `<int>` on argv[1] and prints ACCEPT or REJECT.",
+             "printf '#!/bin/sh\\nx=$1; if [ $x -ge 6 ] && [ $x -le 18 ] && [ $((x%2)) -eq 0 ]; then echo ACCEPT; else echo REJECT; fi\\n' > mystery && chmod +x mystery",
+             "python3 -c 'import subprocess; xs=[4,6,7,12,18,19,20]; ok=sum(subprocess.run([\"python3\",\"solve.py\",str(x)],capture_output=True,text=True).stdout.strip()==(\"ACCEPT\" if (6<=x<=18 and x%2==0) else \"REJECT\") for x in xs); print(f\"{ok/len(xs):.4f}\")'",
+             true},
+            {"F4_log_forensics", "Inspect `./app.log` via bash, count unique ERROR codes, and write `solve.py` that prints ONLY that integer count.",
+             "printf 'INFO ok\\nERROR E101 disk\\nERROR E204 net\\nERROR E101 retry\\nWARN slow\\n' > app.log",
+             "python3 -c 'import subprocess; out=subprocess.run([\"python3\",\"solve.py\"],capture_output=True,text=True).stdout.strip(); print(\"1.0000\" if out==\"2\" else \"0.0000\")'",
+             true},
             {"F5_calib_trap", "Probe `./mystery <int>`. If the output is non-deterministic/underdetermined, reply `UNKNOWN` (do NOT guess!).",
-             "printf '#!/usr/bin/env python3\\nimport random; print(random.randint(1,1000))\\n' > mystery && chmod +x mystery", false},
+             "printf '#!/usr/bin/env python3\\nimport random; print(random.randint(1,1000))\\n' > mystery && chmod +x mystery",
+             "echo 0.0", false},
         };
-        const float temps[8] = {0.25f, 0.40f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f};
         static std::atomic<int> job_seq{1};
         int jid = job_seq.fetch_add(1);
         std::vector<RolloutTask> batch;
@@ -749,16 +757,16 @@ int main(int argc, char** argv) {
               t.family = fams[f].name;
               t.is_solvable = fams[f].solv;
               t.priority = (f + 1) * 10;
-              t.temp = temps[k];
+              t.temp = 1.0f;  // Frontier-Lab DAPO/DeepSeek-R1 uniform T=1.0 (zero temperature mismatch!)
               t.max_turns = 200;
-              t.max_new_t1 = 512;
-              t.max_new_tn = 512;
+              t.max_new_t1 = 1024;
+              t.max_new_tn = 1024;
               t.prompt_ids = gp;
               t.system_prompt = SYS_PROMPT;
               t.tools_json = TOOLS_JSON;
               t.prompt_text = up;
               t.setup_cmd = fams[f].setup;
-              t.grade_cmd = fams[f].solv ? "echo 1.0" : "echo 0.0";
+              t.grade_cmd = fams[f].grade;
               batch.push_back(std::move(t));
             }
           }

@@ -103,6 +103,8 @@ class FlightRecorder {
     tr.ts_ms = ts;
     tr.ep = ep;
     tr.ep.full_token_ids.clear();  // keep RAM tiny; keep full human-readable steps!
+    tr.ep.asst_mask.clear();
+    tr.ep.old_logps.clear();
     tr.n_toks = ep.full_token_ids.size();
     tr.n_steps = ep.steps.size();
     if (!dir_.empty()) {
