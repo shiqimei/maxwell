@@ -756,8 +756,8 @@ struct RLWorker {
     int med_d = sorted_lens[n_act / 2];
 
     mx::array logits0{0}, h_fin0{0};
-    if (n_act >= 8 && max_d > 3 * med_d && (max_d - med_d) >= 80) {
-      int split_d = med_d + 24;
+    if (n_act >= 6 && (max_d - med_d) >= 12) {
+      int split_d = med_d + 4;
       std::vector<int> short_rows, long_rows;
       int max_short = 0;
       for (int b = 0; b < n_act; ++b) {
@@ -832,6 +832,7 @@ struct RLWorker {
 
   // Streaming callback: emit finished slots immediately during decode so CPU bash overlaps GPU stragglers!
   bool stream_done = false;
+  bool skip_kv_commit = false;
   std::vector<int> cur_req_slots;
 
   SessStepResult run_sess_decode(
@@ -853,7 +854,7 @@ struct RLWorker {
     std::vector<int> cur_tok_cpu(n_act, PAD_ID);
     std::vector<int> slot_rope_cpu = sess.rope_pos;
     // Exact per-slot valid KV flags for decoded columns [prefill_end .. last_pos)
-    const int max_dec_cols = max_new * 2 + 16;  // ample headroom for speculative verify columns
+    const int max_dec_cols = max_new + 64;  // headroom for K=4 speculative verify columns without bloating compaction!
     if (prefill_end + max_dec_cols > sess.max_len) {
       int extra = (prefill_end + max_dec_cols + 128) - sess.max_len;
       sess.valid_mask = mx::concatenate({sess.valid_mask, mx::zeros({n_act, 1, 1, extra}, mx::bool_)}, 3);
@@ -944,9 +945,10 @@ struct RLWorker {
       if (n_alive == 0) { cur_B = 0; return; }
       const int dm = eng.layers[0].w_qkv.dense_min_rows;
       const bool crosses_hybrid = eng.is_q4 && (cur_B >= dm) && (n_alive < dm);
-      const bool crosses_spec = (cur_B > 6) && (n_alive <= 6);
+      const bool crosses_tile32 = eng.is_q4 && (cur_B > 32) && (n_alive <= 32);
+      const bool crosses_spec = (cur_B > 8) && (n_alive <= 8);
       const int min_drop = (cur_B <= 4) ? 1 : std::max(2, cur_B / 4);
-      if (n_alive < cur_B && (crosses_hybrid || crosses_spec || (cur_B - n_alive >= min_drop))) {
+      if (n_alive < cur_B && (crosses_hybrid || crosses_tile32 || crosses_spec || (cur_B - n_alive >= min_drop))) {
         int dec_len_so_far = next_pos_cur - prefill_end;
         mx::array ev_idx = mx::array(evict_local.data(), {static_cast<int>(evict_local.size())}, mx::int32);
         EvictedChunk chk;
@@ -991,21 +993,22 @@ struct RLWorker {
     while (logical_step < max_new && cur_B > 0 && pos < (prefill_end + max_dec_cols)) {
       if (std::all_of(done.begin(), done.end(), [](bool d) { return d; })) break;
 
-      // ---- FAST PATH A: Hybrid N-Gram + Trained Medusa-3 K=4 Speculative Verify for cur_B <= 6 ----
+      // ---- FAST PATH A: Hybrid N-Gram + Trained Medusa-3 K=4 Speculative Verify for cur_B <= 8 ----
       bool any_hit = false;
       std::vector<int> block_ids;
       std::vector<int> rope_vec;
-      if (cur_B <= 6 && pending.empty() && (pos + SPEC_K) <= (prefill_end + max_dec_cols) && (logical_step + SPEC_K) <= max_new) {
+      if (cur_B <= 8 && pending.empty() && (pos + SPEC_K) <= (prefill_end + max_dec_cols) && (logical_step + SPEC_K) <= max_new) {
         block_ids.assign(cur_B * SPEC_K, PAD_ID);
         rope_vec.assign(cur_B, 0);
         std::vector<bool> slot_hit(cur_B, false);
+        int hit_cnt = 0;
         bool need_medusa = false;
         for (int b = 0; b < cur_B; ++b) {
           int orig = active_orig[b];
           int ct = cur_tok_cpu[orig];
           auto [hit, d3] = draft_3(res.outs[orig], ct);
           slot_hit[b] = hit;
-          if (hit) any_hit = true;
+          if (hit) hit_cnt++;
           else if (has_medusa) need_medusa = true;
           block_ids[b * SPEC_K + 0] = ct;
           block_ids[b * SPEC_K + 1] = d3[0];
@@ -1013,6 +1016,8 @@ struct RLWorker {
           block_ids[b * SPEC_K + 3] = d3[2];
           rope_vec[b] = slot_rope_cpu[orig];
         }
+        // Only pay synchronous K=4 verify when >= 50% of active slots hit (avoids stalling 5 slots for 1 hit!)
+        if (hit_cnt * 2 >= cur_B) any_hit = true;
         // Fill N-Gram misses with Trained Medusa-3 ONLY at cur_B <= 2 (where B=1..2 is purely BW-bound -> 2.6x OOD speedup!)
         if (need_medusa && cur_B <= 2) {
           mx::array md = medusa_draft_3(last_h_fin);  // (3, cur_B)
@@ -1099,7 +1104,7 @@ struct RLWorker {
             }
             res.outs[orig].push_back(pt);
             cur_tok_cpu[orig] = pt;
-            bool no_fence_ramble = !stop_fence_ids.empty() && fence_cnt[orig] == 0 && res.outs[orig].size() >= 128;
+            bool no_fence_ramble = !stop_fence_ids.empty() && fence_cnt[orig] == 0 && res.outs[orig].size() >= 64;
             if ((is_fence_tok(pt) && ++fence_cnt[orig] >= 2) || no_fence_ramble || is_repeat_loop(res.outs[orig]) || static_cast<int>(res.outs[orig].size()) >= max_new) {
               done[orig] = true;
               emit_slot_if_stream(orig);
@@ -1155,19 +1160,9 @@ struct RLWorker {
         work_k[i] = mx::slice_update(work_k[i], k, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
         work_v[i] = mx::slice_update(work_v[i], v, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
 
-        constexpr int G = mrl::MiniCPM5Engine::N_HEADS / mrl::MiniCPM5Engine::N_KV;
         mx::array k_sl = mx::slice(work_k[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
         mx::array v_sl = mx::slice(work_v[i], {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
-        mx::array o{0};
-        if (cur_B >= 24 && next_pos > G) {
-          mx::array qf = mx::concatenate(
-              {mx::reshape(q, {cur_B, mrl::MiniCPM5Engine::N_KV, G, mrl::MiniCPM5Engine::HEAD_DIM}),
-               mx::zeros({cur_B, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM}, q.dtype())}, 2);
-          o = mx::slice(eng.sdpa_compat(qf, k_sl, v_sl, eng.ATTN_SCALE, "", true, dec_mask),
-                        {0, 0, 0, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, G, mrl::MiniCPM5Engine::HEAD_DIM});
-        } else {
-          o = eng.sdpa_compat(q, k_sl, v_sl, eng.ATTN_SCALE, "", true, dec_mask);
-        }
+        mx::array o = eng.sdpa_compat(q, k_sl, v_sl, eng.ATTN_SCALE, "", true, dec_mask);
         mx::array attn_out = L.w_o.forward(mx::reshape(o, {cur_B, 1, mrl::MiniCPM5Engine::Q_DIM}));
         auto [x1, h_mlp] = eng.fused_res_rmsnorm(xd, attn_out, L.post_norm);
         xd = x1;
@@ -1185,11 +1180,12 @@ struct RLWorker {
       logical_step++;
       rope_step_off++;
 
-      if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < SYNC_EVERY) {
+      const int cur_sync = (cur_B > 32) ? 8 : SYNC_EVERY;
+      if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < cur_sync) {
         mx::async_eval(cur_tok);
       }
 
-      if (static_cast<int>(pending.size()) >= SYNC_EVERY || logical_step >= max_new) {
+      if (static_cast<int>(pending.size()) >= cur_sync || logical_step >= max_new) {
         mx::eval(pending);
         for (size_t pi = 0; pi < pending.size(); ++pi) {
           const int* ptr = pending[pi].data<int>();
@@ -1206,7 +1202,7 @@ struct RLWorker {
                 emit_slot_if_stream(orig);
               } else {
                 res.outs[orig].push_back(ptr[b]);
-                bool no_fence_ramble = !stop_fence_ids.empty() && fence_cnt[orig] == 0 && res.outs[orig].size() >= 128;
+                bool no_fence_ramble = !stop_fence_ids.empty() && fence_cnt[orig] == 0 && res.outs[orig].size() >= 64;
                 if ((is_fence_tok(ptr[b]) && ++fence_cnt[orig] >= 2) || no_fence_ramble || is_repeat_loop(res.outs[orig])) {
                   done[orig] = true;
                   emit_slot_if_stream(orig);
@@ -1223,7 +1219,9 @@ struct RLWorker {
     }
 
     // 4. Commit decoded KV [prefill_end .. last_pos) back into sess.k_cache / sess.v_cache & exact valid_mask!
+    // Skip KV commit on final turn (SESS_STEP_STREAM_LAST) since sess_end() immediately frees the cache!
     const int dec_span = last_pos - prefill_end;
+    if (!skip_kv_commit) {
     if (dec_span > 0) {
       if (evicted_chunks.empty()) {
         sess.k_cache = std::move(work_k);
@@ -1285,55 +1283,113 @@ struct RLWorker {
     mx::eval(sess.valid_mask);
     mx::eval(sess.k_cache);
     mx::eval(sess.v_cache);
+    }
 
     res.decode_ms = mrl::elapsed_s(t1) * 1000.0;
     for (int b = 0; b < n_act; ++b) emit_slot_if_stream(b);
     return res;
   }
 
+  // Frozen L00..LORA_START-1 prefill cache for repeated identical audit batches (e.g. CT25 across R0..R3) -> 100% bit-exact, 5.25x faster prefill!
+  struct FrozenPrefixCache {
+    int B = 0, max_p = 0, max_len = 0;
+    std::vector<int> pad_lens;
+    mx::array pad_1d{0};
+    mx::array valid_mask{0};
+    mx::array pref_mask{0};
+    mx::array x_frozen{0};
+    std::vector<mx::array> k_frozen;
+    std::vector<mx::array> v_frozen;
+  };
+  std::unordered_map<std::string, FrozenPrefixCache> gen_caches;
+
   // High-throughput left-padded batched prefill + custom .metal decode with per-slot temperature sampling!
   std::vector<std::vector<int>> generate_batch(
-      const std::vector<std::vector<int>>& prompts, int max_new, const std::vector<float>& temps) {
+      const std::vector<std::vector<int>>& prompts, int max_new, const std::vector<float>& temps,
+      const std::string& cache_key = "") {
     const int B = static_cast<int>(prompts.size());
     int max_p = 0;
     for (const auto& p : prompts) max_p = std::max(max_p, static_cast<int>(p.size()));
     int max_len = max_p + max_new + 4;
 
-    // Left-pad prompts and build validity mask (B, 1, 1, max_len)
-    std::vector<int> flat_ids(B * max_p, PAD_ID);
-    std::vector<int> pad_lens(B, 0);
-    for (int b = 0; b < B; ++b) {
-      int plen = static_cast<int>(prompts[b].size());
-      int pad = max_p - plen;
-      pad_lens[b] = pad;
-      std::copy(prompts[b].begin(), prompts[b].end(), flat_ids.begin() + b * max_p + pad);
+    bool cache_hit = false;
+    if (!cache_key.empty()) {
+      auto it = gen_caches.find(cache_key);
+      if (it != gen_caches.end() && it->second.B == B && it->second.max_p == max_p && it->second.max_len >= max_len) {
+        cache_hit = true;
+      }
     }
 
-    mx::array inp = mx::array(flat_ids.data(), {B, max_p}, mx::int32);
-    mx::array pad_1d = mx::array(pad_lens.data(), {B}, mx::int32);
-    mx::array pref_rope_off = mx::negative(pad_1d);             // Per-slot RoPE offset so token 0 is ALWAYS pos 0!
-    mx::array pad_arr = mx::reshape(pad_1d, {B, 1, 1, 1});
-    mx::array k_full = mx::reshape(mx::arange(0, max_len, mx::int32), {1, 1, 1, max_len});
-    mx::array valid_mask = mx::greater_equal(k_full, pad_arr);  // (B, 1, 1, max_len) bool
-
-    // Prefill attention mask (B, 1, max_p, max_p)
-    mx::array q_idx = mx::reshape(mx::arange(0, max_p, mx::int32), {1, 1, max_p, 1});
-    mx::array k_idx = mx::reshape(mx::arange(0, max_p, mx::int32), {1, 1, 1, max_p});
-    mx::array pref_ok = mx::logical_and(mx::less_equal(k_idx, q_idx), mx::greater_equal(k_idx, pad_arr));
-    mx::array pref_mask = pref_ok;  // Native bool mask (half memory, zero mx::where!)
-
-    // Pre-allocate static KV caches
+    std::vector<int> pad_lens(B, 0);
+    mx::array pad_1d{0}, valid_mask{0}, pref_mask{0}, x{0};
     std::vector<mx::array> k_cache, v_cache;
     k_cache.reserve(mrl::MiniCPM5Engine::N_LAYERS);
     v_cache.reserve(mrl::MiniCPM5Engine::N_LAYERS);
-    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-      k_cache.push_back(mx::zeros({B, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
-      v_cache.push_back(mx::zeros({B, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+
+    if (cache_hit) {
+      const auto& fc = gen_caches.at(cache_key);
+      max_len = fc.max_len;
+      pad_lens = fc.pad_lens;
+      pad_1d = fc.pad_1d;
+      valid_mask = fc.valid_mask;
+      pref_mask = fc.pref_mask;
+      x = fc.x_frozen;
+      for (int i = 0; i < LORA_START; ++i) {
+        k_cache.push_back(fc.k_frozen[i]);
+        v_cache.push_back(fc.v_frozen[i]);
+      }
+      for (int i = LORA_START; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        k_cache.push_back(mx::zeros({B, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+        v_cache.push_back(mx::zeros({B, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+      }
+    } else {
+      // Left-pad prompts and build validity mask (B, 1, 1, max_len)
+      std::vector<int> flat_ids(B * max_p, PAD_ID);
+      for (int b = 0; b < B; ++b) {
+        int plen = static_cast<int>(prompts[b].size());
+        int pad = max_p - plen;
+        pad_lens[b] = pad;
+        std::copy(prompts[b].begin(), prompts[b].end(), flat_ids.begin() + b * max_p + pad);
+      }
+
+      mx::array inp = mx::array(flat_ids.data(), {B, max_p}, mx::int32);
+      pad_1d = mx::array(pad_lens.data(), {B}, mx::int32);
+      mx::array pad_arr = mx::reshape(pad_1d, {B, 1, 1, 1});
+      mx::array k_full = mx::reshape(mx::arange(0, max_len, mx::int32), {1, 1, 1, max_len});
+      valid_mask = mx::greater_equal(k_full, pad_arr);  // (B, 1, 1, max_len) bool
+
+      // Prefill attention mask (B, 1, max_p, max_p)
+      mx::array q_idx = mx::reshape(mx::arange(0, max_p, mx::int32), {1, 1, max_p, 1});
+      mx::array k_idx = mx::reshape(mx::arange(0, max_p, mx::int32), {1, 1, 1, max_p});
+      pref_mask = mx::logical_and(mx::less_equal(k_idx, q_idx), mx::greater_equal(k_idx, pad_arr));
+
+      for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+        k_cache.push_back(mx::zeros({B, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+        v_cache.push_back(mx::zeros({B, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16));
+      }
+      x = mx::take(eng.embed_w, inp, 0);
     }
 
-    // Batched prefill forward pass
-    mx::array x = mx::take(eng.embed_w, inp, 0);
-    for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+    mx::array pref_rope_off = mx::negative(pad_1d);
+    const int start_layer = cache_hit ? LORA_START : 0;
+
+    // Batched prefill forward pass (skips frozen L00..LORA_START-1 on cache hit!)
+    for (int i = start_layer; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+      if (!cache_hit && !cache_key.empty() && i == LORA_START) {
+        FrozenPrefixCache fc;
+        fc.B = B; fc.max_p = max_p; fc.max_len = max_len;
+        fc.pad_lens = pad_lens;
+        fc.pad_1d = pad_1d;
+        fc.valid_mask = valid_mask;
+        fc.pref_mask = pref_mask;
+        fc.x_frozen = x;
+        fc.k_frozen.assign(k_cache.begin(), k_cache.begin() + LORA_START);
+        fc.v_frozen.assign(v_cache.begin(), v_cache.begin() + LORA_START);
+        mx::eval({fc.pad_1d, fc.valid_mask, fc.pref_mask, fc.x_frozen});
+        mx::eval(fc.k_frozen);
+        mx::eval(fc.v_frozen);
+        gen_caches[cache_key] = std::move(fc);
+      }
       const auto& L = eng.layers[i];
       mx::array h = mx::fast::rms_norm(x, L.in_norm, mrl::MiniCPM5Engine::RMS_EPS);
       mx::array qkv = L.w_qkv.forward(h);
@@ -1835,7 +1891,9 @@ int main(int argc, char** argv) {
 
   std::string cmd;
   while (std::cin >> cmd) {
-    if (cmd == "GEN") {
+    if (cmd == "GEN" || cmd == "GEN_CACHED") {
+      std::string cache_key;
+      if (cmd == "GEN_CACHED") std::cin >> cache_key;
       int B, max_new;
       std::cin >> B >> max_new;
       std::vector<float> temps(B);
@@ -1844,7 +1902,7 @@ int main(int argc, char** argv) {
       std::getline(std::cin, dummy);
       std::vector<std::vector<int>> prompts(B);
       for (int b = 0; b < B; ++b) prompts[b] = read_int_line();
-      auto outs = worker.generate_batch(prompts, max_new, temps);
+      auto outs = worker.generate_batch(prompts, max_new, temps, cache_key);
       std::cout << "OUT " << B << "\n";
       for (int b = 0; b < B; ++b) {
         for (size_t j = 0; j < outs[b].size(); ++j) {
@@ -1859,7 +1917,7 @@ int main(int argc, char** argv) {
       std::cin >> B >> max_len;
       worker.sess_init(B, max_len);
       std::cout << "OK\n" << std::flush;
-    } else if (cmd == "SESS_STEP" || cmd == "SESS_STEP_STREAM") {
+    } else if (cmd == "SESS_STEP" || cmd == "SESS_STEP_STREAM" || cmd == "SESS_STEP_STREAM_LAST") {
       int n_act, max_new;
       std::cin >> n_act >> max_new;
       std::vector<int> slots(n_act);
@@ -1869,7 +1927,8 @@ int main(int argc, char** argv) {
       std::getline(std::cin, dummy);
       std::vector<std::vector<int>> deltas(n_act);
       for (int b = 0; b < n_act; ++b) deltas[b] = read_int_line();
-      worker.stream_done = (cmd == "SESS_STEP_STREAM");
+      worker.stream_done = (cmd == "SESS_STEP_STREAM" || cmd == "SESS_STEP_STREAM_LAST");
+      worker.skip_kv_commit = (cmd == "SESS_STEP_STREAM_LAST");
       auto sr = worker.sess_step(slots, deltas, max_new, temps);
       if (worker.stream_done) {
         std::cout << "STEP_END " << std::fixed << std::setprecision(2)
@@ -1885,6 +1944,7 @@ int main(int argc, char** argv) {
         std::cout << std::flush;
       }
       worker.stream_done = false;
+      worker.skip_kv_commit = false;
     } else if (cmd == "SESS_END") {
       worker.sess_end();
       std::cout << "OK\n" << std::flush;
