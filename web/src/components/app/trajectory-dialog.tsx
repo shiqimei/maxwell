@@ -110,6 +110,7 @@ function TrajectoryBody({ trial: tr, scrollRef }: { trial: Trial; scrollRef: Rea
   const steps = useMemo(() => tr.steps ?? [], [tr.steps]);
   const toolCalls = steps.filter((s) => s.bash_cmd).length;
   const failed = steps.filter((s) => s.bash_cmd && s.exit_code !== 0).length;
+  const repeated = Math.max(0, toolCalls - tr.unique_probes);
   const noCmd = steps.filter((s, i) => !s.bash_cmd && i !== steps.length - 1).length;
   const [filter, setFilter] = useState<StepFilter>("all");
 
@@ -126,9 +127,14 @@ function TrajectoryBody({ trial: tr, scrollRef }: { trial: Trial; scrollRef: Rea
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
         <Field label={t("col.reward")} hint={t("hint.reward")}><Reward value={tr.reward} /></Field>
         <Field label={t("col.holdout")} hint={t("hint.holdout")}>{pct(tr.frac)}</Field>
-        <Field label={t("traj.toolCalls")}>
+        <Field label={t("traj.toolCalls")} hint={t("traj.toolCallsHint")}>
           {toolCalls}
-          {failed ? <span className="ml-1 text-destructive">({t("traj.failed", { n: failed })})</span> : null}
+          {repeated > 0 || failed > 0 ? (
+            <div className="mt-0.5 flex flex-wrap gap-x-2 text-[11px] font-normal">
+              {repeated > 0 ? <span className="text-amber-700 dark:text-amber-400">{t("traj.repeated", { n: repeated })}</span> : null}
+              {failed > 0 ? <span className="text-destructive">{t("traj.failed", { n: failed })}</span> : null}
+            </div>
+          ) : null}
         </Field>
         <Field label={t("traj.tokens")}>{num(tr.n_toks)}</Field>
         <Field label={t("col.duration")}>{duration(tr.wall_s)}</Field>
@@ -264,7 +270,6 @@ function Behaviour({ trial: tr }: { trial: Trial }) {
   if (tr.pivoted) items.push({ label: t("traj.pivoted"), className: tone.info, hint: t("traj.pivotedHint") });
   if (tr.said_done) items.push({ label: t("traj.saidDone"), className: "", hint: t("traj.saidDoneHint") });
   if (tr.said_unknown) items.push({ label: t("traj.saidUnknown"), className: "", hint: t("traj.saidUnknownHint") });
-  if (tr.unique_probes > 0) items.push({ label: t("traj.probes", { n: tr.unique_probes }), className: "", hint: t("hint.probes") });
   if (!items.length) return null;
   return (
     <div className="flex flex-wrap gap-1.5">
