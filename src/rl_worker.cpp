@@ -90,28 +90,25 @@ struct RLWorker {
     if (ngram3_table.size() > 65536) ngram3_table.clear();
   }
 
-  std::array<int, 3> draft_3(const std::vector<int>& hist, int cur_t) const {
+  std::pair<bool, std::array<int, 3>> draft_3(const std::vector<int>& hist, int cur_t) const {
     const int n = static_cast<int>(hist.size());
-    // 1. Check self-history exact 3-gram/2-gram match first (most recent match wins!)
     if (n >= 4) {
       int p1 = hist[n - 2], p2 = cur_t;
       for (int i = n - 4; i >= std::max(0, n - 512); --i) {
         if (hist[i] == p1 && hist[i + 1] == p2 && i + 4 < n) {
-          return {hist[i + 2], hist[i + 3], hist[i + 4]};
+          return {true, {hist[i + 2], hist[i + 3], hist[i + 4]}};
         }
       }
     }
-    // 2. Check cross-slot 3-gram table (captures shared bash/python idioms across all 48 rollouts!)
     if (n >= 3) {
       auto it3 = ngram3_table.find(key3(hist[n - 3], hist[n - 2], cur_t));
-      if (it3 != ngram3_table.end()) return it3->second;
+      if (it3 != ngram3_table.end()) return {true, it3->second};
     }
-    // 3. Fallback to cross-slot 2-gram table
     if (n >= 2) {
       auto it2 = ngram2_table.find(key2(hist[n - 2], cur_t));
-      if (it2 != ngram2_table.end()) return it2->second;
+      if (it2 != ngram2_table.end()) return {true, it2->second};
     }
-    return {cur_t, cur_t, cur_t};
+    return {false, {cur_t, cur_t, cur_t}};
   }
 
   // Optional tool-fence stop token IDs (stop slot on 2nd occurrence, i.e. closing ``` of bash block)
@@ -956,20 +953,26 @@ struct RLWorker {
     while (logical_step < max_new && cur_B > 0 && pos < (prefill_end + max_dec_cols)) {
       if (std::all_of(done.begin(), done.end(), [](bool d) { return d; })) break;
 
-      // ---- FAST PATH A: K=4 Cross-Slot N-Gram Speculative Verify when cur_B <= 6 (compute-for-bandwidth!) ----
+      // ---- FAST PATH A: Hit-Gated K=4 Speculative Verify for cur_B <= 6 (ONLY runs K=4 when N-Gram hits!) ----
+      bool any_hit = false;
+      std::vector<int> block_ids;
+      std::vector<int> rope_vec;
       if (cur_B <= 6 && pending.empty() && (pos + SPEC_K) <= (prefill_end + max_dec_cols) && (logical_step + SPEC_K) <= max_new) {
-        std::vector<int> block_ids(cur_B * SPEC_K, PAD_ID);
-        std::vector<int> rope_vec(cur_B, 0);
+        block_ids.assign(cur_B * SPEC_K, PAD_ID);
+        rope_vec.assign(cur_B, 0);
         for (int b = 0; b < cur_B; ++b) {
           int orig = active_orig[b];
           int ct = cur_tok_cpu[orig];
-          auto d3 = draft_3(res.outs[orig], ct);
+          auto [hit, d3] = draft_3(res.outs[orig], ct);
+          if (hit) any_hit = true;
           block_ids[b * SPEC_K + 0] = ct;
           block_ids[b * SPEC_K + 1] = d3[0];
           block_ids[b * SPEC_K + 2] = d3[1];
           block_ids[b * SPEC_K + 3] = d3[2];
           rope_vec[b] = slot_rope_cpu[orig];
         }
+      }
+      if (any_hit) {
         mx::array inp_blk = mx::array(block_ids.data(), {cur_B, SPEC_K}, mx::int32);
         mx::array spec_rope_off = mx::array(rope_vec.data(), {cur_B}, mx::int32);
         int next_pos = pos + SPEC_K;
@@ -1333,18 +1336,21 @@ struct RLWorker {
 
       std::optional<mx::array> dec_mask = std::nullopt;
       if (has_padding) {
-        mx::array kv = mx::slice(valid_mask, {0, 0, 0, 0}, {cur_B, 1, 1, next_pos});
-        dec_mask = mx::where(kv, mx::array(0.0f, mx::bfloat16), mx::array(-1e9f, mx::bfloat16));
+        dec_mask = mx::slice(valid_mask, {0, 0, 0, 0}, {cur_B, 1, 1, next_pos});
       }
 
       for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
         const auto& L = eng.layers[i];
         mx::array qkv = L.w_qkv.forward(hd);
-        mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {cur_B, 1, mrl::MiniCPM5Engine::Q_DIM}), {cur_B, 1, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-        mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {cur_B, 1, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {cur_B, 1, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-        mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {cur_B, 1, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {cur_B, 1, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
-        q = mx::fast::rope(q, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, dec_rope_off);
-        k = mx::fast::rope(k, mrl::MiniCPM5Engine::HEAD_DIM, false, mrl::MiniCPM5Engine::ROPE_BASE, 1.0f, dec_rope_off);
+        auto qkv_outs = eng.qkv_rope_kernel(
+            {qkv, dec_rope_off},
+            {{cur_B, mrl::MiniCPM5Engine::N_HEADS, 1, mrl::MiniCPM5Engine::HEAD_DIM},
+             {cur_B, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM},
+             {cur_B, mrl::MiniCPM5Engine::N_KV, 1, mrl::MiniCPM5Engine::HEAD_DIM}},
+            {qkv.dtype(), qkv.dtype(), qkv.dtype()},
+            {cur_B * 20 * 64, 1, 1}, {256, 1, 1},
+            {{"T", qkv.dtype()}}, std::nullopt, false, {});
+        mx::array q = qkv_outs[0], k = qkv_outs[1], v = qkv_outs[2];
         k_cache[i] = mx::slice_update(k_cache[i], k, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
         v_cache[i] = mx::slice_update(v_cache[i], v, {0, 0, pos, 0}, {cur_B, mrl::MiniCPM5Engine::N_KV, next_pos, mrl::MiniCPM5Engine::HEAD_DIM});
 
@@ -1820,6 +1826,13 @@ int main(int argc, char** argv) {
       std::cin >> k;
       worker.stop_fence_ids.resize(k);
       for (int i = 0; i < k; ++i) std::cin >> worker.stop_fence_ids[i];
+      std::cout << "OK\n" << std::flush;
+    } else if (cmd == "WARM_NGRAMS") {
+      int n_lines;
+      std::cin >> n_lines;
+      std::string dummy;
+      std::getline(std::cin, dummy);
+      for (int l = 0; l < n_lines; ++l) worker.index_ngrams(read_int_line());
       std::cout << "OK\n" << std::flush;
     } else if (cmd == "SAVE_LORA") {
       std::string p;
