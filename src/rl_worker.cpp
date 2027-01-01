@@ -661,7 +661,7 @@ struct RLWorker {
     int med_d = sorted_lens[n_act / 2];
 
     mx::array logits0{0};
-    if (n_act >= 8 && max_d > 2 * med_d && (max_d - med_d) >= 48) {
+    if (n_act >= 8 && max_d > 3 * med_d && (max_d - med_d) >= 80) {
       int split_d = med_d + 24;
       std::vector<int> short_rows, long_rows;
       int max_short = 0;
@@ -859,7 +859,8 @@ struct RLWorker {
                 done[orig] = true;
               } else {
                 res.outs[orig].push_back(ptr[b]);
-                if ((is_fence_tok(ptr[b]) && ++fence_cnt[orig] >= 2) || is_repeat_loop(res.outs[orig])) {
+                bool no_fence_ramble = !stop_fence_ids.empty() && fence_cnt[orig] == 0 && res.outs[orig].size() >= 128;
+                if ((is_fence_tok(ptr[b]) && ++fence_cnt[orig] >= 2) || no_fence_ramble || is_repeat_loop(res.outs[orig])) {
                   done[orig] = true;
                 }
               }
