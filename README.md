@@ -59,7 +59,7 @@ Full logs: [`benchmarks/e2e_history.jsonl`](benchmarks/e2e_history.jsonl) (E2E &
 # 1. Build pure C++20 Maxwell binaries (Jarvis M4 Pro & Mac Mini M4)
 make
 
-# 2. Run 5-family 240-rollout continuous pipeline benchmark + live Harbor Web UI (http://<host>:9102/)
+# 2. Run 5-family 240-rollout continuous pipeline benchmark + REST API on :9102 (Web UI: MAXWELL_API=http://127.0.0.1:9102 make web-dev → http://<host>:5174/)
 ./build/maxwell --bench-pipeline --http-port 9102 --tick 16
 
 # 3. Start live Maxwell RaaS daemon: TCP TaskQueue (:9100) + OpenAI /v1/responses HTTP (:9102 for Pi agent)
@@ -84,5 +84,5 @@ echo "ADD_WORKER mac3 192.168.1.140 9101 16" | nc 127.0.0.1 9100
 - [`src/raas_audit.hpp`](src/raas_audit.hpp) — `AuditService` (`GEN_CACHED` zero-regression gate + `<10ms` in-RAM LoRA rollback)
 - [`src/raas_store.hpp`](src/raas_store.hpp) — `FlightRecorder` (`trajectories.jsonl`/`train_log.jsonl`), atomic `CheckpointManager` (`--resume`), and `FrontierTelemetry`
 - [`src/raas_http.hpp`](src/raas_http.hpp) — OpenAI Responses RFC (`/v1/responses`), `/v1/chat/completions`, Prometheus `/metrics` & `/metrics.json` with Prefix-KV pre-warming for `pi` agent
-- [`web/index.html`](web/index.html) — Harbor-extended Maxwell Web UI (`Pipeline`, `Datasets`, `Tasks`, `Jobs`, `Trials` + multi-turn Agent Trajectory Inspector, served directly at `/` on `:9102`)
-- [`src/raas_server.cpp`](src/raas_server.cpp) — Main `maxwell` entry point (`--bench-pipeline`, `--bench-144`, `--port`, `--http-port`, `--web-dir`)
+- [`web/`](web/) — Harbor-extended Maxwell Web UI (`Pipeline`, `Datasets`, `Tasks`, `Jobs`, `Trials` + multi-turn Agent Trajectory Inspector). Standalone Vite server with HMR, decoupled from the C++ API server: `make web-dev` (or `cd web && npm install && npm run dev`) serves `http://<host>:5174/` and proxies `/api` + `/metrics` to `MAXWELL_API` (default `http://127.0.0.1:5173`). The C++ `maxwell --http-port` serves only the REST API (`/api/*`, `/metrics`, `/v1/*`).
+- [`src/raas_server.cpp`](src/raas_server.cpp) — Main `maxwell` entry point (`--bench-pipeline`, `--bench-144`, `--port`, `--http-port`)

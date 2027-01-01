@@ -242,7 +242,6 @@ int main(int argc, char** argv) {
   std::string peer_host = "shiqi@192.168.1.132";
   std::string prompt_file = "/tmp/metal_rl_cluster/benchmarks/lookup.ids";
   std::string ckpt_dir = "/tmp/maxwell/runs/latest";
-  std::string web_dir = "/tmp/maxwell/web";
   bool resume = false;
   bool bench_144 = false;
   bool bench_pipeline = false;
@@ -272,7 +271,6 @@ int main(int argc, char** argv) {
     else if (a == "--mini-slots" && i + 1 < argc) mini_slots = std::stoi(argv[++i]);
     else if (a == "--tick" && i + 1 < argc) tick_steps = std::stoi(argv[++i]);
     else if (a == "--checkpoint-dir" && i + 1 < argc) ckpt_dir = argv[++i];
-    else if (a == "--web-dir" && i + 1 < argc) web_dir = argv[++i];
     else if (a == "--no-checkpoint") ckpt_dir.clear();
     else if (a == "--resume") resume = true;
   }
@@ -438,16 +436,8 @@ int main(int argc, char** argv) {
       }
       return pm.str();
     });
-    // Harbor-Extended Maxwell Web UI & REST API (/, /api/pipeline, /api/datasets, /api/tasks, /api/jobs, /api/trials, /api/trials/<id>)
+    // Harbor-Extended Maxwell REST API — UI is served separately by web/ (Vite) (/api/pipeline, /api/datasets, /api/tasks, /api/jobs, /api/trials, /api/trials/<id>)
     http_srv->set_api_callback([&](const std::string& path) -> std::pair<std::string, std::string> {
-      if (path == "/" || path == "/index.html") {
-        std::string fpath = web_dir + "/index.html";
-        if (!std::filesystem::exists(fpath)) fpath = "web/index.html";
-        std::ifstream ifs(fpath, std::ios::binary);
-        if (!ifs) return {"text/plain", "Maxwell Web UI not found at " + fpath};
-        std::string html((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        return {"text/html; charset=utf-8", std::move(html)};
-      }
       if (path == "/api/pipeline") {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
         std::lock_guard<std::mutex> lk(nodes_mu);

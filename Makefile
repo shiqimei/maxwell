@@ -132,3 +132,14 @@ test-gqa-mma: build/test_gqa_mma
 build/test_orpo_overlap: tests/orpo_overlap.cpp src/engine.hpp src/orpo_pairs.hpp src/work.hpp src/kernels.hpp src/distributed.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) -o $@
+
+# Web UI (standalone Vite server w/ HMR on :5174, proxies /api + /metrics to MAXWELL_API)
+.PHONY: web-dev web-build web-preview
+web/node_modules: web/package.json
+	cd web && npm install --no-audit --no-fund
+web-dev: web/node_modules
+	cd web && npm run dev
+web-build: web/node_modules
+	cd web && npm run build
+web-preview: web-build
+	cd web && npm run preview

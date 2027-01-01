@@ -404,7 +404,14 @@ class OpenAIHttpServer {
       size_t off = (first_line[0] == 'H') ? 5 : 4;
       size_t sp = first_line.find(' ', off);
       std::string path = (sp != std::string::npos) ? first_line.substr(off, sp - off) : "/";
-      if (path == "/" || path == "/index.html" || path.rfind("/api/", 0) == 0) {
+      if (path == "/" || path == "/index.html") {
+        send_http(cfd, "200 OK", "text/plain; charset=utf-8",
+                  "Maxwell RaaS API server (REST: /api/*, /metrics, /v1/*).\n"
+                  "The Web UI is served separately: cd web && npm install && npm run dev  (http://<host>:5174/)\n");
+        close(cfd);
+        return;
+      }
+      if (path.rfind("/api/", 0) == 0) {
         auto [ctype, payload] = api_cb_(path);
         if (!payload.empty()) {
           send_http(cfd, "200 OK", ctype.c_str(), payload);
