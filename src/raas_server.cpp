@@ -325,6 +325,78 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
             std::fprintf(fp, "OK ENQUEUED %zu\n", cnt);
           }
           std::fflush(fp);
+        } else if (cmd == "RUN_TRAIN_FILE") {
+          // Format per line (TSV): family \t task_id \t is_solvable(1/0) \t prompt_b64 \t setup_b64 \t grade_b64
+          // Syntax: RUN_TRAIN_FILE <path> [k_group=8] [epochs=1]
+          std::string path;
+          int k_grp = 8, n_ep = 1;
+          iss >> path;
+          if (!(iss >> k_grp)) k_grp = 8;
+          if (!(iss >> n_ep)) n_ep = 1;
+          k_grp = std::clamp(k_grp, 2, 16);
+          n_ep = std::clamp(n_ep, 1, 20);
+          std::ifstream tfs(path);
+          if (!tfs) {
+            std::fprintf(fp, "ERR cannot open %s\n", path.c_str());
+          } else {
+            struct RawRow { std::string fam, tid, prompt, setup, grade; bool solv; };
+            std::vector<RawRow> rows;
+            std::string tline;
+            while (std::getline(tfs, tline)) {
+              if (tline.empty() || tline[0] == '#') continue;
+              std::vector<std::string> cols;
+              size_t p0 = 0;
+              while (true) {
+                size_t tab = tline.find('\t', p0);
+                if (tab == std::string::npos) { cols.push_back(tline.substr(p0)); break; }
+                cols.push_back(tline.substr(p0, tab - p0));
+                p0 = tab + 1;
+              }
+              if (cols.size() < 6) continue;
+              rows.push_back({cols[0], cols[1], b64_decode(cols[3]), b64_decode(cols[4]), b64_decode(cols[5]), cols[2] != "0"});
+            }
+            const std::string tools_j =
+                "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a bash command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}},"
+                "{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"description\":\"Search the web for facts, formulas, documentation, or references\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}},"
+                "{\"type\":\"function\",\"function\":{\"name\":\"web_fetch\",\"description\":\"Fetch and read the clean text content of a web page URL\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}}}]";
+            std::vector<RolloutTask> ttasks;
+            ttasks.reserve(rows.size() * k_grp * n_ep);
+            std::mt19937 rng(20270102);
+            for (int ep = 1; ep <= n_ep; ++ep) {
+              std::vector<size_t> order(rows.size());
+              for (size_t i = 0; i < rows.size(); ++i) order[i] = i;
+              std::shuffle(order.begin(), order.end(), rng);
+              for (size_t idx : order) {
+                const auto& r = rows[idx];
+                auto pids = tok.apply_chat_template(sys_prompt, r.prompt, /*enable_thinking=*/true);
+                const std::string gid = "ep" + std::to_string(ep) + "_" + r.tid;
+                for (int k = 0; k < k_grp; ++k) {
+                  RolloutTask t;
+                  t.family = r.fam;
+                  t.task_id = gid + "_r" + std::to_string(k);
+                  t.group_id = gid;
+                  t.is_solvable = r.solv;
+                  t.is_eval = false;  // LIVE RLOO/DAPO TRAINING LANE!
+                  t.priority = 1;
+                  t.temp = 0.7f;
+                  t.max_turns = 20;
+                  t.max_new_t1 = 4096;
+                  t.max_new_tn = 4096;
+                  t.prompt_text = r.prompt;
+                  t.system_prompt = sys_prompt;
+                  t.tools_json = tools_j;
+                  t.prompt_ids = pids;
+                  t.setup_cmd = r.setup;
+                  t.grade_cmd = r.grade;
+                  ttasks.push_back(std::move(t));
+                }
+              }
+            }
+            size_t cnt = ttasks.size();
+            tq.push_batch(std::move(ttasks));
+            std::fprintf(fp, "OK ENQUEUED_TRAIN %zu (%zu tasks x K=%d x %d epochs)\n", cnt, rows.size(), k_grp, n_ep);
+          }
+          std::fflush(fp);
         } else if (cmd == "SET_LOOP") {
           int lp = 1, ls = 26, le = 34, lskv = 0;
           float la = 0.5f;
