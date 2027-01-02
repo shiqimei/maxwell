@@ -741,6 +741,21 @@ int main(int argc, char** argv) {
       }
       return {"application/json", ""};
     });
+    http_srv->set_post_stream_callback([&](int cfd, const std::string& path, const std::string& body) -> bool {
+      if (path.rfind("/api/sessions/", 0) == 0 && path.size() > 14) {
+        std::string rest = path.substr(14);
+        size_t sl = rest.find('/');
+        if (sl != std::string::npos && rest.substr(sl + 1) == "messages/stream") {
+          std::string sid = rest.substr(0, sl);
+          std::string content = http_json::extract_str_field(body, "content");
+          (void)session_mgr.send_message(
+              sid, content, SYS_PROMPT, tok, trainer.jarvis, sb,
+              recorder.current_head(), recorder.current_branch(), /*max_steps=*/6, /*temp=*/0.6f, cfd);
+          return true;
+        }
+      }
+      return false;
+    });
     http_srv->set_post_api_callback([&](const std::string& path, const std::string& body) -> std::string {
       if (path == "/api/sessions") {
         auto extract_s = [&](const std::string& key) -> std::string {

@@ -85,6 +85,10 @@ export function SessionsPage() {
   const [active, setActive] = useState<ChatSession | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [liveThink, setLiveThink] = useState("");
+  const [liveText, setLiveText] = useState("");
+  const [liveTools, setLiveTools] = useState<SessionToolTrace[]>([]);
+  const [runningTool, setRunningTool] = useState<{ name: string; arg: string } | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const fetchList = useCallback(async () => {
@@ -145,20 +149,23 @@ export function SessionsPage() {
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-  }, [active?.messages.length, sending]);
+  }, [active?.messages.length, sending, liveThink, liveText, liveTools.length, runningTool]);
 
   const handleSend = async (overrideText?: string) => {
     const content = (overrideText ?? draft).trim();
     if (!content || sending) return;
     setSending(true);
     setDraft("");
+    setLiveThink("");
+    setLiveText("");
+    setLiveTools([]);
+    setRunningTool(null);
     try {
       let target = active;
       if (!target) {
         target = await createSession();
         if (!target) return;
       }
-      // Optimistic user bubble
       setActive((prev) =>
         prev
           ? {
@@ -167,22 +174,65 @@ export function SessionsPage() {
             }
           : prev,
       );
-      const r = await fetch(`/api/sessions/${encodeURIComponent(target.id)}/messages`, {
+      const r = await fetch(`/api/sessions/${encodeURIComponent(target.id)}/messages/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content }),
       });
-      const updated = (await r.json()) as ChatSession & { error?: string };
-      if (updated.error) {
-        toast.error(updated.error);
-      } else {
-        setActive(updated);
-        await fetchList();
+      if (!r.ok || !r.body) {
+        toast.error("Stream request failed");
+        return;
+      }
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let curEv = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let dataLine = "";
+          curEv = "";
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event: ")) curEv = line.slice(7).trim();
+            else if (line.startsWith("data: ")) dataLine = line.slice(6);
+          }
+          if (!dataLine) continue;
+          try {
+            const payload = JSON.parse(dataLine);
+            if (curEv === "think_delta" && payload.delta) {
+              setLiveThink((prev) => prev + payload.delta);
+            } else if (curEv === "text_delta" && payload.delta) {
+              setLiveText((prev) => prev + payload.delta);
+            } else if (curEv === "tool_start") {
+              setRunningTool({ name: payload.name, arg: payload.arg });
+            } else if (curEv === "tool_done") {
+              setRunningTool(null);
+              setLiveTools((prev) => [...prev, payload as SessionToolTrace]);
+            } else if (curEv === "done") {
+              setActive(payload as ChatSession);
+              setLiveThink("");
+              setLiveText("");
+              setLiveTools([]);
+              setRunningTool(null);
+              await fetchList();
+            } else if (curEv === "error") {
+              toast.error(payload.error || "Session error");
+            }
+          } catch {
+            /* ignore malformed partial frame */
+          }
+        }
       }
     } catch {
       toast.error("Failed to reach Maxwell inference server");
     } finally {
       setSending(false);
+      setRunningTool(null);
     }
   };
 
@@ -324,9 +374,40 @@ export function SessionsPage() {
                 ),
               )}
               {sending ? (
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <Loader2 className="size-3.5 animate-spin" />
-                  <span>Running MiniCPM5-2B + sandbox tools...</span>
+                <div className="space-y-2.5">
+                  {liveThink ? <ThinkingBlock text={liveThink} /> : null}
+                  {liveTools.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {liveTools.map((tr, ti) => (
+                        <CollapsibleToolTrace
+                          key={ti}
+                          name={tr.name}
+                          arg={tr.arg}
+                          exitCode={tr.exit_code}
+                          output={tr.output}
+                          wallMs={tr.wall_ms}
+                        />
+                      ))}
+                    </div>
+                  ) : null}
+                  {runningTool ? (
+                    <div className="flex items-center gap-2 rounded-lg border border-border/80 bg-muted/30 px-3 py-2 font-mono text-[11px] text-muted-foreground">
+                      <Loader2 className="size-3.5 animate-spin shrink-0" />
+                      <span className="font-medium text-foreground">{runningTool.name}</span>
+                      <span className="truncate">{runningTool.arg}</span>
+                    </div>
+                  ) : null}
+                  {liveText ? (
+                    <div className="prose prose-sm dark:prose-invert max-w-none text-[13px] leading-relaxed">
+                      <Markdown text={liveText} />
+                    </div>
+                  ) : null}
+                  {!runningTool ? (
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <Loader2 className="size-3.5 animate-spin" />
+                      <span>Streaming from MiniCPM5-2B...</span>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>

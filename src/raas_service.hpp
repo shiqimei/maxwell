@@ -338,6 +338,25 @@ class WorkerRPC {
     return out;
   }
 
+  std::vector<int> gen_prefix_stream(const std::vector<int>& prompt, int max_new, float temp,
+                                     const std::function<void(int)>& on_tok) {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    std::fprintf(to_child_, "GEN_PREFIX_STREAM %d %.3f\n", max_new, temp);
+    write_int_line(prompt);
+    std::fflush(to_child_);
+    std::vector<int> out;
+    std::string line;
+    while (read_line(line)) {
+      if (line == "STREAM_END") break;
+      if (line.rfind("TOK ", 0) == 0) {
+        int tid = std::atoi(line.c_str() + 4);
+        out.push_back(tid);
+        if (on_tok) on_tok(tid);
+      }
+    }
+    return out;
+  }
+
   std::vector<std::vector<int>> gen_cached(
       const std::string& cache_key, const std::vector<std::vector<int>>& prompts,
       int max_new, const std::vector<float>& temps) {

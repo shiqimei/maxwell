@@ -456,12 +456,16 @@ struct RLWorker {
   }
 
   // Single-request generation reusing WarmPrefixKV when prompt starts with warm_prefix.ids (5-10x faster Pi TTFT!)
-  std::vector<int> generate_with_prefix(const std::vector<int>& prompt, int max_new, float temp) {
+  // When on_tok != nullptr, flushes every 2 tokens for real-time SSE token streaming!
+  std::vector<int> generate_with_prefix(const std::vector<int>& prompt, int max_new, float temp,
+                                        const std::function<void(int)>& on_tok = nullptr) {
     int P = static_cast<int>(prompt.size());
     bool hit = (warm_prefix.len > 0 && P > warm_prefix.len &&
                 std::equal(warm_prefix.ids.begin(), warm_prefix.ids.end(), prompt.begin()));
     if (!hit) {
-      return generate_batch({prompt}, max_new, {temp})[0];
+      auto res = generate_batch({prompt}, max_new, {temp})[0];
+      if (on_tok) for (int tid : res) on_tok(tid);
+      return res;
     }
     if (warm_prefix.lora_ver != lora_ver_counter) prefix_warm(warm_prefix.ids);
 
@@ -521,10 +525,11 @@ struct RLWorker {
     int t0_id = cur_tok.item<int>();
     if (t0_id == EOS1 || t0_id == EOS2) return out;
     out.push_back(t0_id);
+    if (on_tok) on_tok(t0_id);
 
-    constexpr int SYNC_EVERY = 16;
+    const int sync_every = on_tok ? 2 : 16;
     std::vector<mx::array> pending;
-    pending.reserve(SYNC_EVERY);
+    pending.reserve(sync_every);
     for (int step = 1; step < max_new; ++step) {
       int pos = P + step - 1;
       int next_pos = pos + 1;
@@ -559,14 +564,15 @@ struct RLWorker {
       }
       cur_tok = sample1(mx::squeeze(eng.lm_head.forward(hd), 1));
       pending.push_back(cur_tok);
-      if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < SYNC_EVERY) mx::async_eval(cur_tok);
-      if (static_cast<int>(pending.size()) >= SYNC_EVERY || step == max_new - 1) {
+      if ((pending.size() & 3u) == 0u && static_cast<int>(pending.size()) < sync_every) mx::async_eval(cur_tok);
+      if (static_cast<int>(pending.size()) >= sync_every || step == max_new - 1) {
         mx::eval(pending);
         bool stopped = false;
         for (const auto& pt : pending) {
           int tid = pt.item<int>();
           if (tid == EOS1 || tid == EOS2) { stopped = true; break; }
           out.push_back(tid);
+          if (on_tok) on_tok(tid);
         }
         pending.clear();
         if (stopped) break;
@@ -3191,6 +3197,17 @@ int main(int argc, char** argv) {
         std::cout << out[j];
       }
       std::cout << "\n" << std::flush;
+    } else if (cmd == "GEN_PREFIX_STREAM") {
+      int max_new = 256;
+      float temp = 0.0f;
+      std::cin >> max_new >> temp;
+      std::string dummy;
+      std::getline(std::cin, dummy);
+      auto prompt = read_int_line();
+      (void)worker.generate_with_prefix(prompt, max_new, temp, [](int tid) {
+        std::cout << "TOK " << tid << "\n" << std::flush;
+      });
+      std::cout << "STREAM_END\n" << std::flush;
     } else if (cmd == "SESS_INIT") {
       int B, max_len;
       std::cin >> B >> max_len;

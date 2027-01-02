@@ -127,18 +127,35 @@ class SessionManager {
     return serialize_session_locked(it->second);
   }
 
-  // Run a real multi-turn agentic reply on live GPU (with bash + web_search + web_fetch tools!)
+  // Run a real multi-turn agentic reply on live GPU with optional real-time SSE token & tool streaming!
   std::string send_message(const std::string& id, const std::string& user_content,
                            const std::string& sys_prompt, const BpeTokenizer& tok,
                            WorkerRPC& worker, SandboxService& sb,
                            const std::string& ckpt_id, const std::string& branch,
-                           int max_steps = 6, float temp = 0.6f) {
+                           int max_steps = 6, float temp = 0.6f, int sse_fd = -1) {
+    auto emit_sse = [sse_fd](const char* ev, const std::string& json_data) {
+      if (sse_fd < 0) return;
+      std::string frame = std::string("event: ") + ev + "\ndata: " + json_data + "\n\n";
+      (void)send(sse_fd, frame.data(), frame.size(), 0);
+    };
+    if (sse_fd >= 0) {
+      const char* hdr =
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Type: text/event-stream\r\n"
+          "Cache-Control: no-cache\r\n"
+          "X-Accel-Buffering: no\r\n"
+          "Connection: close\r\n\r\n";
+      (void)send(sse_fd, hdr, std::strlen(hdr), 0);
+    }
     std::string work_dir;
     std::vector<SessionMessage> history_copy;
     {
       std::lock_guard<std::mutex> lk(mu_);
       auto it = sessions_.find(id);
-      if (it == sessions_.end()) return "{\"error\":\"session not found\"}";
+      if (it == sessions_.end()) {
+        emit_sse("error", "{\"error\":\"session not found\"}");
+        return "{\"error\":\"session not found\"}";
+      }
       auto& s = it->second;
       if (s.messages.empty() && s.title == "New session") {
         std::string t = user_content;
@@ -159,14 +176,12 @@ class SessionManager {
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    // Build full multi-turn conversation prompt for MiniCPM5-2B
     std::vector<int> prompt_ids;
     {
       std::ostringstream conv;
       for (size_t i = 0; i < history_copy.size(); ++i) {
         const auto& m = history_copy[i];
         if (i + 1 == history_copy.size()) {
-          // Last user message passed directly via apply_chat_template
           if (i == 0) {
             prompt_ids = tok.apply_chat_template(sys_prompt, m.content, /*enable_thinking=*/true);
           } else {
@@ -187,16 +202,43 @@ class SessionManager {
     int total_gen_toks = 0;
 
     for (int step = 0; step < max_steps; ++step) {
-      auto out_ids = worker.gen_prefix(prompt_ids, 1024, temp);
+      std::vector<int> step_ids;
+      size_t prev_think_len = 0, prev_vis_len = 0;
+      auto on_tok = [&](int tid) {
+        step_ids.push_back(tid);
+        if (sse_fd < 0) return;
+        std::string cur = tok.decode(step_ids, /*skip_special=*/false);
+        size_t te = cur.rfind("</think>");
+        if (te == std::string::npos) {
+          std::string th = cur;
+          if (th.rfind("<think>", 0) == 0) th = th.substr(7);
+          if (th.size() > prev_think_len) {
+            std::string delta = th.substr(prev_think_len);
+            prev_think_len = th.size();
+            emit_sse("think_delta", "{\"delta\":\"" + store_json_esc(delta) + "\"}");
+          }
+        } else {
+          std::string vis = cur.substr(te + 8);
+          // Hide raw <function ...> tool markup from streaming visible text
+          size_t fn = vis.find("<function");
+          if (fn != std::string::npos) vis.resize(fn);
+          if (vis.size() > prev_vis_len) {
+            std::string delta = vis.substr(prev_vis_len);
+            prev_vis_len = vis.size();
+            emit_sse("text_delta", "{\"delta\":\"" + store_json_esc(delta) + "\"}");
+          }
+        }
+      };
+      auto out_ids = (sse_fd >= 0)
+          ? worker.gen_prefix_stream(prompt_ids, 1024, temp, on_tok)
+          : worker.gen_prefix(prompt_ids, 1024, temp);
       total_gen_toks += static_cast<int>(out_ids.size());
       std::string raw = tok.decode(out_ids, /*skip_special=*/false);
-      // Strip trailing <|im_end|> / </s>
       for (const char* sp : {"<|im_end|>", "</s>", "<|endoftext|>"}) {
         size_t p = raw.find(sp);
         if (p != std::string::npos) raw.resize(p);
       }
 
-      // Extract <think>...</think> reasoning cleanly
       std::string step_think, step_vis = raw;
       size_t te = raw.rfind("</think>");
       if (te != std::string::npos) {
@@ -220,6 +262,7 @@ class SessionManager {
 
       ToolCall tc;
       if (extract_tool_call(raw, tc)) {
+        emit_sse("tool_start", "{\"name\":\"" + store_json_esc(tc.name) + "\",\"arg\":\"" + store_json_esc(tc.arg) + "\"}");
         ExecResult er;
         if (tc.name == "web_search") {
           er = sb.submit_web_search(tc.arg).get();
@@ -240,9 +283,17 @@ class SessionManager {
         tr.exit_code = er.exit_code;
         tr.output = tout;
         tr.wall_ms = er.wall_ms;
+        {
+          std::ostringstream tj;
+          tj << "{\"name\":\"" << store_json_esc(tr.name)
+             << "\",\"arg\":\"" << store_json_esc(tr.arg)
+             << "\",\"exit_code\":" << tr.exit_code
+             << ",\"output\":\"" << store_json_esc(tr.output)
+             << "\",\"wall_ms\":" << std::fixed << std::setprecision(1) << tr.wall_ms << "}";
+          emit_sse("tool_done", tj.str());
+        }
         am.tools.push_back(std::move(tr));
 
-        // Append assistant tokens + <tool_response> suffix for next step!
         prompt_ids.insert(prompt_ids.end(), out_ids.begin(), out_ids.end());
         auto suf = tok.encode_tool_response_suffix(tout, /*enable_thinking=*/true);
         prompt_ids.insert(prompt_ids.end(), suf.begin(), suf.end());
@@ -268,7 +319,6 @@ class SessionManager {
     it->second.messages.push_back(std::move(am));
     it->second.updated_ms = now_ms();
     std::string js = serialize_session_locked(it->second);
-    // Persist real user trajectory (NEVER sent to ReplayQueue / RL Trainer — strictly user_session lane!)
     if (!store_dir_.empty()) {
       std::ofstream tf(store_dir_ + "/user_trajectories.jsonl", std::ios::app);
       if (tf) {
@@ -277,6 +327,7 @@ class SessionManager {
       std::ofstream sf(store_dir_ + "/" + id + ".json");
       if (sf) sf << js;
     }
+    emit_sse("done", js);
     return js;
   }
 
