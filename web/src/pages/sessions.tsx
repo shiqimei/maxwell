@@ -96,8 +96,15 @@ function Fold({ label, live, children }: { label: ReactNode; live?: boolean; chi
   );
 }
 
-function Thought({ text }: { text: string }) {
-  return <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-muted-foreground">{text}</div>;
+function Thought({ text, peek }: { text: string; peek?: boolean }) {
+  const body = "whitespace-pre-wrap text-[13.5px] leading-relaxed text-muted-foreground";
+  if (!peek) return <div className={body}>{text}</div>;
+  // While streaming, show only the newest three lines: column-reverse pins the bottom, the fade says there's more above.
+  return (
+    <div className="flex max-h-[calc(3lh)] flex-col-reverse overflow-hidden text-[13.5px] leading-relaxed [mask-image:linear-gradient(to_bottom,transparent,black_1.5em)]">
+      <div className={body}>{text.replace(/\n{2,}/g, "\n")}</div>
+    </div>
+  );
 }
 
 function RunningTool({ tool }: { tool: { name: string; arg: string } }) {
@@ -116,7 +123,7 @@ function RunningTool({ tool }: { tool: { name: string; arg: string } }) {
 
 /** Thinking interleaved with tool calls. The server joins each step's non-empty thought with `---`,
  *  so when the counts line up, thought i is what led to tool call i. */
-function Process({ think, tools, running }: { think: string; tools: SessionTool[]; running?: { name: string; arg: string } | null }) {
+function Process({ think, tools, running, peek }: { think: string; tools: SessionTool[]; running?: { name: string; arg: string } | null; peek?: boolean }) {
   const segs = think.split(/\n+---\n+/).map((s) => s.trim()).filter(Boolean);
   const aligned = segs.length === tools.length || segs.length === tools.length + 1;
   const trace = (tr: SessionTool, i: number) => (
@@ -125,11 +132,11 @@ function Process({ think, tools, running }: { think: string; tools: SessionTool[
   const items: ReactNode[] = [];
   if (aligned) {
     tools.forEach((tr, i) => {
-      items.push(<Thought key={`s${i}`} text={segs[i]} />, trace(tr, i));
+      items.push(<Thought key={`s${i}`} text={segs[i]} peek={peek} />, trace(tr, i));
     });
-    if (segs.length > tools.length) items.push(<Thought key="last" text={segs[segs.length - 1]} />);
+    if (segs.length > tools.length) items.push(<Thought key="last" text={segs[segs.length - 1]} peek={peek} />);
   } else {
-    if (segs.length) items.push(<Thought key="all" text={segs.join("\n\n")} />);
+    if (segs.length) items.push(<Thought key="all" text={segs.join("\n\n")} peek={peek} />);
     tools.forEach((tr, i) => items.push(trace(tr, i)));
   }
   if (running) items.push(<RunningTool key="run" tool={running} />);
@@ -194,7 +201,7 @@ function LiveTurn({ p, now }: { p: Pending; now: number }) {
     <div className="space-y-3">
       {/* Open while the model works; once the answer starts streaming the process tucks itself away. */}
       <Fold live={!p.text.trim()} label={<Hint hint={t("ss.workingHint")}>{t("ss.workingFor", { s: `${secs}s` })}</Hint>}>
-        <Process think={p.think.trim()} tools={p.tools} running={p.running} />
+        <Process think={p.think.trim()} tools={p.tools} running={p.running} peek />
       </Fold>
       {p.text.trim() ? <TrajectoryMarkdown text={p.text} className={replyText} /> : null}
     </div>
@@ -257,9 +264,10 @@ export function SessionsPage() {
   // Tick the "Working · Ns" counter.
   useEffect(() => {
     if (!pending) return;
+    setNow(Date.now());
     const h = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(h);
-  }, [pending]);
+  }, [pending?.started]);
 
   // Opening a chat: land on the latest message and put the cursor in the composer.
   useLayoutEffect(() => {
