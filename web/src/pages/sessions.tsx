@@ -500,7 +500,7 @@ export function SessionsPage() {
         <div className="shrink-0 pb-6 pt-2">
           {/* Codex-style composer: text on top, the model picker and send button bottom-right. */}
           <form
-            className="mx-auto max-w-3xl rounded-[22px] border border-foreground/10 bg-card px-5 pb-3 pt-4 shadow-[0_4px_16px_-8px_rgb(0_0_0/0.12)]"
+            className="mx-auto max-w-3xl rounded-[22px] border border-foreground/10 bg-popover px-5 pb-3 pt-4 shadow-[0_4px_16px_-8px_rgb(0_0_0/0.12)]"
             onSubmit={(e) => {
               e.preventDefault();
               void send(draft);
