@@ -471,7 +471,10 @@ struct RLWorker {
 
     int plen = warm_prefix.len;
     int dlen = P - plen;
-    int max_len = P + max_new + 4;
+    constexpr int MAX_CTX = 131072;
+    constexpr int GROW_PAGE = 2048;
+    int cap_len = std::min(MAX_CTX, ((P + 256 + GROW_PAGE - 1) / GROW_PAGE) * GROW_PAGE);
+    if (P + max_new > MAX_CTX) max_new = std::max(1, MAX_CTX - P);
     mx::array inp = mx::array(prompt.data() + plen, {1, dlen}, mx::int32);
     mx::array q_idx = mx::reshape(mx::arange(0, dlen, mx::int32), {1, 1, dlen, 1});
     mx::array k_idx = mx::reshape(mx::arange(0, dlen, mx::int32), {1, 1, 1, dlen});
@@ -482,8 +485,8 @@ struct RLWorker {
     kc.reserve(mrl::MiniCPM5Engine::N_LAYERS);
     vc.reserve(mrl::MiniCPM5Engine::N_LAYERS);
     for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
-      mx::array kz = mx::zeros({1, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16);
-      mx::array vz = mx::zeros({1, mrl::MiniCPM5Engine::N_KV, max_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16);
+      mx::array kz = mx::zeros({1, mrl::MiniCPM5Engine::N_KV, cap_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16);
+      mx::array vz = mx::zeros({1, mrl::MiniCPM5Engine::N_KV, cap_len, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16);
       kz = mx::slice_update(kz, warm_prefix.k_pref[i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
       vz = mx::slice_update(vz, warm_prefix.v_pref[i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
       kc.push_back(kz);
@@ -533,6 +536,15 @@ struct RLWorker {
     for (int step = 1; step < max_new; ++step) {
       int pos = P + step - 1;
       int next_pos = pos + 1;
+      if (next_pos > cap_len) {
+        int new_cap = std::min(MAX_CTX, std::max(next_pos, cap_len * 2));
+        int extra = new_cap - cap_len;
+        for (int i = 0; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
+          kc[i] = mx::concatenate({kc[i], mx::zeros({1, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+          vc[i] = mx::concatenate({vc[i], mx::zeros({1, mrl::MiniCPM5Engine::N_KV, extra, mrl::MiniCPM5Engine::HEAD_DIM}, mx::bfloat16)}, 2);
+        }
+        cap_len = new_cap;
+      }
       mx::array dec_rope = mx::array({pos}, mx::int32);
       mx::array xd = mx::reshape(mx::take(eng.embed_w, cur_tok, 0), {1, 1, mrl::MiniCPM5Engine::D_MODEL});
       mx::array hd = mx::fast::rms_norm(xd, eng.layers[0].in_norm, mrl::MiniCPM5Engine::RMS_EPS);

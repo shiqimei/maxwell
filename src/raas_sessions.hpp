@@ -211,7 +211,7 @@ class SessionManager {
                         const std::string& sys_prompt, const BpeTokenizer& tok,
                         WorkerRPC& worker, SandboxService& sb,
                         const std::string& ckpt_id, const std::string& branch,
-                        int max_steps = 6, float temp = 0.6f) {
+                        int max_steps = 32, float temp = 0.6f) {
     std::shared_ptr<SessionRun> run;
     std::string work_dir;
     std::vector<SessionMessage> history_copy;
@@ -314,7 +314,10 @@ class SessionManager {
             }
           };
 
-          auto out_ids = worker.gen_prefix_stream(prompt_ids, 4096, temp, on_tok);
+          static constexpr int kMaxCtx = 131072;
+          static constexpr int kMaxStepOut = 32768;
+          int step_budget = std::min(kMaxStepOut, std::max(256, kMaxCtx - static_cast<int>(prompt_ids.size()) - 16));
+          auto out_ids = worker.gen_prefix_stream(prompt_ids, step_budget, temp, on_tok);
           total_gen_toks += static_cast<int>(out_ids.size());
           std::string raw = tok.decode(out_ids, /*skip_special=*/false);
           for (const char* sp : {"<|im_end|>", "</s>", "<|endoftext|>"}) {

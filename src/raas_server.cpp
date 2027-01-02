@@ -820,7 +820,7 @@ int main(int argc, char** argv) {
           }
           return session_mgr.start_run(
               sid, text, SYS_PROMPT, tok, trainer.jarvis, sb,
-              recorder.current_head(), recorder.current_branch(), /*max_steps=*/6, /*temp=*/0.6f);
+              recorder.current_head(), recorder.current_branch(), /*max_steps=*/32, /*temp=*/0.6f);
         }
         if (act.rfind("runs/", 0) == 0 && act.size() > 12 &&
             act.compare(act.size() - 7, 7, "/cancel") == 0) {
