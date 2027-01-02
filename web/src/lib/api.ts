@@ -272,3 +272,41 @@ export const useStartJob = () => useAction<Record<string, never>, { ok: boolean;
 export const useClearQueue = () => useAction<Record<string, never>, { ok?: boolean; cleared?: number }>("/api/queue/clear");
 export const useRunEval = () => useAction<{ dataset: string; n: number }, { ok: boolean }>("/api/evals/run");
 export const useRunAllEvals = () => useAction<{ n: number; route: string }, { ok?: boolean; enqueued?: number }>("/api/evals/run_all");
+
+// ---- Checkpoints: git-style history of the LoRA adapter trained on top of the frozen base model ----
+export type CheckpointStatus = "base" | "checkpoint" | "active" | "snapshot" | "rolled_back" | (string & {});
+export type Checkpoint = {
+  id: string;
+  parent_id: string;
+  branch: string;
+  sha: string;
+  size_kb: number;
+  loss: number;
+  kl_base: number;
+  entropy: number;
+  audit_passed: number;
+  audit_total: number;
+  status: CheckpointStatus;
+  note: string;
+  is_head: boolean;
+  ts_ms: number;
+};
+export type CheckpointBranch = { name: string; head: string; active: boolean };
+export type CheckpointTree = {
+  head: string;
+  branch: string;
+  base_model: string;
+  base_size_mb: number;
+  branches?: CheckpointBranch[];
+  nodes: Checkpoint[];
+};
+type CheckpointResult = { ok?: boolean; id?: string; head?: string; branch?: string; sync_ms?: number; error?: string };
+
+export const useCheckpoints = () =>
+  useQuery({ queryKey: ["checkpoints"], queryFn: ({ signal }) => getJSON<CheckpointTree>("/api/checkpoints", signal), ...live(4000) });
+/** Snapshot the adapter currently being trained onto `branch`. */
+export const useSaveCheckpoint = () => useAction<{ branch: string; message: string }, CheckpointResult>("/api/checkpoints/commit");
+/** Load a checkpoint into the trainer and every worker (and optionally switch branch). */
+export const useLoadCheckpoint = () => useAction<{ id: string; branch?: string }, CheckpointResult>("/api/checkpoints/checkout");
+/** Start a new branch from a checkpoint and make it live. */
+export const useBranchCheckpoint = () => useAction<{ name: string; from: string }, CheckpointResult>("/api/checkpoints/branch");

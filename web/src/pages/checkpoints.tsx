@@ -1,417 +1,412 @@
-import { Check, GitBranch, GitBranchPlus, GitCommitHorizontal, HardDrive, RotateCcw } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+// Checkpoints: git-style history of the LoRA adapter that training learns on top of the frozen base model.
+// Save = snapshot the live adapter; Load = make a checkpoint the live model (trainer + all workers);
+// New branch = load a checkpoint and continue on a separate line of history.
+import { Box, GitBranch, GitBranchPlus, History, Save, Upload } from "lucide-react";
+import { useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 
-import { EmptyState, PageHeader, Panel, tone } from "@/components/app/common";
+import { EmptyState, ErrorState, Hint, LoadingState, Metric, PageHeader, Panel, tone } from "@/components/app/common";
+import { ConfirmAction } from "@/components/app/confirm-action";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import {
+  useBranchCheckpoint,
+  useCheckpoints,
+  useLoadCheckpoint,
+  useSaveCheckpoint,
+  type Checkpoint,
+  type CheckpointTree,
+} from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { num } from "@/lib/format";
+import { absoluteTime, num, relativeTime } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 
-interface CheckpointNode {
-  id: string;
-  parent_id: string;
-  branch: string;
-  sha: string;
-  size_kb: number;
-  loss: number;
-  kl_base: number;
-  entropy: number;
-  audit_passed: number;
-  audit_total: number;
-  status: string; // "base" | "active" | "rolled_back" | "snapshot"
-  note: string;
-  is_head: boolean;
-  ts_ms: number;
-}
+/** Branch lane colours (drawn with currentColor so they follow the theme). */
+const LANES = ["text-foreground", "text-sky-600 dark:text-sky-400", "text-violet-600 dark:text-violet-400", "text-amber-600 dark:text-amber-400", "text-emerald-600 dark:text-emerald-400", "text-pink-600 dark:text-pink-400"];
+const ROW = 60;
+const LANE_W = 18;
+const BRANCH_RE = /^[A-Za-z0-9._/-]+$/;
 
-interface BranchRef {
-  name: string;
-  head: string;
-  active: boolean;
-}
-
-interface CheckpointDagResponse {
-  head: string;
-  branch: string;
-  base_model: string;
-  base_size_mb: number;
-  branches?: BranchRef[];
-  nodes: CheckpointNode[];
-}
-
-const LANE_COLORS = [
-  "#10b981", // emerald (main)
-  "#3b82f6", // blue (exp branch 1)
-  "#f59e0b", // amber (rollback / branch 2)
-  "#8b5cf6", // violet (branch 3)
-  "#ec4899", // pink (branch 4)
-  "#06b6d4", // cyan (branch 5)
-];
+const mb = (kb: number) => kb / 1024;
+const fmtMB = (kb: number) => (mb(kb) >= 100 ? num(mb(kb), 0) : num(mb(kb), 1));
+const isBase = (c: Checkpoint) => c.status === "base" || (!c.parent_id && c.size_kb === 0);
+const titleOf = (c: Checkpoint, baseLabel: string) => (isBase(c) ? baseLabel : c.note || c.id);
 
 export function CheckpointsPage() {
-  const [dag, setDag] = useState<CheckpointDagResponse | null>(null);
-  const [selectedId, setSelectedId] = useState<string>("");
-  const [branchName, setBranchName] = useState<string>("");
-  const [note, setNote] = useState<string>("");
-  const [busy, setBusy] = useState(false);
+  const { t } = useI18n();
+  const q = useCheckpoints();
+  const tree = q.data;
+  const [selectedId, setSelectedId] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      const r = await fetch("/api/checkpoints");
-      if (!r.ok) return;
-      const d = (await r.json()) as CheckpointDagResponse;
-      setDag(d);
-      setSelectedId((prev) => prev || d.head || d.nodes[d.nodes.length - 1]?.id || "");
-    } catch {
-      /* ignore transient */
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    const id = setInterval(() => void load(), 4000);
-    return () => clearInterval(id);
-  }, [load]);
-
-  const layout = useMemo(() => {
-    const nodes = dag?.nodes ?? [];
-    const branchLane = new Map<string, number>();
-    branchLane.set("main", 0);
-    for (const n of nodes) {
-      if (!branchLane.has(n.branch)) branchLane.set(n.branch, branchLane.size);
-    }
-    const rowGap = 54;
-    const laneGap = 36;
-    const padX = 28;
-    const padY = 28;
-    const pos = new Map<string, { x: number; y: number; lane: number; color: string; node: CheckpointNode }>();
-    // Display newest at top (Git log style) so HEAD is immediately visible!
-    const rev = [...nodes].reverse();
-    rev.forEach((n, idx) => {
-      const lane = branchLane.get(n.branch) ?? 0;
-      const color = n.status === "rolled_back" ? "#f43f5e" : LANE_COLORS[lane % LANE_COLORS.length];
-      pos.set(n.id, { x: padX + lane * laneGap, y: padY + idx * rowGap, lane, color, node: n });
-    });
-    const width = Math.max(120, padX * 2 + Math.max(1, branchLane.size) * laneGap);
-    const height = Math.max(120, padY * 2 + Math.max(0, rev.length - 1) * rowGap);
-    return { rev, pos, width, height, branches: Array.from(branchLane.entries()) };
-  }, [dag]);
-
-  const selected = useMemo(
-    () => dag?.nodes.find((n) => n.id === selectedId) ?? dag?.nodes.find((n) => n.is_head) ?? dag?.nodes[0] ?? null,
-    [dag, selectedId],
-  );
-
-  const handleCheckout = async (id: string, branch?: string) => {
-    setBusy(true);
-    try {
-      const r = await fetch("/api/checkpoints/checkout", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, branch: branch || "" }),
-      });
-      const res = (await r.json()) as { ok?: boolean; head?: string; branch?: string; sync_ms?: number; error?: string };
-      if (res.ok) {
-        toast.success(`Checkout ${res.branch ? `${res.branch} @ ` : ""}${res.head} (${res.sync_ms ?? 0}ms LoRA sync)`);
-        await load();
-      } else {
-        toast.error(res.error || "Checkout failed");
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCreateBranch = async (fromId?: string) => {
-    const name = branchName.trim();
-    if (!name) {
-      toast.error("Branch name is required");
-      return;
-    }
-    setBusy(true);
-    try {
-      const r = await fetch("/api/checkpoints/branch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, from: fromId || selected?.id || dag?.head || "" }),
-      });
-      const res = (await r.json()) as { ok?: boolean; branch?: string; head?: string; sync_ms?: number; error?: string };
-      if (res.ok) {
-        toast.success(`Switched to new branch '${res.branch}' at ${res.head} (${res.sync_ms ?? 0}ms)`);
-        setBranchName("");
-        await load();
-      } else {
-        toast.error(res.error || "Create branch failed");
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCommit = async () => {
-    const msg = note.trim();
-    if (!msg) {
-      toast.error("Commit message is required");
-      return;
-    }
-    setBusy(true);
-    try {
-      const r = await fetch("/api/checkpoints/commit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ branch: dag?.branch || "main", message: msg }),
-      });
-      const res = (await r.json()) as { ok?: boolean; id?: string; branch?: string; error?: string };
-      if (res.ok) {
-        toast.success(`Committed ${res.id} on branch ${res.branch}`);
-        setNote("");
-        setSelectedId(res.id || "");
-        await load();
-      } else {
-        toast.error(res.error || "Commit failed");
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
+  const nodes = useMemo(() => [...(tree?.nodes ?? [])].reverse(), [tree]); // newest first
+  const selected = nodes.find((n) => n.id === selectedId) ?? nodes.find((n) => n.is_head) ?? nodes[0] ?? null;
+  const live = nodes.find((n) => n.is_head) ?? null;
+  const adapterKb = nodes.find((n) => n.size_kb > 0)?.size_kb ?? 0;
+  const branchCount = tree?.branches?.length ?? new Set(nodes.map((n) => n.branch)).size;
 
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Checkpoints"
-        meta={
-          dag ? (
-            <div className="flex items-center gap-2">
-              <Badge variant="secondary" className={tone.success}>
-                HEAD: {dag.head}
-              </Badge>
-              <Badge variant="outline" className="font-mono text-[11px]">
-                <GitBranch className="mr-1 size-3" />
-                {dag.branch}
-              </Badge>
-              <span className="hidden text-xs text-muted-foreground sm:inline">
-                Base: {dag.base_model} ({dag.base_size_mb} MB frozen) · LoRA = Diff Patch
-              </span>
-            </div>
-          ) : null
-        }
-      />
+      <PageHeader title={t("nav.checkpoints")} actions={tree ? <SaveDialog tree={tree} onSaved={setSelectedId} /> : null} />
 
-      <div className="grid items-start gap-3 xl:grid-cols-[minmax(0,3fr)_minmax(340px,2fr)]">
-        {/* Left: Multi-Branch Git-Style LoRA Commit Tree */}
-        <Panel
-          title={`LoRA Checkpoint DAG (${dag?.nodes.length ?? 0} patches)`}
-          actions={
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(dag?.branches ?? layout.branches.map(([name]) => ({ name, head: "", active: name === dag?.branch }))).map((b, idx) => (
-                <button
-                  key={b.name}
-                  type="button"
-                  disabled={busy || b.active}
-                  onClick={() => void handleCheckout(b.head, b.name)}
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10px] transition-colors",
-                    b.active
-                      ? "border-emerald-500/50 bg-emerald-500/10 font-semibold text-foreground"
-                      : "cursor-pointer text-muted-foreground hover:bg-muted",
-                  )}
-                  title={b.active ? `Active branch (${b.head})` : `Checkout branch ${b.name}`}
-                >
-                  <span className="size-2 rounded-full" style={{ backgroundColor: LANE_COLORS[idx % LANE_COLORS.length] }} />
-                  {b.name}
-                </button>
-              ))}
-            </div>
-          }
-        >
-          {!dag || dag.nodes.length === 0 ? (
-            <EmptyState message="Loading checkpoint DAG..." />
-          ) : (
-            <div className="relative overflow-x-auto">
-              <div className="flex items-start">
-                {/* SVG Branch Graph */}
-                <svg width={layout.width} height={layout.height} className="shrink-0 select-none">
-                  {/* Edges: parent -> child smooth cubic Bezier curves */}
-                  {layout.rev.map((n) => {
-                    if (!n.parent_id) return null;
-                    const c = layout.pos.get(n.id);
-                    const p = layout.pos.get(n.parent_id);
-                    if (!c || !p) return null;
-                    const midY = (c.y + p.y) / 2;
-                    const d = `M ${c.x} ${c.y} C ${c.x} ${midY}, ${p.x} ${midY}, ${p.x} ${p.y}`;
-                    return (
-                      <path
-                        key={`${n.parent_id}->${n.id}`}
-                        d={d}
-                        fill="none"
-                        stroke={c.color}
-                        strokeWidth={2}
-                        strokeOpacity={n.status === "rolled_back" ? 0.45 : 0.8}
-                        strokeDasharray={n.status === "rolled_back" ? "4 3" : undefined}
-                      />
-                    );
-                  })}
-                  {/* Commit Nodes */}
-                  {layout.rev.map((n) => {
-                    const c = layout.pos.get(n.id)!;
-                    const isSel = selected?.id === n.id;
-                    return (
-                      <g key={n.id} className="cursor-pointer" onClick={() => setSelectedId(n.id)}>
-                        {n.is_head ? (
-                          <circle cx={c.x} cy={c.y} r={11} fill={c.color} fillOpacity={0.2} />
-                        ) : null}
-                        <circle
-                          cx={c.x}
-                          cy={c.y}
-                          r={isSel ? 7 : 5.5}
-                          fill={n.is_head ? c.color : "var(--background)"}
-                          stroke={c.color}
-                          strokeWidth={2.5}
-                        />
-                      </g>
-                    );
-                  })}
-                </svg>
+      {q.isError && !tree ? (
+        <ErrorState message={q.error.message} onRetry={() => void q.refetch()} />
+      ) : (
+        <>
+          <div className="grid gap-2 sm:grid-cols-3">
+            <Metric
+              icon={GitBranch}
+              label={t("ck.live")}
+              hint={t("ck.liveHint")}
+              value={<span className="truncate">{tree?.branch ?? "—"}</span>}
+              detail={live ? t("ck.liveDetail", { id: live.id, note: titleOf(live, t("ck.baseBadge")) }) : undefined}
+              loading={!tree}
+            />
+            <Metric
+              icon={Box}
+              label={t("ck.base")}
+              hint={t("ck.baseHint")}
+              value={tree?.base_model ?? "—"}
+              detail={tree ? t("ck.baseDetail", { size: `${num(tree.base_size_mb / 1024, 1)} GB` }) : undefined}
+              loading={!tree}
+            />
+            <Metric
+              icon={History}
+              label={t("ck.count")}
+              value={num(nodes.length)}
+              unit={t("ck.savedUnit")}
+              detail={t("ck.savedDetail", { b: branchCount, size: adapterKb ? `${fmtMB(adapterKb)} MB` : "—" })}
+              loading={!tree}
+            />
+          </div>
 
-                {/* Commit Rows aligned 1:1 with SVG Y coordinates */}
-                <div className="min-w-0 flex-1" style={{ paddingTop: 10 }}>
-                  {layout.rev.map((n) => {
-                    const isSel = selected?.id === n.id;
-                    return (
-                      <div
-                        key={n.id}
-                        onClick={() => setSelectedId(n.id)}
-                        className={cn(
-                          "flex h-[54px] cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 transition-colors hover:bg-muted/60",
-                          isSel && "bg-muted/80",
-                        )}
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-mono text-xs font-semibold">{n.id}</span>
-                            <span className="font-mono text-[10px] text-muted-foreground">{n.sha}</span>
-                            {n.is_head ? (
-                              <Badge variant="secondary" className={cn(tone.success, "h-4 px-1.5 text-[10px]")}>
-                                HEAD
-                              </Badge>
-                            ) : null}
-                            <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px]">
-                              {n.branch}
-                            </Badge>
-                            {n.status === "rolled_back" ? (
-                              <Badge variant="secondary" className="h-4 bg-rose-500/15 px-1.5 text-[10px] text-rose-600 dark:text-rose-400">
-                                rolled back
-                              </Badge>
-                            ) : null}
-                          </div>
-                          <div className="truncate text-[11px] text-muted-foreground">{n.note || "LoRA diff patch"}</div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-3 font-mono text-[11px] text-muted-foreground">
-                          <span>{n.size_kb === 0 ? "BASE" : `+${(n.size_kb / 1024).toFixed(1)} MB`}</span>
-                          <span>Audit {n.audit_passed}/{n.audit_total}</span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          )}
-        </Panel>
+          <div className="grid items-start gap-3 xl:grid-cols-[minmax(0,1fr)_380px]">
+            <Panel title={t("ck.history")} actions={tree ? <BranchLegend tree={tree} nodes={nodes} onPick={setSelectedId} /> : null}>
+              {!tree ? (
+                <LoadingState />
+              ) : !nodes.length ? (
+                <EmptyState message={t("ck.empty")} />
+              ) : (
+                <HistoryList tree={tree} nodes={nodes} selectedId={selected?.id ?? null} onSelect={setSelectedId} />
+              )}
+            </Panel>
 
-        {/* Right: Selected Patch Inspector + Snapshot / Fork Controls */}
-        <div className="space-y-3">
-          <Panel title="LoRA Diff Patch Inspector">
-            {!selected ? (
-              <EmptyState message="Select a checkpoint node from the tree." />
-            ) : (
-              <div className="space-y-3 text-xs">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <GitCommitHorizontal className="size-4 text-muted-foreground" />
-                    <span className="font-mono text-sm font-semibold">{selected.id}</span>
-                    <span className="font-mono text-[11px] text-muted-foreground">({selected.sha})</span>
-                  </div>
-                  {selected.is_head ? (
-                    <Badge variant="secondary" className={tone.success}>
-                      <Check className="mr-1 size-3" /> Active HEAD
-                    </Badge>
-                  ) : (
-                    <Button size="sm" variant="default" disabled={busy} onClick={() => void handleCheckout(selected.id, selected.branch)}>
-                      <RotateCcw className="mr-1.5 size-3.5" />
-                      Checkout HEAD
-                    </Button>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 rounded-md border p-2.5 font-mono text-[11px]">
-                  <div>
-                    <div className="text-muted-foreground">Parent</div>
-                    <div>{selected.parent_id || "(root base)"}</div>
-                  </div>
-                  <div>
-                    <div className="text-muted-foreground">Branch</div>
-                    <div>{selected.branch}</div>
-                  </div>
-                  <div>
-                    <div className="text-muted-foreground">Diff Patch Size</div>
-                    <div className="flex items-center gap-1">
-                      <HardDrive className="size-3" />
-                      {selected.size_kb === 0 ? "0 KB (Frozen Base)" : `${(selected.size_kb / 1024).toFixed(2)} MB (${((selected.size_kb / 1024 / (dag?.base_size_mb || 5030)) * 100).toFixed(2)}%)`}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-muted-foreground">AuditGate</div>
-                    <div>{selected.audit_passed} / {selected.audit_total}</div>
-                  </div>
-                  <div>
-                    <div className="text-muted-foreground">Loss / KL</div>
-                    <div>{num(selected.loss, 4)} / {num(selected.kl_base, 4)}</div>
-                  </div>
-                  <div>
-                    <div className="text-muted-foreground">Entropy</div>
-                    <div>{num(selected.entropy, 3)} nats</div>
-                  </div>
-                </div>
-
-                <div className="text-muted-foreground">{selected.note}</div>
-              </div>
-            )}
-          </Panel>
-
-          <Panel title={`New Branch (from ${selected?.id ?? dag?.head ?? "HEAD"})`}>
-            <div className="flex items-center gap-2">
-              <Input
-                placeholder="e.g. exp/gpqa-web-rl"
-                value={branchName}
-                onChange={(e) => setBranchName(e.target.value)}
-                className="h-8 flex-1 font-mono text-xs"
-              />
-              <Button size="sm" variant="secondary" disabled={busy || !branchName.trim()} onClick={() => void handleCreateBranch(selected?.id)}>
-                <GitBranchPlus className="mr-1.5 size-3.5" />
-                Branch &amp; Switch
-              </Button>
-            </div>
-          </Panel>
-
-          <Panel title={`Commit on ${dag?.branch ?? "main"}`}>
-            <div className="space-y-2.5">
-              <Input
-                placeholder="Commit message (required, e.g. Before GPQA web-search RL)"
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                className="h-8 text-xs"
-              />
-              <Button size="sm" className="w-full" disabled={busy || !note.trim()} onClick={() => void handleCommit()}>
-                <GitCommitHorizontal className="mr-1.5 size-3.5" />
-                Commit
-              </Button>
-            </div>
-          </Panel>
-        </div>
-      </div>
+            <Panel title={t("ck.detail")}>
+              {!tree ? <LoadingState /> : selected ? <Detail tree={tree} node={selected} onBranched={setSelectedId} /> : <EmptyState message={t("ck.select")} />}
+            </Panel>
+          </div>
+        </>
+      )}
     </div>
+  );
+}
+
+function laneMap(tree: CheckpointTree, nodes: Checkpoint[]) {
+  const lanes = new Map<string, number>([["main", 0]]);
+  for (const b of tree.branches ?? []) if (!lanes.has(b.name)) lanes.set(b.name, lanes.size);
+  for (const n of [...nodes].reverse()) if (!lanes.has(n.branch)) lanes.set(n.branch, lanes.size);
+  return lanes;
+}
+
+function BranchLegend({ tree, nodes, onPick }: { tree: CheckpointTree; nodes: Checkpoint[]; onPick: (id: string) => void }) {
+  const { t } = useI18n();
+  const lanes = laneMap(tree, nodes);
+  const branches = tree.branches ?? [...lanes.keys()].map((name) => ({ name, head: "", active: name === tree.branch }));
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1 text-xs">
+      <Hint hint={t("ck.historyHint")} className="text-[11px] text-muted-foreground">{t("ck.nBranches", { n: branches.length })}</Hint>
+      {branches.map((b) => (
+        <button
+          key={b.name}
+          type="button"
+          onClick={() => b.head && onPick(b.head)}
+          className={cn("inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 transition-colors hover:bg-muted", b.active ? "font-medium text-foreground" : "text-muted-foreground")}
+        >
+          <span className={cn("size-2 rounded-full bg-current", LANES[(lanes.get(b.name) ?? 0) % LANES.length])} />
+          {b.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function HistoryList({ tree, nodes, selectedId, onSelect }: { tree: CheckpointTree; nodes: Checkpoint[]; selectedId: string | null; onSelect: (id: string) => void }) {
+  const { t, lang } = useI18n();
+  const lanes = laneMap(tree, nodes);
+  const used = Math.max(1, ...nodes.map((n) => (lanes.get(n.branch) ?? 0) + 1));
+  const graphW = 12 + used * LANE_W;
+  const row = new Map(nodes.map((n, i) => [n.id, i]));
+  const x = (n: Checkpoint) => 12 + (lanes.get(n.branch) ?? 0) * LANE_W;
+  const y = (i: number) => i * ROW + ROW / 2;
+  const now = Date.now();
+  // Git-style refs: each branch is labelled on the checkpoint it currently points at.
+  const refs = new Map<string, { name: string; active: boolean }[]>();
+  for (const b of tree.branches ?? []) refs.set(b.head, [...(refs.get(b.head) ?? []), { name: b.name, active: b.active }]);
+
+  return (
+    <div className="relative">
+      <svg width={graphW} height={nodes.length * ROW} className="pointer-events-none absolute left-0 top-0" aria-hidden>
+        {nodes.map((n, i) => {
+          const pi = row.get(n.parent_id);
+          if (pi === undefined) return null;
+          const p = nodes[pi];
+          const x1 = x(n), y1 = y(i), x2 = x(p), y2 = y(pi);
+          const d = x1 === x2 ? `M ${x1} ${y1} V ${y2}` : `M ${x1} ${y1} V ${y2 - ROW / 2} Q ${x1} ${y2} ${x2} ${y2}`;
+          const rolled = n.status === "rolled_back";
+          return (
+            <path
+              key={n.id}
+              d={d}
+              className={rolled ? "text-destructive" : LANES[(lanes.get(n.branch) ?? 0) % LANES.length]}
+              stroke="currentColor"
+              strokeOpacity={rolled ? 0.5 : 0.45}
+              strokeWidth={1.75}
+              strokeDasharray={rolled ? "3 3" : undefined}
+              fill="none"
+            />
+          );
+        })}
+        {nodes.map((n, i) => {
+          const cls = n.status === "rolled_back" ? "text-destructive" : LANES[(lanes.get(n.branch) ?? 0) % LANES.length];
+          return (
+            <g key={n.id} className={cls}>
+              {n.is_head ? <circle cx={x(n)} cy={y(i)} r={8.5} fill="currentColor" fillOpacity={0.15} /> : null}
+              <circle cx={x(n)} cy={y(i)} r={4.5} fill={n.is_head ? "currentColor" : "var(--card)"} stroke="currentColor" strokeWidth={2} />
+            </g>
+          );
+        })}
+      </svg>
+
+      <ol>
+        {nodes.map((n) => {
+          const sel = n.id === selectedId;
+          return (
+            <li key={n.id}>
+              <button
+                type="button"
+                onClick={() => onSelect(n.id)}
+                style={{ height: ROW, paddingLeft: graphW + 4 }}
+                className={cn("flex w-full items-center gap-3 rounded-md pr-3 text-left transition-colors hover:bg-muted/60", sel && "bg-muted")}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[13px] font-medium">{titleOf(n, t("ck.baseBadge"))}</span>
+                    {n.is_head ? <Badge variant="secondary" className={cn("h-5 shrink-0 px-1.5 text-[10px]", tone.success)}>{t("ck.liveBadge")}</Badge> : null}
+                    {(refs.get(n.id) ?? []).map((r) => (
+                      <Badge key={r.name} variant="outline" className={cn("h-5 shrink-0 gap-1 px-1.5 text-[10px] font-normal", r.active && "font-medium")}>
+                        <GitBranch className={cn("size-3", LANES[(lanes.get(r.name) ?? 0) % LANES.length])} />
+                        {r.name}
+                      </Badge>
+                    ))}
+                    {n.status === "rolled_back" ? <Badge variant="destructive" className="h-5 shrink-0 px-1.5 text-[10px]">{t("ck.rolledBack")}</Badge> : null}
+                  </div>
+                  <div className="mt-0.5 flex min-w-0 items-center gap-1.5 truncate text-[11px] text-muted-foreground">
+                    <span className="font-mono">{n.id}</span>
+                    <span>·</span>
+                    <span title={absoluteTime(n.ts_ms)}>{relativeTime(n.ts_ms, lang, now)}</span>
+                  </div>
+                </div>
+                <div className="hidden shrink-0 text-right text-[11px] tabular-nums text-muted-foreground sm:block">
+                  <div>{isBase(n) ? t("ck.baseBadge") : `${fmtMB(n.size_kb)} MB`}</div>
+                  <div className="mt-0.5">{t("ck.auditShort", { p: n.audit_passed, t: n.audit_total })}</div>
+                </div>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
+function Fact({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+  return (
+    <div className="flex items-baseline justify-between gap-4 py-2">
+      <Hint hint={hint} className="shrink-0 text-xs text-muted-foreground">{label}</Hint>
+      <span className="min-w-0 truncate text-right text-[13px] tabular-nums">{children}</span>
+    </div>
+  );
+}
+
+function Detail({ tree, node: n, onBranched }: { tree: CheckpointTree; node: Checkpoint; onBranched: (id: string) => void }) {
+  const { t, lang } = useI18n();
+  const load = useLoadCheckpoint();
+  const base = isBase(n);
+  const title = titleOf(n, t("ck.baseBadge"));
+  const parent = tree.nodes.find((p) => p.id === n.parent_id);
+  const recorded = n.loss !== 0 || n.kl_base !== 0 || n.entropy !== 0;
+  const metric = (v: number, d: number) => (recorded ? num(v, d) : <span className="text-muted-foreground">{t("ck.noMetrics")}</span>);
+
+  const doLoad = () =>
+    load.mutate(
+      { id: n.id, branch: n.branch },
+      {
+        onSuccess: (r) =>
+          r.ok ? toast.success(t("ck.loaded", { id: r.head ?? n.id, branch: r.branch ?? n.branch, ms: num(r.sync_ms ?? 0, 0) })) : toast.error(t("ck.failed", { error: r.error ?? "" })),
+        onError: (e) => toast.error(t("ck.failed", { error: e.message })),
+      },
+    );
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <div className="flex items-start justify-between gap-3">
+          <h3 className="text-[15px] font-medium leading-6">{title}</h3>
+          {n.is_head ? <Badge variant="secondary" className={cn("shrink-0", tone.success)}>{t("ck.liveBadge")}</Badge> : null}
+        </div>
+        <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">{n.id}</p>
+        {n.status === "rolled_back" ? <p className="mt-2 rounded-md bg-destructive/8 px-3 py-2 text-xs text-destructive">{t("ck.rolledBackHint")}</p> : null}
+        {base ? <p className="mt-2 text-xs leading-5 text-muted-foreground">{t("ck.baseNote")}</p> : null}
+      </div>
+
+      <div className="divide-y divide-border/70">
+        <Fact label={t("ck.savedOn")} hint={t("ck.savedOnHint")}>{n.branch}</Fact>
+        <Fact label={t("ck.parent")}>{parent ? titleOf(parent, t("ck.baseBadge")) : t("ck.root")}</Fact>
+        <Fact label={t("ck.when")}>
+          <span title={absoluteTime(n.ts_ms)}>{relativeTime(n.ts_ms, lang)}</span>
+        </Fact>
+        <Fact label={t("ck.size")} hint={t("ck.sizeHint")}>
+          {base ? "—" : t("ck.sizeValue", { mb: fmtMB(n.size_kb), pct: `${num((100 * mb(n.size_kb)) / Math.max(1, tree.base_size_mb), 1)}%` })}
+        </Fact>
+        <Fact label={t("ck.audit")} hint={t("ov.auditHint")}>{n.audit_passed} / {n.audit_total}</Fact>
+        <Fact label={t("ck.loss")} hint={t("ck.lossHint")}>{metric(n.loss, 4)}</Fact>
+        <Fact label={t("ck.kl")} hint={t("ck.klHint")}>{metric(n.kl_base, 4)}</Fact>
+        <Fact label={t("ck.entropy")} hint={t("ck.entropyHint")}>{metric(n.entropy, 3)}</Fact>
+      </div>
+
+      {n.is_head ? (
+        <div className="space-y-2">
+          <p className="text-xs text-muted-foreground">{t("ck.isLive")}</p>
+          <BranchDialog tree={tree} node={n} title={title} onBranched={onBranched} />
+        </div>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <ConfirmAction
+            trigger={
+              <Button size="sm" disabled={load.isPending}>
+                <Upload />
+                {t("ck.load")}
+              </Button>
+            }
+            title={t("ck.loadTitle", { name: title })}
+            description={
+              <div className="space-y-2">
+                <p>{t("ck.loadBody", { branch: tree.branch })}</p>
+                {n.branch !== tree.branch ? <p>{t("ck.loadSwitch", { from: tree.branch, to: n.branch })}</p> : null}
+              </div>
+            }
+            confirmLabel={t("ck.load")}
+            onConfirm={doLoad}
+          />
+          <BranchDialog tree={tree} node={n} title={title} onBranched={onBranched} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SaveDialog({ tree, onSaved }: { tree: CheckpointTree; onSaved: (id: string) => void }) {
+  const { t } = useI18n();
+  const save = useSaveCheckpoint();
+  const [open, setOpen] = useState(false);
+  const [msg, setMsg] = useState("");
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const message = msg.trim();
+    if (!message) return;
+    save.mutate(
+      { branch: tree.branch, message },
+      {
+        onSuccess: (r) => {
+          if (!r.ok) return void toast.error(t("ck.failed", { error: r.error ?? "" }));
+          toast.success(t("ck.saved", { id: r.id ?? "", branch: r.branch ?? tree.branch }));
+          if (r.id) onSaved(r.id);
+          setMsg("");
+          setOpen(false);
+        },
+        onError: (err) => toast.error(t("ck.failed", { error: err.message })),
+      },
+    );
+  };
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button size="sm">
+          <Save />
+          {t("ck.save")}
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="sm:max-w-md">
+        <form onSubmit={submit} className="space-y-4">
+          <DialogHeader>
+            <DialogTitle>{t("ck.saveTitle", { branch: tree.branch })}</DialogTitle>
+            <DialogDescription>{t("ck.saveBody")}</DialogDescription>
+          </DialogHeader>
+          <label className="block space-y-1.5">
+            <span className="text-xs text-muted-foreground">{t("ck.message")}</span>
+            <Input autoFocus value={msg} onChange={(e) => setMsg(e.target.value)} placeholder={t("ck.messagePh")} maxLength={200} />
+          </label>
+          <DialogFooter>
+            <Button type="button" variant="secondary" size="sm" onClick={() => setOpen(false)}>{t("common.cancel")}</Button>
+            <Button type="submit" size="sm" disabled={!msg.trim() || save.isPending}>{t("ck.save")}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function BranchDialog({ tree, node, title, onBranched }: { tree: CheckpointTree; node: Checkpoint; title: string; onBranched: (id: string) => void }) {
+  const { t } = useI18n();
+  const branch = useBranchCheckpoint();
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const clean = name.trim();
+  const exists = (tree.branches ?? []).some((b) => b.name === clean) || tree.nodes.some((n) => n.branch === clean);
+  const error = clean && !BRANCH_RE.test(clean) ? t("ck.branchInvalid") : exists ? t("ck.branchExists") : "";
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!clean || error) return;
+    branch.mutate(
+      { name: clean, from: node.id },
+      {
+        onSuccess: (r) => {
+          if (!r.ok) return void toast.error(t("ck.failed", { error: r.error ?? "" }));
+          toast.success(t("ck.branched", { branch: r.branch ?? clean, id: r.head ?? node.id }));
+          onBranched(node.id);
+          setName("");
+          setOpen(false);
+        },
+        onError: (err) => toast.error(t("ck.failed", { error: err.message })),
+      },
+    );
+  };
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button size="sm" variant="secondary">
+          <GitBranchPlus />
+          {t("ck.newBranch")}
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="sm:max-w-md">
+        <form onSubmit={submit} className="space-y-4">
+          <DialogHeader>
+            <DialogTitle>{t("ck.branchTitle", { name: title })}</DialogTitle>
+            <DialogDescription>{t("ck.branchBody", { branch: tree.branch })}</DialogDescription>
+          </DialogHeader>
+          <label className="block space-y-1.5">
+            <span className="text-xs text-muted-foreground">{t("ck.branchName")}</span>
+            <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder={t("ck.branchPh")} maxLength={80} aria-invalid={!!error} />
+            {error ? <span className="block text-[11px] text-destructive">{error}</span> : null}
+          </label>
+          <DialogFooter>
+            <Button type="button" variant="secondary" size="sm" onClick={() => setOpen(false)}>{t("common.cancel")}</Button>
+            <Button type="submit" size="sm" disabled={!clean || !!error || branch.isPending}>{t("ck.branchCreate")}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
