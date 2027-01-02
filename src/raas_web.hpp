@@ -29,6 +29,7 @@ namespace mrl::raas {
 struct WebResult {
   int exit_code = 0;
   std::string text;
+  std::string source;  // "tinyfish_search", "tinyfish_fetch", "wikipedia_api", "cache", "blocked"
   double wall_ms = 0.0;
   bool cached = false;
 };
@@ -87,6 +88,7 @@ class TinyFishWebService {
     std::string ckey = "s_" + fnv1a_hex(query);
     if (try_cache_get(ckey, wr.text)) {
       wr.cached = true;
+      wr.source = "cache";
       wr.wall_ms = elapsed_ms(t0);
       return wr;
     }
@@ -113,10 +115,36 @@ class TinyFishWebService {
       wr.text = "No search results found for query: " + query;
     } else {
       wr.text = formatted;
+      wr.source = "tinyfish_search";
       cache_put(ckey, wr.text);
     }
     wr.wall_ms = elapsed_ms(t0);
     return wr;
+  }
+
+  // Detect https://<lang>[.m].wikipedia.org/wiki/<Title> -> extract (lang, title) for direct MediaWiki API routing!
+  static bool parse_wikipedia_url(const std::string& url, std::string& out_lang, std::string& out_title) {
+    size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return false;
+    size_t host_s = scheme + 3;
+    size_t path_s = url.find('/', host_s);
+    if (path_s == std::string::npos) return false;
+    std::string host = url.substr(host_s, path_s - host_s);
+    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const std::string suf = ".wikipedia.org";
+    if (host.size() <= suf.size() || host.compare(host.size() - suf.size(), suf.size(), suf) != 0) return false;
+    std::string sub = host.substr(0, host.size() - suf.size());
+    if (sub.size() > 2 && sub.compare(sub.size() - 2, 2, ".m") == 0) sub = sub.substr(0, sub.size() - 2);
+    if (sub.empty() || sub.find('.') != std::string::npos) return false;
+    const std::string wpref = "/wiki/";
+    if (url.compare(path_s, wpref.size(), wpref) != 0) return false;
+    size_t ts = path_s + wpref.size();
+    size_t te = url.find_first_of("#?", ts);
+    std::string title = (te == std::string::npos) ? url.substr(ts) : url.substr(ts, te - ts);
+    if (title.empty()) return false;
+    out_lang = sub;
+    out_title = title;
+    return true;
   }
 
   WebResult fetch(const std::string& url) {
@@ -129,18 +157,35 @@ class TinyFishWebService {
     }
     if (is_blocked_url(url)) {
       wr.exit_code = 1;
+      wr.source = "blocked";
       wr.text = "ERROR: url_not_allowed (domain blocked by anti-leakage policy).";
-      return wr;
-    }
-    if (api_key_.empty()) {
-      wr.exit_code = 1;
-      wr.text = "ERROR: TINYFISH_API_KEY not configured in environment or .env.";
       return wr;
     }
     std::string ckey = "f_" + fnv1a_hex(url);
     if (try_cache_get(ckey, wr.text)) {
       wr.cached = true;
+      wr.source = "cache";
       wr.wall_ms = elapsed_ms(t0);
+      return wr;
+    }
+
+    // Heterogeneous Fast-Path: route Wikipedia articles directly to MediaWiki API (saves TinyFish rate limit!)
+    std::string wlang, wtitle;
+    if (parse_wikipedia_url(url, wlang, wtitle)) {
+      std::string formatted = fetch_wikipedia_api(wlang, wtitle, 6000);
+      if (!formatted.empty()) {
+        wr.exit_code = 0;
+        wr.text = formatted;
+        wr.source = "wikipedia_api";
+        cache_put(ckey, wr.text);
+        wr.wall_ms = elapsed_ms(t0);
+        return wr;
+      }
+    }
+
+    if (api_key_.empty()) {
+      wr.exit_code = 1;
+      wr.text = "ERROR: TINYFISH_API_KEY not configured in environment or .env.";
       return wr;
     }
 
@@ -168,6 +213,7 @@ class TinyFishWebService {
       wr.text = "ERROR: empty or unparseable page content from " + url;
     } else {
       wr.text = formatted;
+      wr.source = "tinyfish_fetch";
       cache_put(ckey, wr.text);
     }
     wr.wall_ms = elapsed_ms(t0);
@@ -380,6 +426,32 @@ class TinyFishWebService {
     return out;
   }
 
+  static std::string fetch_wikipedia_api(const std::string& lang, const std::string& raw_title, size_t max_chars) {
+    std::string api_url = "https://" + lang + ".wikipedia.org/w/api.php"
+                          "?action=query&prop=extracts&explaintext=1&redirects=1&format=json&titles=" + raw_title;
+    std::vector<std::string> args = {
+        "/usr/bin/curl", "-sS", "-L", "-m", "12",
+        "-A", "MaxwellRL/1.0 (https://github.com/shiqimei/maxwell)",
+        "-H", "Accept: application/json",
+        api_url
+    };
+    std::string body;
+    if (run_curl(args, body) != 0 || body.empty()) return "";
+    size_t pages = body.find("\"pages\"");
+    if (pages == std::string::npos) return "";
+    std::string title, extract;
+    extract_json_str(body, pages, body.size(), "title", title);
+    extract_json_str(body, pages, body.size(), "extract", extract);
+    if (extract.empty()) return "";
+    // Match exact TinyFish Fetch output schema: "# <Title>\n\n<text>" truncated identically!
+    std::string out = title.empty() ? extract : ("# " + title + "\n\n" + extract);
+    if (out.size() > max_chars) {
+      out.resize(max_chars);
+      out += "\n...[truncated]";
+    }
+    return out;
+  }
+
   bool try_cache_get(const std::string& key, std::string& out) {
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -418,5 +490,45 @@ class TinyFishWebService {
   std::mutex mu_;
   std::unordered_map<std::string, std::string> mem_cache_;
 };
+
+// Built-in unit test verifying heterogeneous Wikipedia API routing, output format parity, cache & anti-cheat!
+inline bool run_web_self_test(std::ostream& os) {
+  std::string lang, title;
+  bool p1 = TinyFishWebService::parse_wikipedia_url("https://en.wikipedia.org/wiki/Electron_mass", lang, title) &&
+            lang == "en" && title == "Electron_mass";
+  bool p2 = TinyFishWebService::parse_wikipedia_url("https://en.m.wikipedia.org/wiki/Maxwell%27s_equations#Formulation", lang, title) &&
+            lang == "en" && title == "Maxwell%27s_equations";
+  bool p3 = !TinyFishWebService::parse_wikipedia_url("https://arxiv.org/abs/2501.00001", lang, title);
+
+  std::string tmp_cache = "/tmp/maxwell_web_ut_" + std::to_string(getpid());
+  TinyFishWebService web(tmp_cache);
+
+  auto w1 = web.fetch("https://en.wikipedia.org/wiki/Electron_mass");
+  bool wiki_ok = (w1.exit_code == 0 && w1.source == "wikipedia_api" &&
+                  w1.text.rfind("# Electron mass\n\n", 0) == 0 &&
+                  w1.text.size() <= 6032 &&
+                  (w1.text.find("0.510") != std::string::npos || w1.text.find("MeV") != std::string::npos));
+
+  auto w2 = web.fetch("https://en.wikipedia.org/wiki/Electron_mass");
+  bool cache_ok = (w2.exit_code == 0 && w2.cached && w2.source == "cache" && w2.text == w1.text);
+
+  auto wb = web.fetch("https://huggingface.co/datasets/Idavidrein/gpqa");
+  bool block_ok = (wb.exit_code == 1 && wb.source == "blocked" && wb.text.find("url_not_allowed") != std::string::npos);
+
+  auto ws = web.search("Planck constant value");
+  bool search_ok = !web.enabled() || (ws.exit_code == 0 && ws.source == "tinyfish_search" && ws.text.find("[1] ") != std::string::npos);
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_cache, ec);
+
+  bool all_ok = p1 && p2 && p3 && wiki_ok && cache_ok && block_ok && search_ok;
+  os << "[Web Self-Test] parse=" << (p1 && p2 && p3)
+     << " wiki_api=" << wiki_ok << " (" << w1.source << ", " << static_cast<int>(w1.wall_ms) << "ms, " << w1.text.size() << "B)"
+     << " cache=" << cache_ok << " (" << w2.wall_ms << "ms)"
+     << " anticheat=" << block_ok
+     << " tinyfish_search=" << search_ok
+     << " -> " << (all_ok ? "PASS" : "FAIL") << "\n";
+  return all_ok;
+}
 
 }  // namespace mrl::raas

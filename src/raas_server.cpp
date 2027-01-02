@@ -354,6 +354,7 @@ int main(int argc, char** argv) {
   bool bench_pipeline = false;
   bool test_tok = false;
   bool test_mcs = false;
+  bool test_web = false;
   int port = 0;
   int http_port = 0;
   int jarvis_slots = 32;
@@ -371,6 +372,7 @@ int main(int argc, char** argv) {
     else if (a == "--bench-pipeline") bench_pipeline = true;
     else if (a == "--test-tokenizer") test_tok = true;
     else if (a == "--test-mcs") test_mcs = true;
+    else if (a == "--test-web") test_web = true;
     else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
     else if (a == "--http-port" && i + 1 < argc) http_port = std::stoi(argv[++i]);
     else if (a == "--peer" && i + 1 < argc) peer_host = argv[++i];
@@ -394,6 +396,9 @@ int main(int argc, char** argv) {
 
   if (test_mcs) {
     return mrl::raas::run_mcs_self_test(std::cout) ? 0 : 1;
+  }
+  if (test_web) {
+    return mrl::raas::run_web_self_test(std::cout) ? 0 : 1;
   }
 
   auto t_all = std::chrono::steady_clock::now();
