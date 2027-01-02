@@ -1145,15 +1145,19 @@ int main(int argc, char** argv) {
 
   if (port > 0) {
     std::thread train_th([&] {
-      while (!tq.is_closed() || rq.ready_count() >= 12) {
-        auto groups = rq.pop_groups(12, 2000);
-        if (groups.size() == 12) {
+      constexpr size_t kLiveTrainGroups = 4;  // 4 x K=8 = 32 rollouts per live async RLOO update
+      while (!tq.is_closed() || rq.ready_count() >= kLiveTrainGroups) {
+        auto groups = rq.pop_groups(kLiveTrainGroups, 2000);
+        if (groups.size() >= kLiveTrainGroups) {
           auto st = trainer.train_rloo_round(groups);
           std::cout << "  [Trainer-C++20] policy v" << st.policy_ver << " updated in " << st.train_s
                     << "s (sync=" << st.sync_ms << "ms, fresh=" << st.fresh_samples
                     << ", stale_drop=" << st.stale_dropped << ", updates=" << st.updates
-                    << ", loss=" << st.avg_loss << ")\n" << std::flush;
-          auditor.evaluate_and_gate("v" + std::to_string(st.policy_ver), st.lora_bytes);
+                    << ", zv_skip=" << st.zero_var_skipped << ", loss=" << st.avg_loss
+                    << ", kl=" << st.avg_kl_base << ", H=" << st.avg_entropy << ")\n" << std::flush;
+          if (st.updates > 0) {
+            auditor.evaluate_and_gate("v" + std::to_string(st.policy_ver), st.lora_bytes);
+          }
         }
       }
     });

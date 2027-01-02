@@ -248,6 +248,7 @@ class ReplayQueue {
     std::unique_lock<std::mutex> lk(mu_);
     cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
                  [&] { return ready_groups_.size() >= n_groups || closed_; });
+    if (ready_groups_.size() < n_groups && !closed_) return {};
     size_t take = std::min(n_groups, ready_groups_.size());
     std::vector<Group> out;
     out.reserve(take);
