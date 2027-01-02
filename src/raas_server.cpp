@@ -358,6 +358,7 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
 }
 
 int main(int argc, char** argv) {
+  signal(SIGPIPE, SIG_IGN);  // Never crash when SSE/HTTP clients disconnect mid-stream!
   std::string worker_bin = "/tmp/maxwell/build/maxwell-worker";
   std::string model_jarvis = "/Users/shiqi/models/MiniCPM5-2B/model-00000-of-00001.safetensors";
   std::string model_mini = "/tmp/metal_rl_cluster/model-00000-of-00001.safetensors";
