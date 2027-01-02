@@ -37,7 +37,8 @@ struct WebResult {
 
 class TinyFishWebService {
  public:
-  explicit TinyFishWebService(std::string cache_dir = "/tmp/maxwell/web_cache")
+  explicit TinyFishWebService(std::string cache_dir = "/tmp/maxwell/web_cache",
+                              std::string arxiv_db_override = "")
       : cache_dir_(std::move(cache_dir)) {
     api_key_ = load_api_key();
     if (const char* ku = std::getenv("KIWIX_URL"); ku && ku[0]) {
@@ -45,7 +46,9 @@ class TinyFishWebService {
     } else {
       kiwix_url_ = "http://127.0.0.1:8099";
     }
-    if (const char* ad = std::getenv("ARXIV_DB_PATH"); ad && ad[0]) {
+    if (!arxiv_db_override.empty()) {
+      arxiv_db_path_ = std::move(arxiv_db_override);
+    } else if (const char* ad = std::getenv("ARXIV_DB_PATH"); ad && ad[0]) {
       arxiv_db_path_ = ad;
     } else {
       arxiv_db_path_ = "/Volumes/JarvisData/Services/arxiv/arxiv_fts5.db";
@@ -963,75 +966,130 @@ class TinyFishWebService {
   std::chrono::steady_clock::time_point kiwix_cat_ts_{};
 };
 
-// Built-in unit test verifying L2 Local Kiwix + L3 Wikipedia API + format parity + cache + anti-cheat!
+// Full-Stack Integration Test verifying EVERY tier:
+// L0 Anti-Cheat -> L1 RAM & Disk Cache -> L2A Kiwix SSD -> L2B arXiv FTS5 ->
+// L3A Wikipedia API -> L3B arXiv API & ar5iv HTML -> L3C TinyFish Real-Time Fallback!
 inline bool run_web_self_test(std::ostream& os) {
-  std::string lang, title;
+  auto check = [&](const char* name, bool ok, const std::string& detail) {
+    os << "  [" << (ok ? "PASS" : "FAIL") << "] " << name << ": " << detail << "\n";
+    return ok;
+  };
+  bool all_ok = true;
+  os << "=== Maxwell Web Search & Fetch Full-Stack Integration Test (L0/L1/L2/L3) ===\n";
+
+  // 0. URL Parser Unit Checks
+  std::string lang, title, aid;
+  bool want_full = false;
   bool p1 = TinyFishWebService::parse_wikipedia_url("https://en.wikipedia.org/wiki/Electron_mass", lang, title) &&
             lang == "en" && title == "Electron_mass";
   bool p2 = TinyFishWebService::parse_wikipedia_url("https://en.m.wikipedia.org/wiki/Maxwell%27s_equations#Formulation", lang, title) &&
             lang == "en" && title == "Maxwell%27s_equations";
   bool p3 = !TinyFishWebService::parse_wikipedia_url("https://arxiv.org/abs/2501.00001", lang, title);
-  std::string aid;
-  bool want_full = false;
   bool p4 = TinyFishWebService::parse_arxiv_url("https://arxiv.org/abs/1706.03762", aid, want_full) &&
             aid == "1706.03762" && !want_full;
   bool p5 = TinyFishWebService::parse_arxiv_url("https://ar5iv.labs.arxiv.org/html/1706.03762", aid, want_full) &&
             aid == "1706.03762" && want_full;
+  all_ok &= check("URL Parsers (Wiki + arXiv + ar5iv)", p1 && p2 && p3 && p4 && p5, "5/5 cases");
 
-  std::string tmp_cache = "/tmp/maxwell_web_ut_" + std::to_string(getpid());
+  std::string tmp_cache = "/tmp/maxwell_web_it_" + std::to_string(getpid());
   TinyFishWebService web(tmp_cache);
 
-  // Test L2 Local Kiwix + arXiv search & fetch
-  auto ks = web.search("quicksort");
-  bool kiwix_search_ok = (ks.exit_code == 0 && !ks.text.empty());
-  bool kiwix_fetch_ok = true;
-  std::string kf_info = "skipped";
-  size_t ku = ks.text.find("http://127.0.0.1:8099/content/");
-  if (ku != std::string::npos) {
-    size_t ke = ks.text.find_first_of(" \r\n", ku);
-    std::string kurl = ks.text.substr(ku, ke - ku);
-    auto kf = web.fetch(kurl);
-    kiwix_fetch_ok = (kf.exit_code == 0 && kf.source == "kiwix_local" && kf.text.rfind("# ", 0) == 0 && kf.text.size() <= 6032);
-    kf_info = kf.source + ", " + std::to_string(static_cast<int>(kf.wall_ms)) + "ms, " + std::to_string(kf.text.size()) + "B";
-  }
+  // 1. L0 Anti-Cheat Guard
+  auto b1 = web.fetch("https://huggingface.co/datasets/Idavidrein/gpqa");
+  auto b2 = web.fetch("https://github.com/laude-institute/harbor-datasets/blob/main/gpqa.json");
+  bool l0_ok = (b1.exit_code == 1 && b1.source == "blocked" && b2.exit_code == 1 && b2.source == "blocked");
+  all_ok &= check("L0 Anti-Cheat (blocked_domains)", l0_ok, "huggingface=" + b1.source + ", harbor=" + b2.source);
 
-  // Test L2B Local arXiv / L3 Free arXiv API + ar5iv HTML
-  auto ax_abs = web.fetch("https://arxiv.org/abs/1706.03762");
-  bool arxiv_abs_ok = (ax_abs.exit_code == 0 &&
-                       (ax_abs.source == "arxiv_local" || ax_abs.source == "arxiv_api") &&
-                       ax_abs.text.rfind("# ", 0) == 0 &&
-                       ax_abs.text.find("Transformer") != std::string::npos);
+  // 2. Merged L2A (Kiwix) + L2B (arXiv FTS5) + L3C (TinyFish) Search
+  auto s_all = web.search("quantum entanglement");
+  bool has_kiwix_url = (s_all.text.find("http://127.0.0.1:8099/content/") != std::string::npos);
+  bool has_arxiv_url = (s_all.text.find("https://arxiv.org/abs/") != std::string::npos);
+  bool search_ok = (s_all.exit_code == 0 && !s_all.text.empty() && has_kiwix_url && has_arxiv_url);
+  all_ok &= check("Search Merge (Kiwix + arXiv FTS5 + TinyFish)", search_ok,
+                  "source=" + s_all.source + ", " + std::to_string(static_cast<int>(s_all.wall_ms)) + "ms, " +
+                  std::to_string(s_all.text.size()) + "B");
+
+  // 3. L2A Local Offline Kiwix Fetch
+  bool l2a_ok = false;
+  std::string l2a_detail = "no kiwix url in search";
+  size_t ku = s_all.text.find("http://127.0.0.1:8099/content/");
+  if (ku != std::string::npos) {
+    size_t ke = s_all.text.find_first_of(" \r\n", ku);
+    std::string kurl = s_all.text.substr(ku, ke - ku);
+    auto kf = web.fetch(kurl);
+    l2a_ok = (kf.exit_code == 0 && kf.source == "kiwix_local" &&
+              kf.text.rfind("# ", 0) == 0 && kf.text.size() <= 6032);
+    l2a_detail = "source=" + kf.source + ", " + std::to_string(static_cast<int>(kf.wall_ms)) +
+                 "ms, " + std::to_string(kf.text.size()) + "B, url=" + kurl;
+  }
+  all_ok &= check("L2A Local Kiwix Fetch", l2a_ok, l2a_detail);
+
+  // 4. L2B Local Offline arXiv SQLite FTS5 Fetch
+  bool l2b_ok = false;
+  std::string l2b_detail = "no arxiv url in search";
+  size_t au = s_all.text.find("https://arxiv.org/abs/");
+  if (au != std::string::npos) {
+    size_t ae = s_all.text.find_first_of(" \r\n", au);
+    std::string aurl = s_all.text.substr(au, ae - au);
+    auto af = web.fetch(aurl);
+    l2b_ok = (af.exit_code == 0 && af.source == "arxiv_local" &&
+              af.text.rfind("# ", 0) == 0 && af.text.size() <= 6032);
+    l2b_detail = "source=" + af.source + ", " + std::to_string(af.wall_ms) +
+                 "ms, " + std::to_string(af.text.size()) + "B, url=" + aurl;
+  }
+  all_ok &= check("L2B Local arXiv SQLite Fetch", l2b_ok, l2b_detail);
+
+  // 5. L3A Free Wikipedia MediaWiki API (or local Kiwix once enwiki ZIM finishes)
+  auto w1 = web.fetch("https://en.wikipedia.org/wiki/Electron_mass");
+  bool l3a_ok = (w1.exit_code == 0 && (w1.source == "wikipedia_api" || w1.source == "kiwix_local") &&
+                 w1.text.rfind("# Electron mass\n\n", 0) == 0 && w1.text.size() <= 6032 &&
+                 (w1.text.find("0.510") != std::string::npos || w1.text.find("MeV") != std::string::npos));
+  all_ok &= check("L3A Wikipedia API Fast-Path", l3a_ok,
+                  "source=" + w1.source + ", " + std::to_string(static_cast<int>(w1.wall_ms)) +
+                  "ms, " + std::to_string(w1.text.size()) + "B");
+
+  // 6. L3B Free arXiv Atom API Fallback (isolated with nonexistent local DB) + ar5iv HTML5 Full Paper
+  TinyFishWebService web_no_local_ax(tmp_cache + "_ax", "/nonexistent_arxiv.db");
+  auto ax_api = web_no_local_ax.fetch("https://arxiv.org/abs/1706.03762");
+  bool l3b_api_ok = (ax_api.exit_code == 0 && ax_api.source == "arxiv_api" &&
+                     ax_api.text.rfind("# ", 0) == 0 && ax_api.text.find("Transformer") != std::string::npos);
+  all_ok &= check("L3B Free arXiv Atom API Fallback", l3b_api_ok,
+                  "source=" + ax_api.source + ", " + std::to_string(static_cast<int>(ax_api.wall_ms)) +
+                  "ms, " + std::to_string(ax_api.text.size()) + "B");
 
   auto ax_html = web.fetch("https://ar5iv.labs.arxiv.org/html/1706.03762");
-  bool ar5iv_ok = (ax_html.exit_code == 0 && ax_html.source == "ar5iv_html" &&
-                   ax_html.text.rfind("# ", 0) == 0 && ax_html.text.size() <= 6032);
+  bool l3b_html_ok = (ax_html.exit_code == 0 && ax_html.source == "ar5iv_html" &&
+                      ax_html.text.rfind("# ", 0) == 0 && ax_html.text.size() <= 6032);
+  all_ok &= check("L3B Free ar5iv HTML5 Full Paper", l3b_html_ok,
+                  "source=" + ax_html.source + ", " + std::to_string(static_cast<int>(ax_html.wall_ms)) +
+                  "ms, " + std::to_string(ax_html.text.size()) + "B");
 
-  auto w1 = web.fetch("https://en.wikipedia.org/wiki/Electron_mass");
-  bool wiki_ok = (w1.exit_code == 0 && (w1.source == "wikipedia_api" || w1.source == "kiwix_local") &&
-                  w1.text.rfind("# Electron mass\n\n", 0) == 0 &&
-                  w1.text.size() <= 6032 &&
-                  (w1.text.find("0.510") != std::string::npos || w1.text.find("MeV") != std::string::npos));
+  // 7. L3C TinyFish Real-Time Fetch API Fallback (public URL outside Kiwix/Wiki/arXiv)
+  auto tf = web.fetch("https://docs.python.org/3/library/math.html");
+  bool l3c_ok = (tf.exit_code == 0 && tf.source == "tinyfish_fetch" &&
+                 !tf.text.empty() && tf.text.size() <= 6032 &&
+                 (tf.text.find("math") != std::string::npos || tf.text.find("Mathematical") != std::string::npos));
+  all_ok &= check("L3C TinyFish Live Fetch Fallback", l3c_ok,
+                  "source=" + tf.source + ", " + std::to_string(static_cast<int>(tf.wall_ms)) +
+                  "ms, " + std::to_string(tf.text.size()) + "B");
 
-  auto w2 = web.fetch("https://en.wikipedia.org/wiki/Electron_mass");
-  bool cache_ok = (w2.exit_code == 0 && w2.cached && w2.source == "cache" && w2.text == w1.text);
+  // 8. L1A RAM Cache Hit + L1B Cold-Instance Disk Cache Hit (byte-identical)
+  auto c_ram = web.fetch("https://docs.python.org/3/library/math.html");
+  bool l1_ram_ok = (c_ram.exit_code == 0 && c_ram.cached && c_ram.source == "cache" && c_ram.text == tf.text);
+  all_ok &= check("L1A RAM Cache Hit", l1_ram_ok,
+                  "source=" + c_ram.source + ", " + std::to_string(c_ram.wall_ms) + "ms");
 
-  auto wb = web.fetch("https://huggingface.co/datasets/Idavidrein/gpqa");
-  bool block_ok = (wb.exit_code == 1 && wb.source == "blocked" && wb.text.find("url_not_allowed") != std::string::npos);
+  TinyFishWebService web_cold(tmp_cache);  // empty RAM cache, same disk cache_dir
+  auto c_disk = web_cold.fetch("https://docs.python.org/3/library/math.html");
+  bool l1_disk_ok = (c_disk.exit_code == 0 && c_disk.cached && c_disk.source == "cache" && c_disk.text == tf.text);
+  all_ok &= check("L1B Disk Cache Persistence Hit", l1_disk_ok,
+                  "source=" + c_disk.source + ", " + std::to_string(c_disk.wall_ms) + "ms");
 
   std::error_code ec;
   std::filesystem::remove_all(tmp_cache, ec);
+  std::filesystem::remove_all(tmp_cache + "_ax", ec);
 
-  bool all_ok = p1 && p2 && p3 && p4 && p5 && kiwix_search_ok && kiwix_fetch_ok &&
-                arxiv_abs_ok && ar5iv_ok && wiki_ok && cache_ok && block_ok;
-  os << "[Web Self-Test] parse=" << (p1 && p2 && p3 && p4 && p5)
-     << " search=" << kiwix_search_ok << " (" << ks.source << ")"
-     << " kiwix_fetch=" << kiwix_fetch_ok << " (" << kf_info << ")"
-     << " arxiv_abs=" << arxiv_abs_ok << " (" << ax_abs.source << ", " << static_cast<int>(ax_abs.wall_ms) << "ms)"
-     << " ar5iv=" << ar5iv_ok << " (" << ax_html.source << ", " << static_cast<int>(ax_html.wall_ms) << "ms, " << ax_html.text.size() << "B)"
-     << " wiki=" << wiki_ok << " (" << w1.source << ", " << static_cast<int>(w1.wall_ms) << "ms)"
-     << " cache=" << cache_ok << " (" << w2.wall_ms << "ms)"
-     << " anticheat=" << block_ok
-     << " -> " << (all_ok ? "PASS" : "FAIL") << "\n";
+  os << "=== RESULT: " << (all_ok ? "ALL 10/10 TIERS PASS" : "FAILED") << " ===\n";
   return all_ok;
 }
 
