@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sqlite3.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,6 +44,11 @@ class TinyFishWebService {
       kiwix_url_ = ku;
     } else {
       kiwix_url_ = "http://127.0.0.1:8099";
+    }
+    if (const char* ad = std::getenv("ARXIV_DB_PATH"); ad && ad[0]) {
+      arxiv_db_path_ = ad;
+    } else {
+      arxiv_db_path_ = "/Volumes/JarvisData/Services/arxiv/arxiv_fts5.db";
     }
     if (!cache_dir_.empty()) {
       std::error_code ec;
@@ -99,8 +105,10 @@ class TinyFishWebService {
       return wr;
     }
 
-    // L2 Fast-Path: try local offline Kiwix (<5ms, zero quota!) and merge with TinyFish if needed
-    std::string kiwix_fmt = search_kiwix(query, 3, 1400);
+    // L2 Fast-Paths: local offline Kiwix (<5ms) + local arXiv SQLite FTS5 (<3ms) + L3 TinyFish
+    std::string kiwix_fmt = search_kiwix(query, 2, 1000);
+    std::string arxiv_fmt = search_arxiv_local(query, 2, 1000);
+    bool have_l2 = !kiwix_fmt.empty() || !arxiv_fmt.empty();
     std::string tf_fmt;
     if (!api_key_.empty()) {
       std::string url = "https://api.search.tinyfish.ai?query=" + url_encode(query);
@@ -112,22 +120,28 @@ class TinyFishWebService {
       };
       std::string body;
       if (run_curl(args, body) == 0 && !body.empty()) {
-        tf_fmt = format_search_json(body, kiwix_fmt.empty() ? 5 : 3, kiwix_fmt.empty() ? 2200 : 1200);
+        tf_fmt = format_search_json(body, have_l2 ? 2 : 5, have_l2 ? 1000 : 2200);
       }
     }
 
-    if (!kiwix_fmt.empty() && !tf_fmt.empty()) {
-      wr.text = kiwix_fmt + tf_fmt;
-      if (wr.text.size() > 2400) wr.text.resize(2400);
-      wr.source = "kiwix+tinyfish";
-      cache_put(ckey, wr.text);
-    } else if (!kiwix_fmt.empty()) {
-      wr.text = kiwix_fmt;
-      wr.source = "kiwix_local";
-      cache_put(ckey, wr.text);
-    } else if (!tf_fmt.empty()) {
-      wr.text = tf_fmt;
-      wr.source = "tinyfish_search";
+    std::string combined;
+    std::string src;
+    auto add_part = [&](const std::string& part, const char* tag) {
+      if (part.empty()) return;
+      combined += part;
+      if (!src.empty()) src += "+";
+      src += tag;
+    };
+    add_part(kiwix_fmt, "kiwix");
+    add_part(arxiv_fmt, "arxiv");
+    add_part(tf_fmt, "tinyfish");
+
+    if (!combined.empty()) {
+      if (combined.size() > 2600) combined.resize(2600);
+      wr.text = std::move(combined);
+      wr.source = (src == "tinyfish") ? "tinyfish_search" :
+                  (src == "kiwix") ? "kiwix_local" :
+                  (src == "arxiv") ? "arxiv_local" : src;
       cache_put(ckey, wr.text);
     } else {
       wr.exit_code = 1;
@@ -135,6 +149,34 @@ class TinyFishWebService {
     }
     wr.wall_ms = elapsed_ms(t0);
     return wr;
+  }
+
+  // Detect arxiv.org/(abs|html|pdf)/<id> or ar5iv(.labs.arxiv).org/html/<id>
+  static bool parse_arxiv_url(const std::string& url, std::string& out_id, bool& out_want_full) {
+    size_t sc = url.find("://");
+    if (sc == std::string::npos) return false;
+    size_t hs = sc + 3;
+    size_t ps = url.find('/', hs);
+    if (ps == std::string::npos) return false;
+    std::string host = url.substr(hs, ps - hs);
+    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    bool is_arxiv = (host == "arxiv.org" || host == "www.arxiv.org" || host == "export.arxiv.org");
+    bool is_ar5iv = (host == "ar5iv.labs.arxiv.org" || host == "ar5iv.org");
+    if (!is_arxiv && !is_ar5iv) return false;
+    std::string path = url.substr(ps);
+    size_t cut = path.find_first_of("#?");
+    if (cut != std::string::npos) path.resize(cut);
+    while (!path.empty() && path.back() == '/') path.pop_back();
+    std::string id;
+    if (path.rfind("/abs/", 0) == 0) { id = path.substr(5); out_want_full = false; }
+    else if (path.rfind("/pdf/", 0) == 0) { id = path.substr(5); out_want_full = false; }
+    else if (path.rfind("/html/", 0) == 0) { id = path.substr(6); out_want_full = true; }
+    else return false;
+    if (id.size() > 4 && id.compare(id.size() - 4, 4, ".pdf") == 0) id.resize(id.size() - 4);
+    if (id.empty()) return false;
+    if (is_ar5iv) out_want_full = true;
+    out_id = id;
+    return true;
   }
 
   // Detect https://<lang>[.m].wikipedia.org/wiki/<Title> -> extract (lang, title) for direct MediaWiki API routing!
@@ -194,6 +236,43 @@ class TinyFishWebService {
         cache_put(ckey, wr.text);
         wr.wall_ms = elapsed_ms(t0);
         return wr;
+      }
+    }
+
+    // L2B + L3A Fast-Path: arXiv local SQLite (<1ms) / free ar5iv HTML / free export.arxiv.org API
+    {
+      std::string aid;
+      bool want_full = false;
+      if (parse_arxiv_url(url, aid, want_full)) {
+        if (want_full) {
+          std::string html_fmt = fetch_ar5iv_html(aid, 6000);
+          if (!html_fmt.empty()) {
+            wr.exit_code = 0;
+            wr.text = std::move(html_fmt);
+            wr.source = "ar5iv_html";
+            cache_put(ckey, wr.text);
+            wr.wall_ms = elapsed_ms(t0);
+            return wr;
+          }
+        }
+        std::string local_fmt = fetch_arxiv_local(aid, 6000);
+        if (!local_fmt.empty()) {
+          wr.exit_code = 0;
+          wr.text = std::move(local_fmt);
+          wr.source = "arxiv_local";
+          cache_put(ckey, wr.text);
+          wr.wall_ms = elapsed_ms(t0);
+          return wr;
+        }
+        std::string api_fmt = fetch_arxiv_api(aid, 6000);
+        if (!api_fmt.empty()) {
+          wr.exit_code = 0;
+          wr.text = std::move(api_fmt);
+          wr.source = "arxiv_api";
+          cache_put(ckey, wr.text);
+          wr.wall_ms = elapsed_ms(t0);
+          return wr;
+        }
       }
     }
 
@@ -712,8 +791,171 @@ class TinyFishWebService {
     return html_to_clean_text(body, title, max_chars);
   }
 
+  static std::string build_fts5_query(const std::string& query, bool use_or) {
+    std::vector<std::string> toks;
+    std::string cur;
+    for (unsigned char c : query) {
+      if (std::isalnum(c) || c == '_') {
+        cur.push_back(static_cast<char>(std::tolower(c)));
+      } else {
+        if (cur.size() >= 2) toks.push_back(cur);
+        cur.clear();
+      }
+    }
+    if (cur.size() >= 2) toks.push_back(cur);
+    if (toks.empty()) return "";
+    if (toks.size() > 6) toks.resize(6);
+    std::string out;
+    for (size_t i = 0; i < toks.size(); ++i) {
+      if (i > 0) out += (use_or ? " OR " : " ");
+      out += "\"" + toks[i] + "\"";
+    }
+    return out;
+  }
+
+  std::string search_arxiv_local(const std::string& query, int max_results, size_t max_chars) {
+    if (arxiv_db_path_.empty() || !std::filesystem::exists(arxiv_db_path_)) return "";
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(arxiv_db_path_.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+      if (db) sqlite3_close(db);
+      return "";
+    }
+    sqlite3_busy_timeout(db, 1000);
+    auto run_q = [&](const std::string& fts_q) -> std::string {
+      if (fts_q.empty()) return "";
+      const char* sql =
+          "SELECT p.id, p.title, p.categories, p.abstract "
+          "FROM papers_fts f JOIN papers p ON p.rowid = f.rowid "
+          "WHERE papers_fts MATCH ? ORDER BY bm25(papers_fts) LIMIT ?;";
+      sqlite3_stmt* stmt = nullptr;
+      if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return "";
+      sqlite3_bind_text(stmt, 1, fts_q.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int(stmt, 2, max_results);
+      std::ostringstream oss;
+      int shown = 0;
+      while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char* cid = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        const char* ctitle = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        const char* ccats = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+        const char* cabst = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+        if (!cid || !ctitle) continue;
+        std::string id(cid), title(ctitle), cats(ccats ? ccats : ""), abst(cabst ? cabst : "");
+        if (abst.size() > 260) abst.resize(260);
+        shown++;
+        oss << "[A" << shown << "] " << title << " (arXiv:" << id;
+        if (!cats.empty()) oss << ", " << cats;
+        oss << ")\nURL: https://arxiv.org/abs/" << id << "\n";
+        if (!abst.empty()) oss << "Snippet: " << abst << "\n";
+        oss << "\n";
+        if (oss.str().size() >= max_chars) break;
+      }
+      sqlite3_finalize(stmt);
+      return oss.str();
+    };
+    std::string res = run_q(build_fts5_query(query, false));
+    if (res.empty()) res = run_q(build_fts5_query(query, true));
+    sqlite3_close(db);
+    return res;
+  }
+
+  std::string fetch_arxiv_local(const std::string& raw_id, size_t max_chars) {
+    if (arxiv_db_path_.empty() || !std::filesystem::exists(arxiv_db_path_)) return "";
+    std::string id = raw_id;
+    size_t vp = id.rfind('v');
+    std::string base_id = id;
+    if (vp != std::string::npos && vp + 1 < id.size() && std::isdigit(static_cast<unsigned char>(id[vp + 1]))) {
+      base_id = id.substr(0, vp);
+    }
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(arxiv_db_path_.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+      if (db) sqlite3_close(db);
+      return "";
+    }
+    sqlite3_busy_timeout(db, 1000);
+    const char* sql = "SELECT id, title, authors, categories, abstract FROM papers WHERE id = ? OR id = ? LIMIT 1;";
+    sqlite3_stmt* stmt = nullptr;
+    std::string out;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(stmt, 2, base_id.c_str(), -1, SQLITE_TRANSIENT);
+      if (sqlite3_step(stmt) == SQLITE_ROW) {
+        std::string pid(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0)));
+        std::string title(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1)));
+        const char* ca = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+        const char* cc = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+        const char* cab = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4));
+        out = "# " + title + "\n\narXiv: " + pid;
+        if (cc && cc[0]) out += " | Categories: " + std::string(cc);
+        if (ca && ca[0]) out += " | Authors: " + std::string(ca);
+        out += "\n\n";
+        if (cab) out += cab;
+      }
+      sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+    if (out.size() > max_chars) {
+      out.resize(max_chars);
+      out += "\n...[truncated]";
+    }
+    return out;
+  }
+
+  static std::string fetch_ar5iv_html(const std::string& aid, size_t max_chars) {
+    std::string url = "https://ar5iv.labs.arxiv.org/html/" + aid;
+    std::string body;
+    std::vector<std::string> args = {
+        "/usr/bin/curl", "-sS", "-L", "-f", "-m", "15",
+        "-A", "MaxwellRL/1.0 (https://github.com/shiqimei/maxwell)",
+        url
+    };
+    if (run_curl(args, body) != 0 || body.empty()) return "";
+    std::string title;
+    return html_to_clean_text(body, title, max_chars);
+  }
+
+  static std::string fetch_arxiv_api(const std::string& aid, size_t max_chars) {
+    std::string url = "https://export.arxiv.org/api/query?id_list=" + url_encode(aid);
+    std::string body;
+    std::vector<std::string> args = {
+        "/usr/bin/curl", "-sS", "-L", "-m", "12",
+        "-A", "MaxwellRL/1.0 (https://github.com/shiqimei/maxwell)",
+        url
+    };
+    if (run_curl(args, body) != 0 || body.empty()) return "";
+    size_t ent = body.find("<entry>");
+    if (ent == std::string::npos) return "";
+    auto get_tag = [&](const std::string& tag) -> std::string {
+      std::string o = "<" + tag + ">", c = "</" + tag + ">";
+      size_t s = body.find(o, ent);
+      if (s == std::string::npos) return "";
+      size_t e = body.find(c, s + o.size());
+      if (e == std::string::npos) return "";
+      std::string raw = decode_html_entities(body.substr(s + o.size(), e - (s + o.size())));
+      std::string clean;
+      bool sp = false;
+      for (char ch : raw) {
+        if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') {
+          if (!sp && !clean.empty()) clean.push_back(' ');
+          sp = true;
+        } else { clean.push_back(ch); sp = false; }
+      }
+      if (!clean.empty() && clean.back() == ' ') clean.pop_back();
+      return clean;
+    };
+    std::string title = get_tag("title");
+    std::string summary = get_tag("summary");
+    if (summary.empty()) return "";
+    std::string out = (title.empty() ? "" : ("# " + title + "\n\n")) + "arXiv: " + aid + "\n\n" + summary;
+    if (out.size() > max_chars) {
+      out.resize(max_chars);
+      out += "\n...[truncated]";
+    }
+    return out;
+  }
+
   std::string api_key_;
   std::string kiwix_url_;
+  std::string arxiv_db_path_;
   std::string cache_dir_;
   std::mutex mu_;
   std::unordered_map<std::string, std::string> mem_cache_;
@@ -729,13 +971,19 @@ inline bool run_web_self_test(std::ostream& os) {
   bool p2 = TinyFishWebService::parse_wikipedia_url("https://en.m.wikipedia.org/wiki/Maxwell%27s_equations#Formulation", lang, title) &&
             lang == "en" && title == "Maxwell%27s_equations";
   bool p3 = !TinyFishWebService::parse_wikipedia_url("https://arxiv.org/abs/2501.00001", lang, title);
+  std::string aid;
+  bool want_full = false;
+  bool p4 = TinyFishWebService::parse_arxiv_url("https://arxiv.org/abs/1706.03762", aid, want_full) &&
+            aid == "1706.03762" && !want_full;
+  bool p5 = TinyFishWebService::parse_arxiv_url("https://ar5iv.labs.arxiv.org/html/1706.03762", aid, want_full) &&
+            aid == "1706.03762" && want_full;
 
   std::string tmp_cache = "/tmp/maxwell_web_ut_" + std::to_string(getpid());
   TinyFishWebService web(tmp_cache);
 
-  // Test L2 Local Kiwix search & fetch (if kiwix-serve :8099 is running)
+  // Test L2 Local Kiwix + arXiv search & fetch
   auto ks = web.search("quicksort");
-  bool kiwix_search_ok = (ks.exit_code == 0 && (ks.source == "kiwix_local" || ks.source == "kiwix+tinyfish" || ks.source == "tinyfish_search"));
+  bool kiwix_search_ok = (ks.exit_code == 0 && !ks.text.empty());
   bool kiwix_fetch_ok = true;
   std::string kf_info = "skipped";
   size_t ku = ks.text.find("http://127.0.0.1:8099/content/");
@@ -746,6 +994,17 @@ inline bool run_web_self_test(std::ostream& os) {
     kiwix_fetch_ok = (kf.exit_code == 0 && kf.source == "kiwix_local" && kf.text.rfind("# ", 0) == 0 && kf.text.size() <= 6032);
     kf_info = kf.source + ", " + std::to_string(static_cast<int>(kf.wall_ms)) + "ms, " + std::to_string(kf.text.size()) + "B";
   }
+
+  // Test L2B Local arXiv / L3 Free arXiv API + ar5iv HTML
+  auto ax_abs = web.fetch("https://arxiv.org/abs/1706.03762");
+  bool arxiv_abs_ok = (ax_abs.exit_code == 0 &&
+                       (ax_abs.source == "arxiv_local" || ax_abs.source == "arxiv_api") &&
+                       ax_abs.text.rfind("# ", 0) == 0 &&
+                       ax_abs.text.find("Transformer") != std::string::npos);
+
+  auto ax_html = web.fetch("https://ar5iv.labs.arxiv.org/html/1706.03762");
+  bool ar5iv_ok = (ax_html.exit_code == 0 && ax_html.source == "ar5iv_html" &&
+                   ax_html.text.rfind("# ", 0) == 0 && ax_html.text.size() <= 6032);
 
   auto w1 = web.fetch("https://en.wikipedia.org/wiki/Electron_mass");
   bool wiki_ok = (w1.exit_code == 0 && (w1.source == "wikipedia_api" || w1.source == "kiwix_local") &&
@@ -762,10 +1021,13 @@ inline bool run_web_self_test(std::ostream& os) {
   std::error_code ec;
   std::filesystem::remove_all(tmp_cache, ec);
 
-  bool all_ok = p1 && p2 && p3 && kiwix_search_ok && kiwix_fetch_ok && wiki_ok && cache_ok && block_ok;
-  os << "[Web Self-Test] parse=" << (p1 && p2 && p3)
-     << " kiwix_search=" << kiwix_search_ok << " (" << ks.source << ")"
+  bool all_ok = p1 && p2 && p3 && p4 && p5 && kiwix_search_ok && kiwix_fetch_ok &&
+                arxiv_abs_ok && ar5iv_ok && wiki_ok && cache_ok && block_ok;
+  os << "[Web Self-Test] parse=" << (p1 && p2 && p3 && p4 && p5)
+     << " search=" << kiwix_search_ok << " (" << ks.source << ")"
      << " kiwix_fetch=" << kiwix_fetch_ok << " (" << kf_info << ")"
+     << " arxiv_abs=" << arxiv_abs_ok << " (" << ax_abs.source << ", " << static_cast<int>(ax_abs.wall_ms) << "ms)"
+     << " ar5iv=" << ar5iv_ok << " (" << ax_html.source << ", " << static_cast<int>(ax_html.wall_ms) << "ms, " << ax_html.text.size() << "B)"
      << " wiki=" << wiki_ok << " (" << w1.source << ", " << static_cast<int>(w1.wall_ms) << "ms)"
      << " cache=" << cache_ok << " (" << w2.wall_ms << "ms)"
      << " anticheat=" << block_ok

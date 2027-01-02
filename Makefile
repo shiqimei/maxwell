@@ -15,9 +15,9 @@ build/maxwell-worker: src/rl_worker.cpp src/engine.hpp src/orpo_pairs.hpp src/wo
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) src/rl_worker.cpp $(LDFLAGS) -o $@
 
-build/maxwell: src/raas_server.cpp src/raas_mcs.hpp src/raas_queue.hpp src/raas_sandbox.hpp src/raas_service.hpp src/raas_audit.hpp src/raas_http.hpp src/raas_store.hpp src/tokenizer.hpp
+build/maxwell: src/raas_server.cpp src/raas_mcs.hpp src/raas_queue.hpp src/raas_sandbox.hpp src/raas_service.hpp src/raas_audit.hpp src/raas_http.hpp src/raas_store.hpp src/raas_web.hpp src/tokenizer.hpp
 	@mkdir -p build
-	$(CXX) -std=c++20 -O3 -mcpu=apple-m4 -pthread -Isrc src/raas_server.cpp -o $@
+	$(CXX) -std=c++20 -O3 -mcpu=apple-m4 -pthread -Isrc src/raas_server.cpp -lsqlite3 -o $@
 
 # Legacy binary aliases for backward compatibility
 build/metal_rl_engine: build/maxwell-bench
