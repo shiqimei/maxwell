@@ -165,7 +165,7 @@ class TinyFishWebService {
     return wr;
   }
 
-  // Detect arxiv.org/(abs|html|pdf)/<id> or ar5iv(.labs.arxiv).org/html/<id>
+  // Detect arxiv.org, alphaxiv.org, arxiv-vanity.com, or ar5iv(.labs.arxiv).org URLs -> local L2 arXiv / L3 ar5iv!
   static bool parse_arxiv_url(const std::string& url, std::string& out_id, bool& out_want_full) {
     size_t sc = url.find("://");
     if (sc == std::string::npos) return false;
@@ -174,7 +174,9 @@ class TinyFishWebService {
     if (ps == std::string::npos) return false;
     std::string host = url.substr(hs, ps - hs);
     for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    bool is_arxiv = (host == "arxiv.org" || host == "www.arxiv.org" || host == "export.arxiv.org");
+    bool is_arxiv = (host == "arxiv.org" || host == "www.arxiv.org" || host == "export.arxiv.org" ||
+                     host == "alphaxiv.org" || host == "www.alphaxiv.org" ||
+                     host == "arxiv-vanity.com" || host == "www.arxiv-vanity.com");
     bool is_ar5iv = (host == "ar5iv.labs.arxiv.org" || host == "ar5iv.org");
     if (!is_arxiv && !is_ar5iv) return false;
     std::string path = url.substr(ps);
@@ -184,6 +186,8 @@ class TinyFishWebService {
     std::string id;
     if (path.rfind("/abs/", 0) == 0) { id = path.substr(5); out_want_full = false; }
     else if (path.rfind("/pdf/", 0) == 0) { id = path.substr(5); out_want_full = false; }
+    else if (path.rfind("/overview/", 0) == 0) { id = path.substr(10); out_want_full = false; }
+    else if (path.rfind("/papers/", 0) == 0) { id = path.substr(8); out_want_full = true; }
     else if (path.rfind("/html/", 0) == 0) { id = path.substr(6); out_want_full = true; }
     else return false;
     if (id.size() > 4 && id.compare(id.size() - 4, 4, ".pdf") == 0) id.resize(id.size() - 4);
@@ -1243,7 +1247,9 @@ inline bool run_web_self_test(std::ostream& os) {
             aid == "1706.03762" && !want_full;
   bool p5 = TinyFishWebService::parse_arxiv_url("https://ar5iv.labs.arxiv.org/html/1706.03762", aid, want_full) &&
             aid == "1706.03762" && want_full;
-  all_ok &= check("URL Parsers (Wiki + arXiv + ar5iv)", p1 && p2 && p3 && p4 && p5, "5/5 cases");
+  bool p6 = TinyFishWebService::parse_arxiv_url("https://www.alphaxiv.org/abs/2611.35712", aid, want_full) &&
+            aid == "2611.35712" && !want_full;
+  all_ok &= check("URL Parsers (Wiki + arXiv + alphaXiv + ar5iv)", p1 && p2 && p3 && p4 && p5 && p6, "6/6 cases");
 
   std::string tmp_cache = "/tmp/maxwell_web_it_" + std::to_string(getpid());
   TinyFishWebService web(tmp_cache);
