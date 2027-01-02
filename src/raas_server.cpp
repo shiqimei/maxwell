@@ -634,8 +634,13 @@ int main(int argc, char** argv) {
         return {"application/json", session_mgr.list_json()};
       }
       if (path.rfind("/api/sessions/", 0) == 0) {
-        std::string sid = path.substr(14);
-        return {"application/json", session_mgr.session_json(sid)};
+        std::string rest = path.substr(14);
+        size_t runs_pos = rest.find("/runs/");
+        if (runs_pos != std::string::npos) {
+          std::string run_id = rest.substr(runs_pos + 6);
+          return {"application/json", session_mgr.run_json(run_id)};
+        }
+        return {"application/json", session_mgr.session_json(rest)};
       }
       if (path == "/api/pipeline") {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
@@ -742,20 +747,28 @@ int main(int argc, char** argv) {
       }
       return {"application/json", ""};
     });
-    http_srv->set_post_stream_callback([&](int cfd, const std::string& path, const std::string& body) -> bool {
-      if (path.rfind("/api/sessions/", 0) == 0 && path.size() > 14) {
-        std::string rest = path.substr(14);
-        size_t sl = rest.find('/');
-        if (sl != std::string::npos && rest.substr(sl + 1) == "messages/stream") {
-          std::string sid = rest.substr(0, sl);
-          std::string content = http_json::extract_str_field(body, "content");
-          (void)session_mgr.send_message(
-              sid, content, SYS_PROMPT, tok, trainer.jarvis, sb,
-              recorder.current_head(), recorder.current_branch(), /*max_steps=*/6, /*temp=*/0.6f, cfd);
-          return true;
-        }
+    // Cloud Agents v1: GET /api/sessions/{id}/stream & GET /api/sessions/{id}/runs/{runId}/stream (with Last-Event-ID!)
+    http_srv->set_get_stream_callback([&](int cfd, const std::string& path, const std::string& last_event_id) -> bool {
+      if (path.rfind("/api/sessions/", 0) != 0) return false;
+      std::string rest = path.substr(14);
+      const std::string suf = "/stream";
+      if (rest.size() <= suf.size() || rest.compare(rest.size() - suf.size(), suf.size(), suf) != 0) return false;
+      std::string core = rest.substr(0, rest.size() - suf.size());
+      size_t rp = core.find("/runs/");
+      if (rp != std::string::npos) {
+        std::string sid = core.substr(0, rp);
+        std::string rid = core.substr(rp + 6);
+        return session_mgr.stream_run(cfd, sid, rid, last_event_id);
       }
-      return false;
+      return session_mgr.stream_run(cfd, core, "", last_event_id);
+    });
+    http_srv->set_delete_api_callback([&](const std::string& path) -> std::string {
+      if (path.rfind("/api/sessions/", 0) == 0) {
+        std::string sid = path.substr(14);
+        bool ok = session_mgr.delete_session(sid);
+        return ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"session not found\"}";
+      }
+      return "{\"ok\":false,\"error\":\"not found\"}";
     });
     http_srv->set_post_api_callback([&](const std::string& path, const std::string& body) -> std::string {
       if (path == "/api/sessions") {
@@ -779,12 +792,20 @@ int main(int argc, char** argv) {
           bool ok = session_mgr.delete_session(sid);
           return ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"session not found\"}";
         }
-        if (act == "messages") {
-          std::string content = http_json::extract_str_field(body, "content");
-          if (content.empty()) return "{\"error\":\"content is required\"}";
-          return session_mgr.send_message(
-              sid, content, SYS_PROMPT, tok, trainer.jarvis, sb,
+        if (act == "runs" || act == "messages") {
+          // Support both Cloud Agents v1 `{"prompt":{"text":"..."}}` and `{"content":"..."}`!
+          std::string text = http_json::extract_str_field(body, "text");
+          if (text.empty()) text = http_json::extract_str_field(body, "content");
+          if (text.empty()) return "{\"error\":\"prompt.text is required\"}";
+          return session_mgr.start_run(
+              sid, text, SYS_PROMPT, tok, trainer.jarvis, sb,
               recorder.current_head(), recorder.current_branch(), /*max_steps=*/6, /*temp=*/0.6f);
+        }
+        if (act.rfind("runs/", 0) == 0 && act.size() > 12 &&
+            act.compare(act.size() - 7, 7, "/cancel") == 0) {
+          std::string rid = act.substr(5, act.size() - 12);
+          bool ok = session_mgr.cancel_run(rid);
+          return ok ? "{\"ok\":true,\"status\":\"cancelling\"}" : "{\"ok\":false,\"error\":\"run not found\"}";
         }
       }
       if (path == "/api/checkpoints/branch") {

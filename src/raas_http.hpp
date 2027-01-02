@@ -280,8 +280,10 @@ class OpenAIHttpServer {
 
   void set_metrics_callback(std::function<std::string(bool)> cb) { metrics_cb_ = std::move(cb); }
   void set_api_callback(std::function<std::pair<std::string, std::string>(const std::string&)> cb) { api_cb_ = std::move(cb); }
+  void set_get_stream_callback(std::function<bool(int, const std::string&, const std::string&)> cb) { get_stream_cb_ = std::move(cb); }
   void set_post_api_callback(std::function<std::string(const std::string&, const std::string&)> cb) { post_api_cb_ = std::move(cb); }
   void set_post_stream_callback(std::function<bool(int, const std::string&, const std::string&)> cb) { post_stream_cb_ = std::move(cb); }
+  void set_delete_api_callback(std::function<std::string(const std::string&)> cb) { delete_api_cb_ = std::move(cb); }
 
   void run_forever() {
     int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -434,6 +436,30 @@ class OpenAIHttpServer {
         return;
       }
       if (path.rfind("/api/", 0) == 0) {
+        if (get_stream_cb_) {
+          // Extract Last-Event-ID header (case-insensitive) for Cloud Agents v1 stream resume!
+          std::string last_ev_id;
+          size_t hp = 0;
+          while ((hp = req.find('\n', hp)) != std::string::npos && hp < hdr_end) {
+            hp++;
+            size_t le = req.find('\r', hp);
+            if (le == std::string::npos || le > hdr_end) le = req.find('\n', hp);
+            if (le == std::string::npos || le > hdr_end) break;
+            std::string hl = req.substr(hp, le - hp);
+            std::string lo = hl;
+            for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (lo.rfind("last-event-id:", 0) == 0) {
+              std::string val = hl.substr(14);
+              size_t a = val.find_first_not_of(" \t");
+              if (a != std::string::npos) last_ev_id = val.substr(a);
+              break;
+            }
+          }
+          if (get_stream_cb_(cfd, path, last_ev_id)) {
+            close(cfd);
+            return;
+          }
+        }
         auto [ctype, payload] = api_cb_(path);
         if (!payload.empty()) {
           send_http(cfd, "200 OK", ctype.c_str(), payload);
@@ -443,6 +469,15 @@ class OpenAIHttpServer {
         close(cfd);
         return;
       }
+    }
+
+    if (first_line.rfind("DELETE /api/", 0) == 0 && delete_api_cb_) {
+      size_t sp = first_line.find(' ', 7);
+      std::string p = (sp != std::string::npos) ? first_line.substr(7, sp - 7) : "";
+      std::string out = delete_api_cb_(p);
+      send_http(cfd, "200 OK", "application/json", out);
+      close(cfd);
+      return;
     }
 
     if (first_line.rfind("POST /api/", 0) == 0) {
@@ -663,8 +698,10 @@ class OpenAIHttpServer {
   std::unordered_map<std::string, std::vector<http_json::ChatMsg>> resp_history_;
   std::function<std::string(bool)> metrics_cb_;
   std::function<std::pair<std::string, std::string>(const std::string&)> api_cb_;
+  std::function<bool(int, const std::string&, const std::string&)> get_stream_cb_;
   std::function<std::string(const std::string&, const std::string&)> post_api_cb_;
   std::function<bool(int, const std::string&, const std::string&)> post_stream_cb_;
+  std::function<std::string(const std::string&)> delete_api_cb_;
 };
 
 }  // namespace mrl::raas

@@ -310,3 +310,157 @@ export const useSaveCheckpoint = () => useAction<{ branch: string; message: stri
 export const useLoadCheckpoint = () => useAction<{ id: string; branch?: string }, CheckpointResult>("/api/checkpoints/checkout");
 /** Start a new branch from a checkpoint and make it live. */
 export const useBranchCheckpoint = () => useAction<{ name: string; from: string }, CheckpointResult>("/api/checkpoints/branch");
+
+// ---- Sessions: interactive chats with the live model, each with its own sandbox folder ----
+export type SessionTool = { name: string; arg: string; exit_code: number; output: string; wall_ms: number };
+export type SessionMessage = {
+  role: "user" | "assistant";
+  thinking?: string;
+  content: string;
+  tools?: SessionTool[];
+  checkpoint_id?: string;
+  tokens?: number;
+  wall_ms?: number;
+  ts_ms: number;
+};
+export type SessionSummary = {
+  id: string;
+  title: string;
+  work_dir: string;
+  checkpoint_id: string;
+  branch: string;
+  turns: number;
+  created_ms: number;
+  updated_ms: number;
+};
+export type Session = SessionSummary & { messages: SessionMessage[] };
+
+export const useSessions = () =>
+  useQuery({
+    queryKey: ["sessions"],
+    queryFn: ({ signal }) => getJSON<{ sessions?: SessionSummary[] }>("/api/sessions", signal).then((d) => d.sessions ?? []),
+    ...live(5000),
+  });
+export const useSession = (id: string | null) =>
+  useQuery({
+    queryKey: ["session", id],
+    queryFn: ({ signal }) =>
+      getJSON<Session & { error?: string }>(`/api/sessions/${encodeURIComponent(id ?? "")}`, signal).then((d) => {
+        if (d.error) throw new Error(d.error);
+        return d;
+      }),
+    enabled: !!id,
+  });
+
+async function sessionPost<T>(path: string, body: unknown): Promise<T> {
+  const d = await postJSON<T & { error?: string }>(path, body);
+  if (d && typeof d === "object" && "error" in d && d.error) throw new Error(d.error);
+  return d;
+}
+export const createSession = () => sessionPost<Session>("/api/sessions", { title: "New session" });
+export const deleteSession = (id: string) => sessionPost<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/delete`, {});
+export type SessionStreamHandlers = {
+  onThink: (delta: string) => void;
+  onText: (delta: string) => void;
+  onToolStart: (tool: { name: string; arg: string }) => void;
+  onToolDone: (tool: SessionTool) => void;
+};
+/** Runs one agent turn (model + up to 6 tool calls), streaming tokens and tool calls as SSE; resolves with the updated session. */
+export async function cancelSessionRun(id: string, runId: string): Promise<void> {
+  await fetch(`/api/sessions/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+}
+
+/** Cloud Agents API v1: POST /api/sessions/{id}/runs -> GET /api/sessions/{id}/runs/{runId}/stream (EventSource + Last-Event-ID). */
+export async function streamSessionMessage(id: string, content: string, h: SessionStreamHandlers, signal?: AbortSignal): Promise<Session> {
+  const runRes = await fetch(`/api/sessions/${encodeURIComponent(id)}/runs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: { text: content } }),
+    signal,
+  });
+  if (!runRes.ok) throw new Error(`HTTP ${runRes.status}`);
+  const runBody = (await runRes.json()) as { run?: { id: string }; error?: string };
+  if (!runBody.run?.id) throw new Error(runBody.error || "failed to start run");
+  const runId = runBody.run.id;
+
+  return new Promise<Session>((resolve, reject) => {
+    const url = `/api/sessions/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/stream`;
+    const es = new EventSource(url);
+    let settled = false;
+
+    const cleanup = () => {
+      es.close();
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      void cancelSessionRun(id, runId);
+      reject(new Error("cancelled"));
+    };
+    signal?.addEventListener("abort", onAbort);
+
+    es.addEventListener("thinking", (e) => {
+      try {
+        const p = JSON.parse((e as MessageEvent).data) as { text?: string };
+        if (p.text) h.onThink(p.text);
+      } catch {
+        /* ignore */
+      }
+    });
+    es.addEventListener("assistant", (e) => {
+      try {
+        const p = JSON.parse((e as MessageEvent).data) as { text?: string };
+        if (p.text) h.onText(p.text);
+      } catch {
+        /* ignore */
+      }
+    });
+    es.addEventListener("tool_call", (e) => {
+      try {
+        const p = JSON.parse((e as MessageEvent).data) as {
+          name?: string;
+          status?: string;
+          args?: string;
+          result?: { exitCode?: number; output?: string; wallMs?: number };
+        };
+        if (p.status === "running") {
+          h.onToolStart({ name: String(p.name ?? ""), arg: String(p.args ?? "") });
+        } else if (p.status === "completed") {
+          h.onToolDone({
+            name: String(p.name ?? ""),
+            arg: String(p.args ?? ""),
+            exit_code: p.result?.exitCode ?? 0,
+            output: String(p.result?.output ?? ""),
+            wall_ms: p.result?.wallMs ?? 0,
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+    });
+    es.addEventListener("error", (e) => {
+      const me = e as MessageEvent;
+      if (me.data && !settled) {
+        settled = true;
+        cleanup();
+        try {
+          const p = JSON.parse(me.data) as { message?: string };
+          reject(new Error(p.message || "stream error"));
+        } catch {
+          reject(new Error("stream error"));
+        }
+      }
+    });
+    es.addEventListener("done", () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fetch(`/api/sessions/${encodeURIComponent(id)}`)
+        .then((r) => r.json() as Promise<Session>)
+        .then(resolve)
+        .catch(reject);
+    });
+  });
+}
