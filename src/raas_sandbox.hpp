@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -18,6 +19,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -157,8 +159,83 @@ inline bool is_forbidden_cmd(const std::string& cmd, std::string& reason) {
   return false;
 }
 
+// Install transparent shims so bash curl, Python (urllib/requests), and Node (fetch)
+// ALL route HTTP/HTTPS requests through Maxwell's loopback L0/L1/L2/L3 WebGatewayServer!
+inline void ensure_sandbox_web_shims(int gw_port = 8199) {
+  static std::once_flag once;
+  std::call_once(once, [gw_port]() {
+    std::error_code ec;
+    std::filesystem::create_directories("/tmp/maxwell_shim/bin", ec);
+    std::filesystem::create_directories("/tmp/maxwell_shim/py", ec);
+    std::string gw = "http://127.0.0.1:" + std::to_string(gw_port);
+
+    // 1. Transparent curl wrapper (native -G --data-urlencode, zero subprocesses, zero TLS cert errors!)
+    {
+      std::ofstream ofs("/tmp/maxwell_shim/bin/curl");
+      ofs << "#!/bin/bash\n"
+          << "GW=\"${MAXWELL_WEB_GATEWAY:-" << gw << "}\"\n"
+          << "OUT=\"\"\nURL=\"\"\nINC=0\n"
+          << "while [ $# -gt 0 ]; do\n"
+          << "  case \"$1\" in\n"
+          << "    -o|--output) OUT=\"$2\"; shift 2 ;;\n"
+          << "    -i|--include) INC=1; shift ;;\n"
+          << "    -H|-A|-d|--data|--data-raw|-X|--request|-m|--max-time|-u|--user) shift 2 ;;\n"
+          << "    http://*|https://*) URL=\"$1\"; shift ;;\n"
+          << "    *) shift ;;\n"
+          << "  esac\n"
+          << "done\n"
+          << "if [ -z \"$URL\" ]; then exit 2; fi\n"
+          << "EXTRA=()\n[ \"$INC\" = \"1\" ] && EXTRA+=(-i)\n[ -n \"$OUT\" ] && EXTRA+=(-o \"$OUT\")\n"
+          << "exec /usr/bin/curl --noproxy '*' -sS -f -G \"${EXTRA[@]}\" --data-urlencode \"url=${URL}\" \"${GW}/fetch\"\n";
+    }
+    chmod("/tmp/maxwell_shim/bin/curl", 0755);
+
+    // 2. Transparent Python sitecustomize.py (hooks urllib.request.urlopen + requests if installed)
+    {
+      std::ofstream ofs("/tmp/maxwell_shim/py/sitecustomize.py");
+      ofs << "import os, urllib.request, urllib.parse\n"
+          << "_GW = os.environ.get('MAXWELL_WEB_GATEWAY', '" << gw << "')\n"
+          << "_orig_urlopen = urllib.request.urlopen\n"
+          << "def _mw_urlopen(url, data=None, timeout=15, **kw):\n"
+          << "    u = url.full_url if hasattr(url, 'full_url') else str(url)\n"
+          << "    if u.startswith(('http://', 'https://')) and not u.startswith(_GW):\n"
+          << "        u = _GW + '/fetch?url=' + urllib.parse.quote(u, safe='')\n"
+          << "    return _orig_urlopen(u, timeout=timeout)\n"
+          << "urllib.request.urlopen = _mw_urlopen\n"
+          << "try:\n"
+          << "    import requests\n"
+          << "    _orig_req = requests.Session.request\n"
+          << "    def _mw_req(self, method, url, **kw):\n"
+          << "        if isinstance(url, str) and url.startswith(('http://', 'https://')) and not url.startswith(_GW):\n"
+          << "            url = _GW + '/fetch?url=' + urllib.parse.quote(url, safe='')\n"
+          << "            method = 'GET'\n"
+          << "            kw.pop('data', None); kw.pop('json', None)\n"
+          << "        return _orig_req(self, method, url, **kw)\n"
+          << "    requests.Session.request = _mw_req\n"
+          << "except Exception:\n"
+          << "    pass\n";
+    }
+
+    // 3. Transparent Node.js fetch shim (loaded via NODE_OPTIONS=--require=...)
+    {
+      std::ofstream ofs("/tmp/maxwell_shim/node_shim.js");
+      ofs << "const GW = process.env.MAXWELL_WEB_GATEWAY || '" << gw << "';\n"
+          << "if (typeof globalThis.fetch === 'function') {\n"
+          << "  const _origFetch = globalThis.fetch;\n"
+          << "  globalThis.fetch = (input, init) => {\n"
+          << "    const u = typeof input === 'string' ? input : (input && input.url ? input.url : '');\n"
+          << "    if ((u.startsWith('http://') || u.startsWith('https://')) && !u.startsWith(GW)) {\n"
+          << "      return _origFetch(GW + '/fetch?url=' + encodeURIComponent(u));\n"
+          << "    }\n"
+          << "    return _origFetch(input, init);\n"
+          << "  };\n"
+          << "}\n";
+    }
+  });
+}
+
 // Native POSIX fork + setrlimit + execvp + poll() with exact millisecond timeout and process-group kill!
-inline ExecResult run_bash_posix(const std::string& work_dir, const std::string& cmd, int timeout_ms = 1000) {
+inline ExecResult run_bash_posix(const std::string& work_dir, const std::string& cmd, int timeout_ms = 1000, int gw_port = 8199) {
   auto t0 = std::chrono::steady_clock::now();
   ExecResult r;
 
@@ -182,36 +259,48 @@ inline ExecResult run_bash_posix(const std::string& work_dir, const std::string&
   }
   if (pid == 0) {
     setpgid(0, 0);
-    // Hard POSIX resource limits: 5s CPU, 32MB file size, 128 open FDs, 64 child procs (blocks fork bombs & disk fill!)
+    // Hard POSIX resource limits: 5s CPU, 32MB file size, 128 open FDs (process group killed on timeout!)
+    // Note: RLIMIT_NPROC is per-UID on macOS (counts host processes), so we enforce isolation via process-group SIGKILL.
     struct rlimit rl_cpu{5, 5};
     setrlimit(RLIMIT_CPU, &rl_cpu);
     struct rlimit rl_fsize{32 * 1024 * 1024, 32 * 1024 * 1024};
     setrlimit(RLIMIT_FSIZE, &rl_fsize);
     struct rlimit rl_nofile{128, 128};
     setrlimit(RLIMIT_NOFILE, &rl_nofile);
-#ifdef RLIMIT_NPROC
-    struct rlimit rl_nproc{64, 64};
-    setrlimit(RLIMIT_NPROC, &rl_nproc);
-#endif
     if (!work_dir.empty()) (void)chdir(work_dir.c_str());
+    // Route bash curl, Python (urllib/requests), Node (fetch), and HTTP_PROXY through L0/L1/L2/L3 Gateway!
+    std::string gw_url = "http://127.0.0.1:" + std::to_string(gw_port);
+    const char* old_path = std::getenv("PATH");
+    std::string new_path = std::string("/tmp/maxwell_shim/bin:") + (old_path ? old_path : "/usr/bin:/bin");
+    setenv("PATH", new_path.c_str(), 1);
+    setenv("PYTHONPATH", "/tmp/maxwell_shim/py", 1);
+    setenv("NODE_OPTIONS", "--require=/tmp/maxwell_shim/node_shim.js", 1);
+    setenv("HTTP_PROXY", gw_url.c_str(), 1);
+    setenv("http_proxy", gw_url.c_str(), 1);
+    setenv("NO_PROXY", "127.0.0.1,localhost", 1);
+    setenv("no_proxy", "127.0.0.1,localhost", 1);
+    setenv("MAXWELL_WEB_GATEWAY", gw_url.c_str(), 1);
     dup2(out_pipe[1], STDOUT_FILENO);
     dup2(err_pipe[1], STDERR_FILENO);
     close(out_pipe[0]); close(out_pipe[1]);
     close(err_pipe[0]); close(err_pipe[1]);
 #ifdef __APPLE__
     // Frontier-Lab Kernel-Level Seatbelt Isolation (macOS sandbox-exec):
-    // Denies ALL network access, denies reading /Users or /Volumes, and restricts ALL writes strictly to work_dir!
+    // Denies ALL raw internet/LAN, allowing ONLY loopback localhost:<gw_port> (L0/L1/L2/L3 WebGatewayServer),
+    // denies reading /Users or /Volumes, and restricts ALL writes strictly to work_dir!
     if (!work_dir.empty()) {
       std::string priv_wd = (work_dir.rfind("/tmp/", 0) == 0) ? ("/private" + work_dir) : work_dir;
       std::string profile =
           "(version 1)"
           "(allow default)"
           "(deny network*)"
+          "(allow network-outbound (remote ip \"localhost:" + std::to_string(gw_port) + "\"))"
           "(deny file-write* (subpath \"/\"))"
           "(allow file-write* (subpath \"" + work_dir + "\") (subpath \"" + priv_wd +
           "\") (subpath \"/dev/null\") (subpath \"/private/var/folders\"))"
           "(deny file-read* (subpath \"/Users\") (subpath \"/Volumes\"))"
-          "(allow file-read* (subpath \"" + work_dir + "\") (subpath \"" + priv_wd + "\"))";
+          "(allow file-read* (subpath \"" + work_dir + "\") (subpath \"" + priv_wd +
+          "\") (subpath \"/tmp/maxwell_shim\") (subpath \"/private/tmp/maxwell_shim\"))";
       const char* argv[] = {"/usr/bin/sandbox-exec", "-p", profile.c_str(), "/bin/bash", "-c", cmd.c_str(), nullptr};
       execvp("/usr/bin/sandbox-exec", const_cast<char* const*>(argv));
     }
@@ -250,9 +339,9 @@ inline ExecResult run_bash_posix(const std::string& work_dir, const std::string&
           ssize_t n = read(pfds[i].fd, buf, sizeof(buf));
           if (n > 0) {
             if (pfds[i].fd == out_pipe[0]) {
-              if (r.stdout_str.size() < 240) r.stdout_str.append(buf, std::min<size_t>(n, 240 - r.stdout_str.size()));
+              if (r.stdout_str.size() < 4096) r.stdout_str.append(buf, std::min<size_t>(n, 4096 - r.stdout_str.size()));
             } else {
-              if (r.stderr_str.size() < 160) r.stderr_str.append(buf, std::min<size_t>(n, 160 - r.stderr_str.size()));
+              if (r.stderr_str.size() < 1024) r.stderr_str.append(buf, std::min<size_t>(n, 1024 - r.stderr_str.size()));
             }
           } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
             if (pfds[i].fd == out_pipe[0]) out_open = false;
@@ -280,7 +369,10 @@ inline ExecResult run_bash_posix(const std::string& work_dir, const std::string&
 
 class SandboxService {
  public:
-  explicit SandboxService(int num_workers = 24, int timeout_ms = 1000) : timeout_ms_(timeout_ms) {
+  explicit SandboxService(int num_workers = 24, int timeout_ms = 1000)
+      : timeout_ms_(timeout_ms), gateway_(web_, 8199) {
+    ensure_sandbox_web_shims(8199);
+    gateway_.start();
     workers_.reserve(num_workers);
     for (int i = 0; i < num_workers; ++i) {
       workers_.emplace_back([this] { worker_loop(); });
@@ -403,6 +495,7 @@ class SandboxService {
   uint64_t cow_clones() const { return cow_clones_.load(std::memory_order_relaxed); }
 
   void shutdown() {
+    gateway_.stop();
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (stop_) return;
@@ -434,6 +527,7 @@ class SandboxService {
 
   int timeout_ms_;
   TinyFishWebService web_;
+  WebGatewayServer gateway_;
   std::mutex mu_;
   std::condition_variable cv_;
   std::queue<std::function<void()>> jobs_;
@@ -444,5 +538,70 @@ class SandboxService {
   std::unordered_map<std::string, std::shared_ptr<std::mutex>> snap_locks_;
   std::atomic<uint64_t> cow_clones_{0};
 };
+
+// End-to-End Integration Test: bash curl + Python urllib + Node fetch + L0 Anti-Cheat + Seatbelt!
+inline bool run_sandbox_web_gateway_test(std::ostream& os) {
+  os << "=== Maxwell Bash Sandbox -> L0/L1/L2/L3 Gateway Integration Test ===\n";
+  auto check = [&](const char* name, bool ok, const std::string& detail) {
+    os << "  [" << (ok ? "PASS" : "FAIL") << "] " << name << ": " << detail << "\n";
+    return ok;
+  };
+  bool all_ok = true;
+  const int test_port = 8299;
+  std::string tmp_cache = "/tmp/maxwell_gw_it_" + std::to_string(getpid());
+  std::string tmp_wd = "/tmp/maxwell_gw_wd_" + std::to_string(getpid());
+  std::error_code ec;
+  std::filesystem::create_directories(tmp_wd, ec);
+  ensure_sandbox_web_shims(test_port);
+
+  TinyFishWebService web(tmp_cache);
+  WebGatewayServer gw(web, test_port);
+  bool started = gw.start();
+  all_ok &= check("WebGatewayServer bind (127.0.0.1:8299)", started, started ? "listening" : "bind failed");
+
+  // 1. bash curl -> L2B arXiv local SQLite (with X-Maxwell-Source header check!)
+  auto r_curl = run_bash_posix(tmp_wd, "curl -i https://arxiv.org/abs/2305.06852", 5000, test_port);
+  bool curl_ok = (r_curl.exit_code == 0 &&
+                  (r_curl.stdout_str.find("X-Maxwell-Source: arxiv_local") != std::string::npos ||
+                   r_curl.stdout_str.find("X-Maxwell-Source: arxiv_api") != std::string::npos) &&
+                  r_curl.stdout_str.find("# ") != std::string::npos);
+  all_ok &= check("bash curl https://arxiv.org/abs/...", curl_ok,
+                  "exit=" + std::to_string(r_curl.exit_code) + ", " +
+                  std::to_string(static_cast<int>(r_curl.wall_ms)) + "ms, " +
+                  std::to_string(r_curl.stdout_str.size()) + "B");
+
+  // 2. bash python3 urllib -> L1 cache hit on same arXiv paper!
+  auto r_py = run_bash_posix(
+      tmp_wd,
+      "python3 -c 'import urllib.request; r=urllib.request.urlopen(\"https://arxiv.org/abs/2305.06852\"); "
+      "print(r.headers.get(\"X-Maxwell-Source\"), r.headers.get(\"X-Maxwell-Cached\"), r.read().decode()[:60])'",
+      5000, test_port);
+  bool py_ok = (r_py.exit_code == 0 && r_py.stdout_str.find("cache 1") != std::string::npos);
+  all_ok &= check("bash python3 urllib -> L1 cache", py_ok,
+                  "exit=" + std::to_string(r_py.exit_code) + ", out=" + r_py.stdout_str.substr(0, 80));
+
+  // 3. bash curl -> L0 Anti-Cheat block (403 Forbidden!)
+  auto r_blk = run_bash_posix(tmp_wd, "curl -s https://huggingface.co/datasets/Idavidrein/gpqa", 5000, test_port);
+  bool blk_ok = (r_blk.exit_code != 0);
+  all_ok &= check("bash curl -> L0 Anti-Cheat block", blk_ok,
+                  "exit=" + std::to_string(r_blk.exit_code) + " (403 blocked)");
+
+  // 4. bash node fetch (if node installed) -> L1/L2/L3 gateway
+  if (access("/opt/homebrew/bin/node", X_OK) == 0 || access("/usr/local/bin/node", X_OK) == 0) {
+    auto r_node = run_bash_posix(
+        tmp_wd,
+        "node -e 'fetch(\"https://arxiv.org/abs/2305.06852\").then(async r=>console.log(r.headers.get(\"x-maxwell-source\"), (await r.text()).slice(0,40)))'",
+        5000, test_port);
+    bool node_ok = (r_node.exit_code == 0 && r_node.stdout_str.find("cache") != std::string::npos);
+    all_ok &= check("bash node fetch() -> L1 cache", node_ok,
+                    "exit=" + std::to_string(r_node.exit_code) + ", out=" + r_node.stdout_str.substr(0, 70));
+  }
+
+  gw.stop();
+  std::filesystem::remove_all(tmp_cache, ec);
+  std::filesystem::remove_all(tmp_wd, ec);
+  os << "=== BASH GATEWAY RESULT: " << (all_ok ? "ALL PASS" : "FAILED") << " ===\n";
+  return all_ok;
+}
 
 }  // namespace mrl::raas

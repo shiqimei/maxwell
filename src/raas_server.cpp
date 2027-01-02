@@ -398,7 +398,9 @@ int main(int argc, char** argv) {
     return mrl::raas::run_mcs_self_test(std::cout) ? 0 : 1;
   }
   if (test_web) {
-    return mrl::raas::run_web_self_test(std::cout) ? 0 : 1;
+    bool ok1 = mrl::raas::run_web_self_test(std::cout);
+    bool ok2 = mrl::raas::run_sandbox_web_gateway_test(std::cout);
+    return (ok1 && ok2) ? 0 : 1;
   }
 
   auto t_all = std::chrono::steady_clock::now();

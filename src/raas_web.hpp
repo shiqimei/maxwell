@@ -4,14 +4,18 @@
 // - Auto-loads TINYFISH_API_KEY from env or local untracked `.env`.
 // - Built-in blocked_domains anti-leakage guard + thread-safe RAM & disk cache (<1ms hit on K=8 RL rollouts!).
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <sqlite3.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -22,6 +26,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -716,7 +721,7 @@ class TinyFishWebService {
   std::string search_kiwix(const std::string& query, int max_results, size_t max_chars) {
     std::string url = kiwix_url_ + "/search?pattern=" + url_encode(query) + "&pageLength=" + std::to_string(max_results);
     std::string body;
-    std::vector<std::string> args = {"/usr/bin/curl", "-sS", "-m", "3", url};
+    std::vector<std::string> args = {"/usr/bin/curl", "-sS", "-m", "8", url};
     if (run_curl(args, body) != 0 || body.empty()) return "";
     std::ostringstream oss;
     size_t pos = 0;
@@ -823,7 +828,7 @@ class TinyFishWebService {
       if (db) sqlite3_close(db);
       return "";
     }
-    sqlite3_busy_timeout(db, 1000);
+    sqlite3_busy_timeout(db, 5000);
     auto run_q = [&](const std::string& fts_q) -> std::string {
       if (fts_q.empty()) return "";
       const char* sql =
@@ -874,7 +879,7 @@ class TinyFishWebService {
       if (db) sqlite3_close(db);
       return "";
     }
-    sqlite3_busy_timeout(db, 1000);
+    sqlite3_busy_timeout(db, 5000);
     const char* sql = "SELECT id, title, authors, categories, abstract FROM papers WHERE id = ? OR id = ? LIMIT 1;";
     sqlite3_stmt* stmt = nullptr;
     std::string out;
@@ -964,6 +969,140 @@ class TinyFishWebService {
   std::unordered_map<std::string, std::string> mem_cache_;
   std::vector<std::string> kiwix_books_;
   std::chrono::steady_clock::time_point kiwix_cat_ts_{};
+};
+
+// Pure C++20 Loopback HTTP Gateway (127.0.0.1:8199) backing bash curl / Python / Node / HTTP_PROXY!
+// Routes ALL sandbox HTTP(S) traffic through L0 Anti-Cheat -> L1 Cache -> L2 Kiwix/arXiv -> L3 API/TinyFish!
+class WebGatewayServer {
+ public:
+  explicit WebGatewayServer(TinyFishWebService& web, int port = 8199)
+      : web_(web), port_(port) {}
+  ~WebGatewayServer() { stop(); }
+
+  bool start() {
+    if (running_.load()) return true;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<uint16_t>(port_));
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      close(fd);
+      return false;
+    }
+    if (listen(fd, 64) != 0) {
+      close(fd);
+      return false;
+    }
+    listen_fd_ = fd;
+    running_.store(true);
+    th_ = std::thread([this] { accept_loop(); });
+    return true;
+  }
+
+  void stop() {
+    if (!running_.exchange(false)) return;
+    if (listen_fd_ >= 0) {
+      shutdown(listen_fd_, SHUT_RDWR);
+      close(listen_fd_);
+      listen_fd_ = -1;
+    }
+    if (th_.joinable()) th_.join();
+  }
+
+  int port() const { return port_; }
+  bool running() const { return running_.load(); }
+
+ private:
+  static std::string url_decode(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '%' && i + 2 < s.size()) {
+        unsigned int v = 0;
+        if (std::sscanf(s.c_str() + i + 1, "%2x", &v) == 1) {
+          out.push_back(static_cast<char>(v));
+          i += 2;
+          continue;
+        }
+      } else if (s[i] == '+') {
+        out.push_back(' ');
+        continue;
+      }
+      out.push_back(s[i]);
+    }
+    return out;
+  }
+
+  void handle_client(int cfd) {
+    struct timeval tv{5, 0};
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    char buf[8192];
+    ssize_t n = recv(cfd, buf, sizeof(buf) - 1, 0);
+    if (n <= 0) { close(cfd); return; }
+    buf[n] = '\0';
+    std::string req(buf, static_cast<size_t>(n));
+    size_t sp1 = req.find(' ');
+    size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
+    if (sp1 == std::string::npos || sp2 == std::string::npos) { close(cfd); return; }
+    std::string target = req.substr(sp1 + 1, sp2 - sp1 - 1);
+
+    WebResult wr;
+    if (target.rfind("/fetch?url=", 0) == 0) {
+      wr = web_.fetch(url_decode(target.substr(11)));
+    } else if (target.rfind("/search?q=", 0) == 0) {
+      wr = web_.search(url_decode(target.substr(10)));
+    } else if (target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0) {
+      // Standard HTTP_PROXY request: route directly through L0/L1/L2/L3 fetch!
+      wr = web_.fetch(target);
+    } else {
+      wr.exit_code = 1;
+      wr.source = "bad_request";
+      wr.text = "ERROR: use /fetch?url=<encoded>, /search?q=<encoded>, or HTTP_PROXY.";
+    }
+
+    int code = (wr.exit_code == 0) ? 200 : (wr.source == "blocked" ? 403 : 502);
+    const char* status = (code == 200) ? "OK" : (code == 403 ? "Forbidden" : "Bad Gateway");
+    std::ostringstream oss;
+    oss << "HTTP/1.1 " << code << " " << status << "\r\n"
+        << "Content-Type: text/plain; charset=utf-8\r\n"
+        << "X-Maxwell-Source: " << wr.source << "\r\n"
+        << "X-Maxwell-Cached: " << (wr.cached ? "1" : "0") << "\r\n"
+        << "Content-Length: " << wr.text.size() << "\r\n"
+        << "Connection: close\r\n\r\n"
+        << wr.text;
+    std::string resp = oss.str();
+    size_t sent = 0;
+    while (sent < resp.size()) {
+      ssize_t w = send(cfd, resp.data() + sent, resp.size() - sent, 0);
+      if (w <= 0) break;
+      sent += static_cast<size_t>(w);
+    }
+    close(cfd);
+  }
+
+  void accept_loop() {
+    while (running_.load()) {
+      sockaddr_in cli{};
+      socklen_t clen = sizeof(cli);
+      int cfd = accept(listen_fd_, reinterpret_cast<sockaddr*>(&cli), &clen);
+      if (cfd < 0) {
+        if (!running_.load()) break;
+        continue;
+      }
+      std::thread([this, cfd] { handle_client(cfd); }).detach();
+    }
+  }
+
+  TinyFishWebService& web_;
+  int port_;
+  int listen_fd_ = -1;
+  std::atomic<bool> running_{false};
+  std::thread th_;
 };
 
 // Full-Stack Integration Test verifying EVERY tier:
