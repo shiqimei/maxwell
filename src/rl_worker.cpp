@@ -62,8 +62,10 @@ static std::vector<float> read_float_line() {
 }
 
 struct RLWorker {
-  static constexpr int LORA_START = 26;  // Top-16 reasoning layers L26..41, Attention W_o + MLP W_down LoRA (6.0MB BF16!)
+  static constexpr int LORA_START = 0;   // ALL 42 layers (L0..41), ALL 4 linear projections (W_qkv + W_o + W_gate_up + W_down, 40.0 MB BF16!)
   static constexpr int LORA_RANK = 16;
+  static constexpr int QKV_DIM = mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM;
+  static constexpr int GATE_UP_DIM = 2 * mrl::MiniCPM5Engine::D_FF;
   static constexpr float LORA_SCALE = 2.0f / static_cast<float>(LORA_RANK);
   static constexpr int EOS1 = 1;
   static constexpr int EOS2 = 130073;
@@ -72,15 +74,17 @@ struct RLWorker {
   mrl::MiniCPM5Engine eng;
   int active_layers = mrl::MiniCPM5Engine::N_LAYERS - LORA_START;
 
-  // Trainable FP32 LoRA parameters on BOTH Attention W_o AND MLP W_down for L26..41 (4 tensors/layer: Ao, Bo, Ad, Bd)
+  // Trainable FP32 LoRA parameters on ALL 4 projections for ALL 42 layers (8 tensors/layer: Aqkv, Bqkv, Ao, Bo, Agu, Bgu, Ad, Bd)
   std::vector<mx::array> params;
   std::vector<mx::array> adam_m;
   std::vector<mx::array> adam_v;
   std::vector<int> argnums;
   int opt_step = 0;
 
-  // Cached clean BF16 base W_o & W_down for L26..41 so we can hot-merge LoRA before batched rollouts!
+  // Cached clean BF16 base weights for all 4 projections across active layers (reference-counted views, zero extra copy!)
+  std::vector<mx::array> base_wqkv_bf16;
   std::vector<mx::array> base_wo_bf16;
+  std::vector<mx::array> base_wgu_bf16;
   std::vector<mx::array> base_wdown_bf16;
 
   // Optional trained Medusa-3 residual draft heads (6.3 MB BF16, 0 extra transformer layers, ~0.4 ms draft!)
@@ -273,35 +277,52 @@ struct RLWorker {
     }
 
     mx::random::seed(20270171);
-    params.reserve(active_layers * 4);
-    adam_m.reserve(active_layers * 4);
-    adam_v.reserve(active_layers * 4);
+    params.reserve(active_layers * 8);
+    adam_m.reserve(active_layers * 8);
+    adam_v.reserve(active_layers * 8);
+    base_wqkv_bf16.reserve(active_layers);
     base_wo_bf16.reserve(active_layers);
+    base_wgu_bf16.reserve(active_layers);
     base_wdown_bf16.reserve(active_layers);
 
     for (int i = 0; i < active_layers; ++i) {
-      // Attention W_o LoRA: (D_MODEL, R) @ (R, D_MODEL)
+      // 0,1: Attention W_qkv LoRA: (D_MODEL, R) @ (R, QKV_DIM)
+      mx::array Aqkv = mx::astype(mx::random::normal({mrl::MiniCPM5Engine::D_MODEL, LORA_RANK}, mx::bfloat16) * 0.01f, mx::float32);
+      mx::array Bqkv = mx::zeros({LORA_RANK, QKV_DIM}, mx::float32);
+      // 2,3: Attention W_o LoRA: (D_MODEL, R) @ (R, D_MODEL)
       mx::array Ao = mx::astype(mx::random::normal({mrl::MiniCPM5Engine::D_MODEL, LORA_RANK}, mx::bfloat16) * 0.01f, mx::float32);
       mx::array Bo = mx::zeros({LORA_RANK, mrl::MiniCPM5Engine::D_MODEL}, mx::float32);
-      // MLP W_down LoRA: (D_FF, R) @ (R, D_MODEL)
+      // 4,5: MLP W_gate_up LoRA: (D_MODEL, R) @ (R, 2*D_FF)
+      mx::array Agu = mx::astype(mx::random::normal({mrl::MiniCPM5Engine::D_MODEL, LORA_RANK}, mx::bfloat16) * 0.01f, mx::float32);
+      mx::array Bgu = mx::zeros({LORA_RANK, GATE_UP_DIM}, mx::float32);
+      // 6,7: MLP W_down LoRA: (D_FF, R) @ (R, D_MODEL)
       mx::array Ad = mx::astype(mx::random::normal({mrl::MiniCPM5Engine::D_FF, LORA_RANK}, mx::bfloat16) * 0.01f, mx::float32);
       mx::array Bd = mx::zeros({LORA_RANK, mrl::MiniCPM5Engine::D_MODEL}, mx::float32);
-      params.insert(params.end(), {Ao, Bo, Ad, Bd});
-      adam_m.insert(adam_m.end(), {mx::zeros_like(Ao), mx::zeros_like(Bo), mx::zeros_like(Ad), mx::zeros_like(Bd)});
-      adam_v.insert(adam_v.end(), {mx::zeros_like(Ao), mx::zeros_like(Bo), mx::zeros_like(Ad), mx::zeros_like(Bd)});
-      for (int k = 0; k < 4; ++k) argnums.push_back(4 * i + k);
+      params.insert(params.end(), {Aqkv, Bqkv, Ao, Bo, Agu, Bgu, Ad, Bd});
+      for (int k = 0; k < 8; ++k) {
+        adam_m.push_back(mx::zeros_like(params[8 * i + k]));
+        adam_v.push_back(mx::zeros_like(params[8 * i + k]));
+        argnums.push_back(8 * i + k);
+      }
+      const auto& LW = eng.layers[LORA_START + i];
       if (eng.is_q4) {
-        base_wo_bf16.push_back(*eng.layers[LORA_START + i].w_o.dense_batch);
-        base_wdown_bf16.push_back(*eng.layers[LORA_START + i].w_down.dense_batch);
+        base_wqkv_bf16.push_back(*LW.w_qkv.dense_batch);
+        base_wo_bf16.push_back(*LW.w_o.dense_batch);
+        base_wgu_bf16.push_back(*LW.w_gate_up.dense_batch);
+        base_wdown_bf16.push_back(*LW.w_down.dense_batch);
       } else {
-        base_wo_bf16.push_back(eng.layers[LORA_START + i].w_o.w);
-        base_wdown_bf16.push_back(eng.layers[LORA_START + i].w_down.w);
+        base_wqkv_bf16.push_back(LW.w_qkv.w);
+        base_wo_bf16.push_back(LW.w_o.w);
+        base_wgu_bf16.push_back(LW.w_gate_up.w);
+        base_wdown_bf16.push_back(LW.w_down.w);
       }
     }
     mx::eval(params);
     mx::eval(adam_m);
     mx::eval(adam_v);
+    mx::eval(base_wqkv_bf16);
     mx::eval(base_wo_bf16);
+    mx::eval(base_wgu_bf16);
     mx::eval(base_wdown_bf16);
     build_loop_schedule();
   }
@@ -554,34 +575,33 @@ struct RLWorker {
     return out;
   }
 
-  // Hot-merge current Attention W_o + MLP W_down LoRA deltas into inference weights!
+  // Hot-merge ALL 4 projections (W_qkv + W_o + W_gate_up + W_down) across ALL 42 layers into inference weights!
   void sync_lora_to_inference() {
     lora_ver_counter++;
     std::vector<mx::array> to_eval;
-    to_eval.reserve(active_layers * (eng.is_q4 ? 8 : 2));
+    to_eval.reserve(active_layers * (eng.is_q4 ? 16 : 4));
+    auto apply_proj = [&](auto& lin, const mx::array& base_w, const mx::array& A, const mx::array& B) {
+      mx::array delta = mx::astype(mx::transpose(mx::matmul(A, B) * LORA_SCALE), mx::bfloat16);
+      mx::array w_eff = mx::add(base_w, delta);
+      if (eng.is_q4) {
+        lin.dense_batch = w_eff;
+        auto q = mx::quantize(w_eff, eng.q4_group, eng.q_bits);
+        lin.w = q[0];
+        lin.scales = q[1];
+        lin.biases = q[2];
+        to_eval.insert(to_eval.end(), {w_eff, q[0], q[1], q[2]});
+      } else {
+        lin.w = w_eff;
+        to_eval.push_back(w_eff);
+      }
+    };
     for (int i = 0; i < active_layers; ++i) {
       int li = LORA_START + i;
-      mx::array delta_o = mx::astype(mx::transpose(mx::matmul(params[4 * i], params[4 * i + 1]) * LORA_SCALE), mx::bfloat16);
-      mx::array wo_eff = mx::add(base_wo_bf16[i], delta_o);
-      mx::array delta_d = mx::astype(mx::transpose(mx::matmul(params[4 * i + 2], params[4 * i + 3]) * LORA_SCALE), mx::bfloat16);
-      mx::array wd_eff = mx::add(base_wdown_bf16[i], delta_d);
-      if (eng.is_q4) {
-        eng.layers[li].w_o.dense_batch = wo_eff;
-        auto qo = mx::quantize(wo_eff, eng.q4_group, eng.q_bits);
-        eng.layers[li].w_o.w = qo[0];
-        eng.layers[li].w_o.scales = qo[1];
-        eng.layers[li].w_o.biases = qo[2];
-        eng.layers[li].w_down.dense_batch = wd_eff;
-        auto qd = mx::quantize(wd_eff, eng.q4_group, eng.q_bits);
-        eng.layers[li].w_down.w = qd[0];
-        eng.layers[li].w_down.scales = qd[1];
-        eng.layers[li].w_down.biases = qd[2];
-        to_eval.insert(to_eval.end(), {wo_eff, qo[0], qo[1], qo[2], wd_eff, qd[0], qd[1], qd[2]});
-      } else {
-        eng.layers[li].w_o.w = wo_eff;
-        eng.layers[li].w_down.w = wd_eff;
-        to_eval.insert(to_eval.end(), {wo_eff, wd_eff});
-      }
+      auto& LW = eng.layers[li];
+      apply_proj(LW.w_qkv, base_wqkv_bf16[i], params[8 * i + 0], params[8 * i + 1]);
+      apply_proj(LW.w_o, base_wo_bf16[i], params[8 * i + 2], params[8 * i + 3]);
+      apply_proj(LW.w_gate_up, base_wgu_bf16[i], params[8 * i + 4], params[8 * i + 5]);
+      apply_proj(LW.w_down, base_wdown_bf16[i], params[8 * i + 6], params[8 * i + 7]);
     }
     mx::eval(to_eval);
   }
@@ -2651,7 +2671,8 @@ struct RLWorker {
     for (int i = LORA_START; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
       const auto& LW = eng.layers[i];
       int pi = i - LORA_START;
-      mx::array qkv = LW.w_qkv.forward(h);
+      mx::array qkv = mx::add(mx::matmul(h, mx::transpose(base_wqkv_bf16[pi])),
+                              mx::matmul(mx::matmul(h, p[8 * pi + 0]), p[8 * pi + 1]) * LORA_SCALE);
       mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {1, L, mrl::MiniCPM5Engine::Q_DIM}), {1, L, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
       mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {1, L, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {1, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
       mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {1, L, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {1, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
@@ -2660,20 +2681,24 @@ struct RLWorker {
       mx::array o = mrl::MiniCPM5Engine::sdpa_compat(q, k, v, mrl::MiniCPM5Engine::ATTN_SCALE, std::string("causal"));
       o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {1, L, mrl::MiniCPM5Engine::Q_DIM});
       mx::array base_o = mx::matmul(o, mx::transpose(base_wo_bf16[pi]));
-      mx::array lora_o = mx::matmul(mx::matmul(o, p[4 * pi]), p[4 * pi + 1]) * LORA_SCALE;
+      mx::array lora_o = mx::matmul(mx::matmul(o, p[8 * pi + 2]), p[8 * pi + 3]) * LORA_SCALE;
       auto [x1, h2] = mrl::train_res_rmsnorm_bf16(x, mx::add(base_o, lora_o), LW.post_norm);
       if (i + 1 == mrl::MiniCPM5Engine::N_LAYERS) {
         mx::array x1_a = mx::slice(x1, {0, prompt_len, 0}, {1, L, mrl::MiniCPM5Engine::D_MODEL});
         mx::array h2_a = mx::slice(h2, {0, prompt_len, 0}, {1, L, mrl::MiniCPM5Engine::D_MODEL});
-        mx::array sw = mrl::train_swiglu(LW.w_gate_up.forward(h2_a));
+        mx::array gu = mx::add(mx::matmul(h2_a, mx::transpose(base_wgu_bf16[pi])),
+                               mx::matmul(mx::matmul(h2_a, p[8 * pi + 4]), p[8 * pi + 5]) * LORA_SCALE);
+        mx::array sw = mrl::train_swiglu(gu);
         mx::array mlp_d = mx::add(mx::matmul(sw, mx::transpose(base_wdown_bf16[pi])),
-                                  mx::matmul(mx::matmul(sw, p[4 * pi + 2]), p[4 * pi + 3]) * LORA_SCALE);
+                                  mx::matmul(mx::matmul(sw, p[8 * pi + 6]), p[8 * pi + 7]) * LORA_SCALE);
         x = mx::add(x1_a, mlp_d);
       } else {
         x = x1;
-        mx::array sw = mrl::train_swiglu(LW.w_gate_up.forward(h2));
+        mx::array gu = mx::add(mx::matmul(h2, mx::transpose(base_wgu_bf16[pi])),
+                               mx::matmul(mx::matmul(h2, p[8 * pi + 4]), p[8 * pi + 5]) * LORA_SCALE);
+        mx::array sw = mrl::train_swiglu(gu);
         mx::array mlp_d = mx::add(mx::matmul(sw, mx::transpose(base_wdown_bf16[pi])),
-                                  mx::matmul(mx::matmul(sw, p[4 * pi + 2]), p[4 * pi + 3]) * LORA_SCALE);
+                                  mx::matmul(mx::matmul(sw, p[8 * pi + 6]), p[8 * pi + 7]) * LORA_SCALE);
         auto [x2, hn] = mrl::train_res_rmsnorm_bf16(x, mlp_d, eng.layers[i + 1].in_norm);
         x = x2;
         h = hn;
@@ -2854,7 +2879,7 @@ struct RLWorker {
   };
   float rloo_kl_beta = 0.02f;
 
-  // Assistant-gathered batched (K, max_L, D) tail L26..41 (Attention W_o + MLP W_down LoRA):
+  // Assistant-gathered batched (K, max_L, D) ALL 42 layers (W_qkv + W_o + W_gate_up + W_down LoRA):
   // Returns flat per-token logprobs (N_asst,) for exact Token-Level IS, Schulman k3 KL, and Token-Level Loss!
   // When fast_nograd==true, LoRA is skipped -> computes EXACT frozen-base (LoRA=0) reference token logprobs!
   mx::array tail_token_logps_batched(
@@ -2869,7 +2894,10 @@ struct RLWorker {
     for (int i = LORA_START; i < mrl::MiniCPM5Engine::N_LAYERS; ++i) {
       const auto& LW = eng.layers[i];
       int pi = i - LORA_START;
-      mx::array qkv = LW.w_qkv.forward(h);
+      mx::array qkv = mx::matmul(h, mx::transpose(base_wqkv_bf16[pi]));
+      if (!fast_nograd) {
+        qkv = mx::add(qkv, mx::matmul(mx::matmul(h, p[8 * pi + 0]), p[8 * pi + 1]) * LORA_SCALE);
+      }
       mx::array q = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, 0}, {K, L, mrl::MiniCPM5Engine::Q_DIM}), {K, L, mrl::MiniCPM5Engine::N_HEADS, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
       mx::array k = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM}, {K, L, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}), {K, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
       mx::array v = mx::transpose(mx::reshape(mx::slice(qkv, {0, 0, mrl::MiniCPM5Engine::Q_DIM + mrl::MiniCPM5Engine::KV_DIM}, {K, L, mrl::MiniCPM5Engine::Q_DIM + 2 * mrl::MiniCPM5Engine::KV_DIM}), {K, L, mrl::MiniCPM5Engine::N_KV, mrl::MiniCPM5Engine::HEAD_DIM}), {0, 2, 1, 3});
@@ -2879,7 +2907,7 @@ struct RLWorker {
       o = mx::reshape(mx::transpose(o, {0, 2, 1, 3}), {K, L, mrl::MiniCPM5Engine::Q_DIM});
       mx::array attn_o = mx::matmul(o, mx::transpose(base_wo_bf16[pi]));
       if (!fast_nograd) {
-        attn_o = mx::add(attn_o, mx::matmul(mx::matmul(o, p[4 * pi]), p[4 * pi + 1]) * LORA_SCALE);
+        attn_o = mx::add(attn_o, mx::matmul(mx::matmul(o, p[8 * pi + 2]), p[8 * pi + 3]) * LORA_SCALE);
       }
       auto [x1, h2] = fast_nograd
           ? eng.fused_res_rmsnorm(x, attn_o, LW.post_norm)
@@ -2889,22 +2917,30 @@ struct RLWorker {
         mx::array x1_a = mx::take(mx::reshape(x1, {K * L, mrl::MiniCPM5Engine::D_MODEL}), asst_idx, 0);
         mx::array h2_a = mx::take(mx::reshape(h2, {K * L, mrl::MiniCPM5Engine::D_MODEL}), asst_idx, 0);
         mx::array h2_3d = mx::reshape(h2_a, {1, asst_idx.shape(0), mrl::MiniCPM5Engine::D_MODEL});
+        mx::array gu = mx::matmul(h2_3d, mx::transpose(base_wgu_bf16[pi]));
+        if (!fast_nograd) {
+          gu = mx::add(gu, mx::matmul(mx::matmul(h2_3d, p[8 * pi + 4]), p[8 * pi + 5]) * LORA_SCALE);
+        }
         mx::array sw = fast_nograd
-            ? mx::squeeze(eng.fused_swiglu(LW.w_gate_up.forward(h2_3d)), 0)
-            : mx::squeeze(mrl::train_swiglu(LW.w_gate_up.forward(h2_3d)), 0);
+            ? mx::squeeze(eng.fused_swiglu(gu), 0)
+            : mx::squeeze(mrl::train_swiglu(gu), 0);
         mx::array mlp_d = mx::matmul(sw, mx::transpose(base_wdown_bf16[pi]));
         if (!fast_nograd) {
-          mlp_d = mx::add(mlp_d, mx::matmul(mx::matmul(sw, p[4 * pi + 2]), p[4 * pi + 3]) * LORA_SCALE);
+          mlp_d = mx::add(mlp_d, mx::matmul(mx::matmul(sw, p[8 * pi + 6]), p[8 * pi + 7]) * LORA_SCALE);
         }
         x = mx::add(x1_a, mlp_d);
       } else {
         x = x1;
+        mx::array gu = mx::matmul(h2, mx::transpose(base_wgu_bf16[pi]));
+        if (!fast_nograd) {
+          gu = mx::add(gu, mx::matmul(mx::matmul(h2, p[8 * pi + 4]), p[8 * pi + 5]) * LORA_SCALE);
+        }
         mx::array sw = fast_nograd
-            ? eng.fused_swiglu(LW.w_gate_up.forward(h2))
-            : mrl::train_swiglu(LW.w_gate_up.forward(h2));
+            ? eng.fused_swiglu(gu)
+            : mrl::train_swiglu(gu);
         mx::array mlp_d = mx::matmul(sw, mx::transpose(base_wdown_bf16[pi]));
         if (!fast_nograd) {
-          mlp_d = mx::add(mlp_d, mx::matmul(mx::matmul(sw, p[4 * pi + 2]), p[4 * pi + 3]) * LORA_SCALE);
+          mlp_d = mx::add(mlp_d, mx::matmul(mx::matmul(sw, p[8 * pi + 6]), p[8 * pi + 7]) * LORA_SCALE);
         }
         auto [x2, hn] = fast_nograd
             ? eng.fused_res_rmsnorm(x, mlp_d, eng.layers[i + 1].in_norm)
