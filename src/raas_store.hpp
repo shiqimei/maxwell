@@ -504,16 +504,22 @@ class FlightRecorder {
                                 int audit_passed, int audit_total,
                                 const std::string& status, const std::string& note) {
     std::lock_guard<std::mutex> lk(mu_);
+    int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
     uint64_t h = 14695981039346656037ULL;
     for (unsigned char c : lora_bytes) { h ^= c; h *= 1099511628211ULL; }
+    std::string salt = (parent_id.empty() ? head_id_ : parent_id) + "|" + branch + "|" + std::to_string(now_ms);
+    for (unsigned char c : salt) { h ^= c; h *= 1099511628211ULL; }
     char sbuf[16];
     std::snprintf(sbuf, sizeof(sbuf), "%08llx", static_cast<unsigned long long>(h & 0xffffffffULL));
+    std::string short_hash = lora_bytes.empty() ? "00000000" : std::string(sbuf);
 
     CheckpointNode nd;
-    nd.id = id;
+    nd.id = id.empty() ? ("ckpt_" + short_hash) : id;
     nd.parent_id = parent_id.empty() ? head_id_ : parent_id;
     nd.branch = branch.empty() ? head_branch_ : branch;
-    nd.sha = lora_bytes.empty() ? "00000000" : std::string(sbuf);
+    nd.sha = short_hash;
     nd.size_kb = (lora_bytes.size() + 1023) / 1024;
     nd.loss = loss;
     nd.kl_base = kl_base;
@@ -522,9 +528,7 @@ class FlightRecorder {
     nd.audit_total = audit_total;
     nd.status = status;
     nd.note = note;
-    nd.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                   std::chrono::system_clock::now().time_since_epoch())
-                   .count();
+    nd.ts_ms = now_ms;
 
     if (!ckpt_dir_.empty() && !lora_bytes.empty()) {
       std::ofstream bf(ckpt_dir_ + "/lora_" + nd.id + ".bin", std::ios::binary);
@@ -945,7 +949,7 @@ class FlightRecorder {
     }
     if (ckpt_nodes_.empty()) {
       CheckpointNode root;
-      root.id = "ckpt_000";
+      root.id = "ckpt_00000000";
       root.parent_id = "";
       root.branch = "main";
       root.sha = "00000000";
@@ -961,13 +965,13 @@ class FlightRecorder {
       if (!ckpt_dag_path_.empty()) {
         std::ofstream ofs(ckpt_dag_path_, std::ios::app);
         if (ofs) {
-          ofs << "{\"id\":\"ckpt_000\",\"parent_id\":\"\",\"branch\":\"main\",\"sha\":\"00000000\","
+          ofs << "{\"id\":\"ckpt_00000000\",\"parent_id\":\"\",\"branch\":\"main\",\"sha\":\"00000000\","
               << "\"base_model\":\"MiniCPM5-2B\",\"size_kb\":0,\"loss\":0,\"kl_base\":0,\"entropy\":0,"
               << "\"audit_passed\":5,\"audit_total\":12,\"status\":\"base\","
               << "\"note\":\"Frozen BF16 MiniCPM5-2B base model (0 KB LoRA diff)\",\"ts_ms\":" << root.ts_ms << "}\n";
         }
       }
-      head_id_ = "ckpt_000";
+      head_id_ = "ckpt_00000000";
       head_branch_ = "main";
       save_head_locked();
     } else {
@@ -987,7 +991,7 @@ class FlightRecorder {
   std::string train_path_;
   std::string ckpt_dir_;
   std::string ckpt_dag_path_;
-  std::string head_id_ = "ckpt_000";
+  std::string head_id_ = "ckpt_00000000";
   std::string head_branch_ = "main";
   std::vector<CheckpointNode> ckpt_nodes_;
   mutable std::mutex mu_;

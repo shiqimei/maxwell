@@ -1194,14 +1194,12 @@ class TrainerService {
       int at = telemetry ? telemetry->audit_total.load() : 12;
       if (mean_kl > 0.25f) {
         recorder->record_checkpoint(
-            recorder->next_ckpt_id("_rb"),
-            recorder->current_head(), "rollback/kl", st.lora_bytes,
+            "", recorder->current_head(), "rollback/kl", st.lora_bytes,
             st.avg_loss, st.avg_kl_base, st.avg_entropy, ap, at,
             "rolled_back", "KL spike auto-rollback (" + std::to_string(mean_kl) + " > 0.25)");
       } else {
         recorder->record_checkpoint(
-            recorder->next_ckpt_id(),
-            recorder->current_head(), recorder->current_branch(), st.lora_bytes,
+            "", recorder->current_head(), recorder->current_branch(), st.lora_bytes,
             st.avg_loss, st.avg_kl_base, st.avg_entropy, ap, at,
             "active", "RLOO step v" + std::to_string(policy_ver) + " (" + std::to_string(fresh_samples) + " samples)");
       }

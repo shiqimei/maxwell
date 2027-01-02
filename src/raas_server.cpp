@@ -783,9 +783,8 @@ int main(int argc, char** argv) {
         if (br.empty()) br = recorder.current_branch();
         if (note.empty()) note = "Manual LoRA checkpoint";
         std::string lbytes = trainer.jarvis.get_lora_bin();
-        std::string cid = recorder.next_ckpt_id();
-        recorder.record_checkpoint(
-            cid, recorder.current_head(), br, lbytes,
+        std::string cid = recorder.record_checkpoint(
+            "", recorder.current_head(), br, lbytes,
             telemetry.last_loss.load(), telemetry.last_kl_base.load(), telemetry.last_entropy.load(),
             telemetry.audit_passed.load(), telemetry.audit_total.load(), "checkpoint", note);
         return "{\"ok\":true,\"id\":\"" + cid + "\",\"branch\":\"" + br + "\"}";
