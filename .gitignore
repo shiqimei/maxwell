@@ -2,3 +2,4 @@
 # Local secrets (NEVER commit!)
 .env
 .env.*
+data/private_v1/
