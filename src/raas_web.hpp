@@ -50,14 +50,20 @@ class TinyFishWebService {
     std::string lo = url;
     for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     static const char* kBlocked[] = {
-        "huggingface.co/datasets",
-        "datasets-server.huggingface.co",
+        "huggingface.co",
+        "hf.co",
         "harbor-datasets",
         "laude-institute/harbor",
-        "gpqa-diamond",
-        "gpqa_diamond",
-        "idavidrein/gpqa",
-        "fingertap/gpqa",
+        "terminal-bench",
+        "gpqa",
+        "humaneval",
+        "swebench",
+        "swe-bench",
+        "bigcodebench",
+        "livecodebench",
+        "kaggle.com/datasets",
+        "eval_result",
+        "eval-result",
     };
     for (const char* b : kBlocked) {
       if (lo.find(b) != std::string::npos) return true;
