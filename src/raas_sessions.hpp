@@ -47,6 +47,7 @@ struct SessionMessage {
   std::string checkpoint_id;
   int tokens = 0;
   double wall_ms = 0.0;
+  double think_ms = 0.0;  // summed per step: step start (incl. prefill) until </think> closes
   int64_t ts_ms = 0;
 };
 
@@ -276,12 +277,18 @@ class SessionManager {
       std::string final_content;
       int total_gen_toks = 0;
       int call_seq = 0;
+      double think_ms = 0.0;
+      auto ms_since = [](std::chrono::steady_clock::time_point a) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+      };
 
       try {
         for (int step = 0; step < max_steps; ++step) {
           if (run->cancel_requested.load()) break;
           std::vector<int> step_ids;
           size_t prev_think_len = 0, prev_vis_len = 0;
+          const auto step_t0 = std::chrono::steady_clock::now();
+          bool think_closed = false;
           auto on_tok = [&](int tid) {
             step_ids.push_back(tid);
             std::string cur = tok.decode(step_ids, /*skip_special=*/false);
@@ -295,6 +302,10 @@ class SessionManager {
                 run->push_event("thinking", "{\"text\":\"" + store_json_esc(delta) + "\"}");
               }
             } else {
+              if (!think_closed) {
+                think_closed = true;
+                think_ms += ms_since(step_t0);
+              }
               std::string vis = cur.substr(te + 8);
               size_t fn = vis.find("<function");
               if (fn != std::string::npos) vis.resize(fn);
@@ -330,6 +341,7 @@ class SessionManager {
           };
           step_think = trim(step_think);
           step_vis = trim(step_vis);
+          if (!think_closed && !step_think.empty()) think_ms += ms_since(step_t0);
           if (!step_think.empty()) {
             if (!combined_think.empty()) combined_think += "\n\n---\n\n";
             combined_think += step_think;
@@ -392,6 +404,7 @@ class SessionManager {
         am.content = std::move(final_content);
         am.tokens = total_gen_toks;
         am.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        am.think_ms = think_ms;
         am.ts_ms = now_ms();
 
         std::string sess_js;
@@ -546,6 +559,7 @@ class SessionManager {
           << "\",\"checkpoint_id\":\"" << store_json_esc(m.checkpoint_id)
           << "\",\"tokens\":" << m.tokens
           << ",\"wall_ms\":" << std::fixed << std::setprecision(1) << m.wall_ms
+          << ",\"think_ms\":" << std::fixed << std::setprecision(1) << m.think_ms
           << ",\"ts_ms\":" << m.ts_ms
           << ",\"tools\":[";
       for (size_t j = 0; j < m.tools.size(); ++j) {

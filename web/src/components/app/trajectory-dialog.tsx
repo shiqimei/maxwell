@@ -1,7 +1,7 @@
 // Trial trajectory inspector — layout follows grok2api's request-audit detail dialog.
 // Long trajectories (up to 200 turns) are virtualised so only visible steps are rendered.
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Check, ChevronDown, ChevronLeft, ChevronRight, Compass, Copy, CornerDownRight, ExternalLink, Globe, Terminal, TerminalSquare } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Compass, Copy, CornerDownRight, ExternalLink, Globe, TerminalSquare } from "lucide-react";
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ErrorState, Hint, LoadingState, tone } from "@/components/app/common";
@@ -683,57 +683,40 @@ function Prose({ text, omitCode }: { text: string; omitCode?: string }) {
 }
 
 /** Reusable collapsible tool card sharing the exact TrajectoryDialog renderers (Web search / Web fetch / Bash). */
-export function CollapsibleToolTrace({
-  name,
-  arg,
-  exitCode,
-  output,
-  wallMs,
-}: {
-  name: string;
-  arg: string;
-  exitCode: number;
-  output: string;
-  wallMs: number;
-}) {
+/** One tool call in a chat: a quiet one-line summary that expands to the same renderers as trajectories. */
+export function CollapsibleToolTrace({ name, arg, exitCode, output, wallMs }: { name: string; arg: string; exitCode: number; output: string; wallMs: number }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const ok = exitCode === 0;
-  const Icon = name === "web_search" ? Compass : name === "web_fetch" ? Globe : Terminal;
-  const stepLike: Step = {
-    turn: 1,
-    assistant: "",
-    bash_cmd: name === "bash" ? arg : `[${name}] ${arg}`,
-    exit_code: exitCode,
-    stdout: ok ? output : "",
-    stderr: ok ? "" : output,
-    exec_ms: wallMs,
-  };
+  const Icon = name === "web_search" ? Compass : name === "web_fetch" ? Globe : TerminalSquare;
+  const verb = name === "web_search" ? t("ss.searched") : name === "web_fetch" ? t("ss.read") : t("ss.ranShell");
+  const shown = name === "web_fetch" ? (() => { try { const u = new URL(arg); return u.hostname.replace(/^www\./, "") + decodeURIComponent(u.pathname).replace(/\/$/, ""); } catch { return arg; } })() : arg.split("\n")[0];
+  const step: Step = { turn: 1, assistant: "", bash_cmd: name === "bash" ? arg : `[${name}] ${arg}`, exit_code: exitCode, stdout: ok ? output : "", stderr: ok ? "" : output, exec_ms: wallMs };
   return (
-    <div className="overflow-hidden rounded-lg border border-border/80 bg-muted/25">
+    <div>
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/60"
+        aria-expanded={open}
+        className="group/tool flex w-full items-center gap-2 py-1.5 text-left text-[12.5px]"
       >
-        <ChevronDown className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", !open && "-rotate-90")} />
-        <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="font-mono text-[11px] font-medium text-foreground">{name}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">{arg}</span>
-        <span className={cn("shrink-0 font-mono text-[10px]", ok ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400")}>
-          exit {exitCode}
-        </span>
-        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{Math.round(wallMs)}ms</span>
+        <Icon className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover/tool:text-foreground" />
+        <span className="shrink-0 text-muted-foreground transition-colors group-hover/tool:text-foreground">{verb}</span>
+        <span className={cn("min-w-0 flex-1 truncate", name === "bash" && "font-mono text-[11.5px]")}>{shown}</span>
+        {!ok ? <span className="shrink-0 text-[11px] text-destructive">{t("ss.failedCall")}</span> : null}
+        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{duration(wallMs / 1000)}</span>
+        <ChevronDown className={cn("size-3.5 shrink-0 text-muted-foreground transition-[transform,color] group-hover/tool:text-foreground", !open && "-rotate-90")} />
       </button>
       {open ? (
-        <div className="border-t border-border/60 bg-background/60 p-3">
+        <div className="pb-2 pl-5.5 pt-1">
           {name === "web_search" ? (
-            <WebSearchCall query={arg} step={stepLike} />
+            <WebSearchCall query={arg} step={step} />
           ) : name === "web_fetch" ? (
-            <WebFetchCall url={arg} step={stepLike} />
+            <WebFetchCall url={arg} step={step} />
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <Code lang="bash">{arg}</Code>
-              {output ? <Code muted={ok} error={!ok}>{output}</Code> : null}
+              {output ? <Code muted={ok} error={!ok}>{output}</Code> : <p className="text-[11px] text-muted-foreground">{t("traj.noOutput")}</p>}
             </div>
           )}
         </div>
@@ -741,3 +724,6 @@ export function CollapsibleToolTrace({
     </div>
   );
 }
+
+/** Markdown in the trajectory style (lazy renderer, collapsible fenced code). */
+export { MD as TrajectoryMarkdown };

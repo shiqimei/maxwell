@@ -321,6 +321,8 @@ export type SessionMessage = {
   checkpoint_id?: string;
   tokens?: number;
   wall_ms?: number;
+  /** Time spent thinking (prefill + reasoning until </think>), summed over tool steps. */
+  think_ms?: number;
   ts_ms: number;
 };
 export type SessionSummary = {

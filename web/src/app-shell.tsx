@@ -1,7 +1,7 @@
 // App shell — mirrors grok2api's app-shell (224px sidebar, 1280px content column, mobile sheet).
 import { Boxes, Database, FlaskConical, GitBranch, Languages, LayoutDashboard, ListChecks, Menu, Play, SquareTerminal, type LucideIcon } from "lucide-react";
 import { Suspense, useState } from "react";
-import { Link, NavLink, Outlet } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 
 import { LoadingState } from "@/components/app/common";
 import { TrajectoryDialog } from "@/components/app/trajectory-dialog";
@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { usePipeline } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import { SidebarProvider, useMainSidebar } from "@/lib/sidebar";
 import { duration } from "@/lib/format";
 import { useI18n, type Key } from "@/lib/i18n";
 
@@ -99,11 +100,23 @@ function SidebarFooter() {
 }
 
 export function AppShell() {
+  return (
+    <SidebarProvider>
+      <Shell />
+    </SidebarProvider>
+  );
+}
+
+function Shell() {
   const { t } = useI18n();
   const [mobileOpen, setMobileOpen] = useState(false);
+  // Chat fills the viewport; every other page keeps the roomy document padding.
+  const fullHeight = useLocation().pathname.startsWith("/sessions");
+  // Only the chat page offers the collapse toggle, so only it honours the preference.
+  const collapsed = useMainSidebar().collapsed && fullHeight;
   return (
     <div className="min-h-screen bg-background">
-      <aside className="fixed inset-y-0 left-0 z-30 hidden h-screen w-[224px] flex-col overflow-hidden border-r border-sidebar-border bg-sidebar px-3 py-6 lg:flex">
+      <aside className={cn("fixed inset-y-0 left-0 z-30 hidden h-screen w-[224px] flex-col overflow-hidden border-r border-sidebar-border bg-sidebar px-3 py-6", !collapsed && "lg:flex")}>
         <div className="flex h-7 shrink-0 items-center px-2.5">
           <Link to="/" className="text-base font-semibold text-foreground">Maxwell</Link>
         </div>
@@ -115,7 +128,7 @@ export function AppShell() {
         </div>
       </aside>
 
-      <div className="flex min-h-screen flex-col lg:pl-[224px]">
+      <div className={cn("flex min-h-screen flex-col", !collapsed && "lg:pl-[224px]")}>
         <header className="sticky top-0 z-40 flex h-12 items-center justify-between border-b bg-background px-4 lg:hidden">
           <Button variant="ghost" size="icon" className="size-8" aria-label={t("nav.open")} onClick={() => setMobileOpen(true)}>
             <Menu className="size-4" />
@@ -131,7 +144,7 @@ export function AppShell() {
           </DialogContent>
         </Dialog>
 
-        <main className="mx-auto w-full max-w-[1280px] flex-1 px-5 py-8 sm:px-8 lg:py-20">
+        <main className={cn("mx-auto w-full max-w-[1280px] flex-1 px-5 sm:px-8", fullHeight ? "max-w-none py-0 md:pl-0" : "py-8 lg:py-20")}>
           <Suspense fallback={<LoadingState />}>
             <Outlet />
           </Suspense>

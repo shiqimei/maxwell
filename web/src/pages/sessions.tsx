@@ -1,5 +1,5 @@
-import { ArrowDown, ArrowUp, ChevronDown, Compass, FolderOpen, GitBranch, Globe, Loader2, PanelLeftClose, PanelLeftOpen, SquarePen, Sigma, TerminalSquare, Trash2 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowDown, ArrowUp, Check, ChevronRight, Compass, Copy, Globe, Loader2, PanelLeftClose, PanelLeftOpen, SquarePen, Sigma, Square, TerminalSquare, Trash2 } from "lucide-react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -39,11 +39,17 @@ type Pending = {
 
 const toolIcon = (name: string) => (name === "web_search" ? Compass : name === "web_fetch" ? Globe : TerminalSquare);
 
-function IconAction({ hint, children, ...props }: { hint: string; children: ReactNode } & React.ComponentProps<typeof Button>) {
+const locale = (lang: string) => (lang === "zh" ? "zh-CN" : "en-US");
+const dayLabel = (ms: number, lang: string) =>
+  new Date(ms).toLocaleString(locale(lang), { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const shortTime = (ms: number, lang: string) =>
+  new Date(ms).toLocaleString(locale(lang), { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+function IconAction({ hint, children, className, ...props }: { hint: string; children: ReactNode } & React.ComponentProps<typeof Button>) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Button variant="ghost" size="icon" className="size-8 text-muted-foreground hover:text-foreground" aria-label={hint} {...props}>
+        <Button variant="ghost" size="icon" className={cn("size-8 text-muted-foreground hover:text-foreground", className)} aria-label={hint} {...props}>
           {children}
         </Button>
       </TooltipTrigger>
@@ -52,8 +58,27 @@ function IconAction({ hint, children, ...props }: { hint: string; children: Reac
   );
 }
 
-function Thinking({ text, live }: { text: string; live?: boolean }) {
+function CopyAction({ text }: { text: string }) {
   const { t } = useI18n();
+  const [done, setDone] = useState(false);
+  return (
+    <IconAction
+      hint={done ? t("common.copied") : t("common.copy")}
+      className="size-7"
+      onClick={() =>
+        void navigator.clipboard?.writeText(text).then(() => {
+          setDone(true);
+          window.setTimeout(() => setDone(false), 1500);
+        })
+      }
+    >
+      {done ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+    </IconAction>
+  );
+}
+
+/** Codex-style fold: one quiet line ("Worked for 8s") that opens onto the thinking and tool calls. */
+function Fold({ label, live, children }: { label: ReactNode; live?: boolean; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const shown = live || open;
   return (
@@ -61,75 +86,119 @@ function Thinking({ text, live }: { text: string; live?: boolean }) {
       <button
         type="button"
         disabled={live}
+        aria-expanded={shown}
         onClick={() => setOpen((v) => !v)}
-        className="-mx-2 flex items-center gap-1.5 rounded-md px-2 py-1 text-[12.5px] text-muted-foreground transition-colors enabled:hover:bg-foreground/[0.05] enabled:hover:text-foreground"
+        className="-mx-2 flex items-center gap-1 rounded-md px-2 py-1 text-[14px] text-muted-foreground transition-colors enabled:hover:text-foreground"
       >
-        {live ? <span className="animate-pulse">{t("ss.thinkingLive")}</span> : <span>{open ? t("ss.hideThinking") : t("ss.showThinking")}</span>}
-        {!live ? <ChevronDown className={cn("size-3.5 transition-transform", !open && "-rotate-90")} /> : null}
+        <span className={cn(live && "animate-pulse")}>{label}</span>
+        {!live ? <ChevronRight className={cn("size-4 transition-transform", open && "rotate-90")} /> : null}
       </button>
-      {shown ? <div className="mt-1 whitespace-pre-wrap text-[13px] leading-relaxed text-muted-foreground">{text.trim()}</div> : null}
+      {shown ? <div className="mt-2 space-y-2">{children}</div> : null}
     </div>
   );
 }
 
-function Tools({ tools }: { tools: SessionTool[] }) {
-  if (!tools.length) return null;
-  return (
-    <div>
-      {tools.map((tr, i) => (
-        <CollapsibleToolTrace key={i} name={tr.name} arg={tr.arg} exitCode={tr.exit_code} output={tr.output} wallMs={tr.wall_ms} />
-      ))}
-    </div>
-  );
+function Thought({ text }: { text: string }) {
+  return <div className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-muted-foreground">{text}</div>;
 }
 
-function UserBubble({ text }: { text: string }) {
-  return (
-    <div className="flex justify-end">
-      <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl bg-foreground/[0.06] px-4 py-2.5 text-sm leading-relaxed">{text}</div>
-    </div>
-  );
-}
-
-function AssistantReply({ m }: { m: SessionMessage }) {
+function RunningTool({ tool }: { tool: { name: string; arg: string } }) {
   const { t } = useI18n();
+  const Icon = toolIcon(tool.name);
+  const verb = tool.name === "web_search" ? t("ss.searched") : tool.name === "web_fetch" ? t("ss.read") : t("ss.ranShell");
   return (
-    <div className="space-y-2">
-      {m.thinking?.trim() ? <Thinking text={m.thinking} /> : null}
-      <Tools tools={m.tools ?? []} />
-      {m.content.trim() ? <TrajectoryMarkdown text={m.content} className="text-sm leading-relaxed" /> : null}
-      {m.wall_ms || m.tokens ? (
-        <div className="text-[11px] tabular-nums text-muted-foreground">
-          <Hint hint={m.checkpoint_id ? t("ss.modelHint", { ckpt: m.checkpoint_id }) : undefined}>
-            {t("ss.meta", { s: duration((m.wall_ms ?? 0) / 1000), tok: num(m.tokens ?? 0) })}
-          </Hint>
-        </div>
-      ) : null}
+    <div className="flex items-center gap-2 py-1.5 text-[12.5px]">
+      <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+      <span className="shrink-0 text-muted-foreground">{verb}</span>
+      <span className={cn("min-w-0 flex-1 truncate", tool.name === "bash" && "font-mono text-[11.5px]")}>{tool.arg.split("\n")[0]}</span>
+      <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
     </div>
   );
 }
 
-function LiveReply({ p, now }: { p: Pending; now: number }) {
-  const { t } = useI18n();
-  const verb = (name: string) => (name === "web_search" ? t("ss.searched") : name === "web_fetch" ? t("ss.read") : t("ss.ranShell"));
-  const RunIcon = p.running ? toolIcon(p.running.name) : null;
+/** Thinking interleaved with tool calls. The server joins each step's non-empty thought with `---`,
+ *  so when the counts line up, thought i is what led to tool call i. */
+function Process({ think, tools, running }: { think: string; tools: SessionTool[]; running?: { name: string; arg: string } | null }) {
+  const segs = think.split(/\n+---\n+/).map((s) => s.trim()).filter(Boolean);
+  const aligned = segs.length === tools.length || segs.length === tools.length + 1;
+  const trace = (tr: SessionTool, i: number) => (
+    <CollapsibleToolTrace key={`t${i}`} name={tr.name} arg={tr.arg} exitCode={tr.exit_code} output={tr.output} wallMs={tr.wall_ms} />
+  );
+  const items: ReactNode[] = [];
+  if (aligned) {
+    tools.forEach((tr, i) => {
+      items.push(<Thought key={`s${i}`} text={segs[i]} />, trace(tr, i));
+    });
+    if (segs.length > tools.length) items.push(<Thought key="last" text={segs[segs.length - 1]} />);
+  } else {
+    if (segs.length) items.push(<Thought key="all" text={segs.join("\n\n")} />);
+    tools.forEach((tr, i) => items.push(trace(tr, i)));
+  }
+  if (running) items.push(<RunningTool key="run" tool={running} />);
+  return <>{items}</>;
+}
+
+const replyText = "text-[15px] leading-7";
+
+function UserTurn({ text, ts }: { text: string; ts?: number }) {
+  const { lang } = useI18n();
   return (
-    <div className="space-y-2">
-      {p.think.trim() ? <Thinking text={p.think} live={!p.text && !p.tools.length && !p.running} /> : null}
-      <Tools tools={p.tools} />
-      {p.running && RunIcon ? (
-        <div className="flex items-center gap-2 py-1.5 text-[12.5px]">
-          <RunIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="shrink-0 text-muted-foreground">{verb(p.running.name)}</span>
-          <span className={cn("min-w-0 flex-1 truncate", p.running.name === "bash" && "font-mono text-[11.5px]")}>{p.running.arg.split("\n")[0]}</span>
-          <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
-        </div>
-      ) : null}
-      {p.text.trim() ? <TrajectoryMarkdown text={p.text} className="text-sm leading-relaxed" /> : null}
-      <div className="flex items-center gap-1.5 text-[11px] tabular-nums text-muted-foreground">
-        <Loader2 className="size-3 animate-spin" />
-        <Hint hint={t("ss.workingHint")}>{t("ss.working", { s: Math.max(0, Math.floor((now - p.started) / 1000)) })}</Hint>
+    <div className="group/turn flex flex-col items-end gap-1">
+      <div className={cn("max-w-[85%] whitespace-pre-wrap break-words rounded-3xl bg-foreground/[0.06] px-5 py-3", replyText)}>{text}</div>
+      <div className="flex items-center gap-1 text-[12px] text-muted-foreground opacity-0 transition-opacity focus-within:opacity-100 group-hover/turn:opacity-100">
+        {ts ? <span className="px-1 tabular-nums">{shortTime(ts, lang)}</span> : null}
+        <CopyAction text={text} />
       </div>
+    </div>
+  );
+}
+
+function AssistantTurn({ m, last }: { m: SessionMessage; last: boolean }) {
+  const { t } = useI18n();
+  const tools = m.tools ?? [];
+  const think = m.thinking?.trim() ?? "";
+  const label = tools.length
+    ? t("ss.workedFor", { s: duration((m.wall_ms ?? 0) / 1000) })
+    : think
+      ? m.think_ms
+        ? t("ss.thoughtFor", { s: duration(m.think_ms / 1000) })
+        : t("ss.thought")
+      : null;
+  return (
+    <div className="group/turn space-y-3">
+      {label ? (
+        <Fold label={label}>
+          <Process think={think} tools={tools} />
+        </Fold>
+      ) : null}
+      {m.content.trim() ? <TrajectoryMarkdown text={m.content} className={replyText} /> : null}
+      <div
+        className={cn(
+          "-ml-1.5 flex items-center gap-1 text-[12px] tabular-nums text-muted-foreground transition-opacity",
+          !last && "opacity-0 focus-within:opacity-100 group-hover/turn:opacity-100",
+        )}
+      >
+        <CopyAction text={m.content} />
+        {m.tokens || m.checkpoint_id ? (
+          <Hint hint={m.checkpoint_id ? t("ss.modelHint", { ckpt: m.checkpoint_id }) : undefined} className="ml-1">
+            {[m.tokens ? t("ss.tokens", { n: num(m.tokens) }) : "", m.checkpoint_id ?? ""].filter(Boolean).join(" · ")}
+          </Hint>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function LiveTurn({ p, now }: { p: Pending; now: number }) {
+  const { t } = useI18n();
+  const secs = Math.max(0, Math.floor((now - p.started) / 1000));
+  return (
+    <div className="space-y-3">
+      {/* Open while the model works; once the answer starts streaming the process tucks itself away. */}
+      <Fold live={!p.text.trim()} label={<Hint hint={t("ss.workingHint")}>{t("ss.workingFor", { s: `${secs}s` })}</Hint>}>
+        <Process think={p.think.trim()} tools={p.tools} running={p.running} />
+      </Fold>
+      {p.text.trim() ? <TrajectoryMarkdown text={p.text} className={replyText} /> : null}
     </div>
   );
 }
@@ -163,17 +232,6 @@ function Hero({ branch, disabled, onPick }: { branch: string; disabled: boolean;
   );
 }
 
-function copyText(value: string) {
-  if (navigator.clipboard) return navigator.clipboard.writeText(value);
-  const el = document.createElement("textarea");
-  el.value = value;
-  document.body.appendChild(el);
-  el.select();
-  document.execCommand("copy");
-  el.remove();
-  return Promise.resolve();
-}
-
 export function SessionsPage() {
   const { t, lang } = useI18n();
   const qc = useQueryClient();
@@ -193,6 +251,8 @@ export function SessionsPage() {
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const effectiveCkpt = selectedCkpt || ckpts.data?.head || "";
+  const ckptNode = ckpts.data?.nodes.find((n) => n.id === effectiveCkpt);
+  const abortRef = useRef<AbortController | null>(null);
 
   const open = (next: string | null) => setParams(next ? { id: next } : {}, { replace: false });
 
@@ -254,27 +314,33 @@ export function SessionsPage() {
           onToolStart: (tool) => patch(() => ({ running: tool })),
           onToolDone: (tool) => patch((p) => ({ running: null, tools: [...p.tools, tool] })),
         },
-        undefined,
+        (abortRef.current = new AbortController()).signal,
         effectiveCkpt || undefined,
       );
       qc.setQueryData(["session", sid], done);
       void qc.invalidateQueries({ queryKey: ["checkpoints"] });
     } catch (e) {
-      toast.error(t("ss.sendFailed", { error: e instanceof Error ? e.message : String(e) }));
-      setDraft((d) => d || content);
+      if (abortRef.current?.signal.aborted) {
+        // Stopped on purpose: show whatever the server kept, no error.
+        void qc.invalidateQueries({ queryKey: ["session"] });
+      } else {
+        toast.error(t("ss.sendFailed", { error: e instanceof Error ? e.message : String(e) }));
+        setDraft((d) => d || content);
+      }
     } finally {
+      abortRef.current = null;
       setPending(null);
       void qc.invalidateQueries({ queryKey: ["sessions"] });
     }
   };
 
-  const remove = async (target: Session) => {
+  const remove = async (sid: string) => {
     try {
-      await deleteSession(target.id);
+      await deleteSession(sid);
       toast.success(t("ss.deleted"));
-      qc.removeQueries({ queryKey: ["session", target.id] });
+      qc.removeQueries({ queryKey: ["session", sid] });
       void qc.invalidateQueries({ queryKey: ["sessions"] });
-      open(null);
+      if (sid === id) open(null);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     }
@@ -298,9 +364,21 @@ export function SessionsPage() {
   } else {
     body = (
       <div className="mx-auto max-w-3xl space-y-8 py-6">
-        {messages.map((m, i) => (m.role === "user" ? <UserBubble key={i} text={m.content} /> : <AssistantReply key={i} m={m} />))}
-        {showOptimistic ? <UserBubble text={live.user} /> : null}
-        {live ? <LiveReply p={live} now={now} /> : null}
+        {messages.map((m, i) => {
+          // A centred date opens the chat and marks any pause longer than an hour.
+          const prev = messages[i - 1];
+          const stamp = m.ts_ms && (!prev || m.ts_ms - prev.ts_ms > 3_600_000) ? (
+            <p className="text-center text-[12px] text-muted-foreground">{dayLabel(m.ts_ms, lang)}</p>
+          ) : null;
+          return (
+            <Fragment key={i}>
+              {stamp}
+              {m.role === "user" ? <UserTurn text={m.content} ts={m.ts_ms} /> : <AssistantTurn m={m} last={i === messages.length - 1 && !live} />}
+            </Fragment>
+          );
+        })}
+        {showOptimistic ? <UserTurn text={live.user} ts={live.started} /> : null}
+        {live ? <LiveTurn p={live} now={now} /> : null}
       </div>
     );
   }
@@ -328,81 +406,85 @@ export function SessionsPage() {
           ) : sessions.length === 0 ? (
             <p className="px-2.5 py-2 text-[13px] text-muted-foreground">{t("ss.empty")}</p>
           ) : (
-            sessions.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => open(s.id)}
-                className={cn(
-                  "flex w-full items-baseline gap-2 rounded-md px-2.5 py-2 text-left transition-colors",
-                  s.id === id ? "bg-foreground/[0.07] text-foreground" : "text-foreground/80 hover:bg-foreground/[0.04] hover:text-foreground",
-                )}
-              >
-                <span className="min-w-0 flex-1 truncate text-[13px]">{s.title || t("ss.untitled")}</span>
-                <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                  {pending?.sid === s.id ? <Loader2 className="size-3 animate-spin" /> : relativeTime(s.updated_ms, lang)}
-                </span>
-              </button>
-            ))
+            sessions.map((s) => {
+              const busy = pending?.sid === s.id;
+              const name = s.title || t("ss.untitled");
+              return (
+                <div
+                  key={s.id}
+                  className={cn(
+                    "group relative rounded-md transition-colors",
+                    s.id === id ? "bg-foreground/[0.07] text-foreground" : "text-foreground/80 hover:bg-foreground/[0.04] hover:text-foreground",
+                  )}
+                >
+                  <button type="button" onClick={() => open(s.id)} className="flex w-full items-baseline gap-2 px-2.5 py-2 text-left">
+                    <span className="min-w-0 flex-1 truncate text-[13px]">{name}</span>
+                    <span className={cn("shrink-0 text-[11px] tabular-nums text-muted-foreground", !busy && "group-hover:invisible")}>
+                      {busy ? <Loader2 className="size-3 animate-spin" /> : relativeTime(s.updated_ms, lang)}
+                    </span>
+                  </button>
+                  {!busy ? (
+                    <ConfirmAction
+                      destructive
+                      title={t("ss.deleteTitle", { title: name })}
+                      description={t("ss.deleteBody")}
+                      confirmLabel={t("ss.delete")}
+                      onConfirm={() => void remove(s.id)}
+                      trigger={
+                        <button
+                          type="button"
+                          aria-label={t("ss.delete")}
+                          className="absolute right-1.5 top-1/2 hidden -translate-y-1/2 rounded p-1 text-muted-foreground transition-colors hover:text-destructive focus-visible:block group-hover:block"
+                        >
+                          <Trash2 className="size-3.5" />
+                        </button>
+                      }
+                    />
+                  ) : null}
+                </div>
+              );
+            })
           )}
         </nav>
       </aside>
 
       {/* Conversation */}
       <section className="flex min-w-0 flex-1 flex-col">
-        <header className="flex min-h-8 shrink-0 items-center gap-3 pb-2 pt-6">
-          <div className="min-w-0 flex-1">
-            {/* On wide screens the highlighted row in the chat list already names the chat. */}
-            <h1 className="truncate text-xl font-medium leading-7 md:sr-only">{title}</h1>
-          </div>
+        {/* Narrow screens have no chat list, so a picker stands in for it (and names the chat). */}
+        <header className="flex shrink-0 items-center gap-2 pt-4 md:hidden">
           {sessions.length > 0 ? (
             <Select value={id ?? ""} onValueChange={(v) => open(v)}>
-              <SelectTrigger className="h-8 w-36 text-xs md:hidden" aria-label={t("nav.sessions")}>
-                <SelectValue placeholder={t("nav.sessions")} />
+              <SelectTrigger className="h-8 min-w-0 flex-1 text-[13px]" aria-label={t("nav.sessions")}>
+                <SelectValue placeholder={t("ss.untitled")} />
               </SelectTrigger>
               <SelectContent>
                 {sessions.map((s) => (
-                  <SelectItem key={s.id} value={s.id} className="text-xs">{s.title || t("ss.untitled")}</SelectItem>
+                  <SelectItem key={s.id} value={s.id} className="text-[13px]">{s.title || t("ss.untitled")}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
+          ) : (
+            <h1 className="flex-1 truncate text-base font-medium">{title}</h1>
+          )}
+          <IconAction hint={t("ss.new")} onClick={() => open(null)}>
+            <SquarePen className="size-4" />
+          </IconAction>
+          {data ? (
+            <ConfirmAction
+              destructive
+              title={t("ss.deleteTitle", { title })}
+              description={t("ss.deleteBody")}
+              confirmLabel={t("ss.delete")}
+              onConfirm={() => void remove(data.id)}
+              trigger={
+                <span>
+                  <IconAction hint={t("ss.delete")} disabled={pending?.sid === data.id}>
+                    <Trash2 className="size-4" />
+                  </IconAction>
+                </span>
+              }
+            />
           ) : null}
-          <div className="flex shrink-0 items-center gap-1">
-            {data && (messages.length || live) ? (
-              <Hint hint={t("ss.modelHint", { ckpt: data.checkpoint_id })} className="mr-2 hidden text-xs text-muted-foreground sm:inline">
-                {t("ss.modelLabel", { branch: data.branch, ckpt: data.checkpoint_id })}
-              </Hint>
-            ) : null}
-            <span className="md:hidden">
-              <IconAction hint={t("ss.new")} onClick={() => open(null)}>
-                <SquarePen className="size-4" />
-              </IconAction>
-            </span>
-            {data ? (
-              <>
-                <IconAction
-                  hint={t("ss.folderHint", { path: data.work_dir })}
-                  onClick={() => void copyText(data.work_dir).then(() => toast.success(t("ss.copiedPath")))}
-                >
-                  <FolderOpen className="size-4" />
-                </IconAction>
-                <ConfirmAction
-                  destructive
-                  title={t("ss.deleteTitle", { title })}
-                  description={t("ss.deleteBody")}
-                  confirmLabel={t("ss.delete")}
-                  onConfirm={() => void remove(data)}
-                  trigger={
-                    <span>
-                      <IconAction hint={t("ss.delete")} disabled={pending?.sid === data.id}>
-                        <Trash2 className="size-4" />
-                      </IconAction>
-                    </span>
-                  }
-                />
-              </>
-            ) : null}
-          </div>
         </header>
 
         <div className="relative min-h-0 flex-1">
@@ -430,8 +512,9 @@ export function SessionsPage() {
         </div>
 
         <div className="shrink-0 pb-6 pt-2">
+          {/* Codex-style composer: text on top, the model picker and send button bottom-right. */}
           <form
-            className="mx-auto max-w-3xl rounded-2xl bg-foreground/[0.05] px-4 pb-2.5 pt-3 transition-colors focus-within:bg-foreground/[0.07]"
+            className="mx-auto max-w-3xl rounded-[22px] border border-foreground/10 bg-card px-5 pb-3 pt-4 shadow-[0_4px_16px_-8px_rgb(0_0_0/0.12)]"
             onSubmit={(e) => {
               e.preventDefault();
               void send(draft);
@@ -439,7 +522,7 @@ export function SessionsPage() {
           >
             <textarea
               ref={inputRef}
-              rows={1}
+              rows={2}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
@@ -450,35 +533,44 @@ export function SessionsPage() {
               }}
               placeholder={t("ss.placeholder")}
               aria-label={t("ss.placeholder")}
-              className="block max-h-[200px] w-full resize-none bg-transparent text-sm leading-relaxed outline-none placeholder:text-muted-foreground"
+              className="block max-h-[200px] w-full resize-none bg-transparent text-[15px] leading-6 outline-none placeholder:text-muted-foreground/70"
             />
-            <div className="mt-2 flex items-center justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-2.5">
-                {ckpts.data && ckpts.data.nodes.length > 0 ? (
-                  <Select value={effectiveCkpt} onValueChange={setSelectedCkpt} disabled={!!pending}>
-                    <SelectTrigger
-                      className="h-7 w-auto max-w-[240px] gap-1.5 border-0 bg-foreground/[0.06] px-2.5 font-mono text-[11px] text-foreground/90 shadow-none hover:bg-foreground/[0.1]"
-                      aria-label="Checkpoint"
-                    >
-                      <GitBranch className="size-3 shrink-0 text-muted-foreground" />
-                      <SelectValue placeholder="Checkpoint" />
-                    </SelectTrigger>
-                    <SelectContent align="start">
-                      {[...ckpts.data.nodes].reverse().map((nd) => (
-                        <SelectItem key={nd.id} value={nd.id} className="font-mono text-[11px]">
-                          <span>{nd.id}</span>
-                          <span className="ml-1.5 text-muted-foreground">({nd.branch})</span>
-                          {nd.is_head ? <span className="ml-1.5 text-emerald-600 dark:text-emerald-400">HEAD</span> : null}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                ) : null}
-                <span className="hidden text-[11px] text-muted-foreground sm:inline">{t("ss.keys")}</span>
-              </div>
-              <Button type="submit" size="icon" className="ml-auto size-8 rounded-full" disabled={!!pending || !draft.trim()} aria-label={t("ss.placeholder")}>
-                {pending ? <Loader2 className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}
-              </Button>
+            <div className="mt-2 flex items-center justify-end gap-2">
+              {ckptNode ? (
+                <Select value={ckptNode.id} onValueChange={setSelectedCkpt} disabled={!!pending}>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <SelectTrigger
+                        aria-label={t("ss.ckptHint")}
+                        className="h-8 w-auto gap-1.5 bg-transparent px-2 text-[14px] text-foreground hover:bg-foreground/[0.05] focus:ring-0 [&>svg]:hidden"
+                      >
+                        <SelectValue>
+                          {ckptNode.branch} <span className="text-muted-foreground">{ckptNode.is_head ? t("ss.live") : ckptNode.id}</span>
+                        </SelectValue>
+                      </SelectTrigger>
+                    </TooltipTrigger>
+                    <TooltipContent className="max-w-64">{t("ss.ckptHint")}</TooltipContent>
+                  </Tooltip>
+                  <SelectContent align="end" className="max-h-80">
+                    {[...(ckpts.data?.nodes ?? [])].reverse().map((nd) => (
+                      <SelectItem key={nd.id} value={nd.id} className="text-[13px]">
+                        <span>{nd.branch}</span>
+                        <span className="ml-2 font-mono text-[11.5px] text-muted-foreground">{nd.id}</span>
+                        {nd.is_head ? <span className="ml-2 text-muted-foreground">· {t("ss.live")}</span> : null}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : null}
+              {pending ? (
+                <Button type="button" size="icon" className="size-9 rounded-full" onClick={() => abortRef.current?.abort()} aria-label={t("ss.stop")}>
+                  <Square className="size-3.5 fill-current" />
+                </Button>
+              ) : (
+                <Button type="submit" size="icon" className="size-9 rounded-full" disabled={!draft.trim()} aria-label={t("ss.send")}>
+                  <ArrowUp className="size-4" />
+                </Button>
+              )}
             </div>
           </form>
         </div>
