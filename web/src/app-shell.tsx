@@ -15,14 +15,14 @@ import { duration } from "@/lib/format";
 import { useI18n, type Key } from "@/lib/i18n";
 
 const navigation: { href: string; label: Key; icon: LucideIcon }[] = [
-  { href: "/", label: "nav.overview", icon: LayoutDashboard },
+  { href: "/sessions", label: "nav.sessions", icon: SquareTerminal },
+  { href: "/overview", label: "nav.overview", icon: LayoutDashboard },
   { href: "/trials", label: "nav.trials", icon: ListChecks },
   { href: "/jobs", label: "nav.jobs", icon: Play },
   { href: "/checkpoints", label: "nav.checkpoints", icon: GitBranch },
   { href: "/evals", label: "nav.evals", icon: FlaskConical },
   { href: "/tasks", label: "nav.tasks", icon: Boxes },
   { href: "/datasets", label: "nav.datasets", icon: Database },
-  { href: "/sessions", label: "nav.sessions", icon: SquareTerminal },
 ];
 
 function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
@@ -118,7 +118,7 @@ function Shell() {
     <div className="min-h-screen bg-background">
       <aside className={cn("fixed inset-y-0 left-0 z-30 hidden h-screen w-[224px] flex-col overflow-hidden border-r border-sidebar-border bg-sidebar px-3 py-6", !collapsed && "lg:flex")}>
         <div className="flex h-7 shrink-0 items-center px-2.5">
-          <Link to="/" className="text-base font-semibold text-foreground">Maxwell</Link>
+          <Link to="/sessions" className="text-base font-semibold text-foreground">Maxwell</Link>
         </div>
         <nav className="mt-7 min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2" aria-label="Navigation">
           <NavLinks />

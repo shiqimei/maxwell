@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Check, ChevronRight, Compass, Copy, Globe, Loader2, PanelLeftClose, PanelLeftOpen, SquarePen, Sigma, Square, TerminalSquare, Trash2 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -238,6 +238,24 @@ function Hero({ branch, disabled, onPick }: { branch: string; disabled: boolean;
   );
 }
 
+/* The in-flight turn lives outside the component so it survives switching tabs:
+ * the stream keeps running, and coming back shows it still "Working". */
+let pendingTurn: Pending | null = null;
+const pendingSubs = new Set<() => void>();
+const pendingAbort: { current: AbortController | null } = { current: null };
+function setPending(next: Pending | null | ((p: Pending | null) => Pending | null)) {
+  pendingTurn = typeof next === "function" ? next(pendingTurn) : next;
+  pendingSubs.forEach((f) => f());
+}
+const subscribePending = (f: () => void) => {
+  pendingSubs.add(f);
+  return () => void pendingSubs.delete(f);
+};
+const usePending = () => useSyncExternalStore(subscribePending, () => pendingTurn);
+
+/** Last chat the user had open, restored when they come back to the tab. */
+const LAST_KEY = "maxwell:session";
+
 export function SessionsPage() {
   const { t } = useI18n();
   const qc = useQueryClient();
@@ -250,7 +268,7 @@ export function SessionsPage() {
 
   const [draft, setDraft] = useState("");
   const [selectedCkpt, setSelectedCkpt] = useState<string>("");
-  const [pending, setPending] = useState<Pending | null>(null);
+  const pending = usePending();
   const [now, setNow] = useState(Date.now());
   const [atBottom, setAtBottom] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -258,9 +276,44 @@ export function SessionsPage() {
 
   const effectiveCkpt = selectedCkpt || ckpts.data?.head || "";
   const ckptNode = ckpts.data?.nodes.find((n) => n.id === effectiveCkpt);
-  const abortRef = useRef<AbortController | null>(null);
+  const abortRef = pendingAbort;
 
-  const open = (next: string | null) => setParams(next ? { id: next } : {}, { replace: false });
+  const open = (next: string | null) => {
+    // Choosing "New chat" (or deleting the open chat) is remembered too: coming back shows a fresh chat.
+    if (!next) localStorage.removeItem(LAST_KEY);
+    setParams(next ? { id: next } : {}, { replace: false });
+  };
+
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // Remember whichever chat is open, however it was opened (list, picker, link).
+  useEffect(() => {
+    if (id) localStorage.setItem(LAST_KEY, id);
+  }, [id]);
+
+  // Arriving from the nav (no ?id): reopen the last chat, once the list confirms it still exists.
+  const restored = useRef(false);
+  useEffect(() => {
+    if (restored.current || id) {
+      restored.current = true;
+      return;
+    }
+    const last = localStorage.getItem(LAST_KEY);
+    if (!last) {
+      restored.current = true;
+      return;
+    }
+    if (!list.data) return;
+    restored.current = true;
+    if (list.data.some((x) => x.id === last)) setParams({ id: last }, { replace: true });
+    else localStorage.removeItem(LAST_KEY);
+  }, [id, list.data, setParams]);
 
   // Tick the "Working · Ns" counter.
   useEffect(() => {
@@ -310,7 +363,9 @@ export function SessionsPage() {
         sid = created.id;
         qc.setQueryData(["session", sid], created);
         patch(() => ({ sid }));
-        open(sid);
+        // If the user already left the tab, don't rewrite another page's URL; just remember the chat.
+        if (mounted.current) open(sid);
+        else localStorage.setItem(LAST_KEY, sid);
       }
       const done = await streamSessionMessage(
         sid,

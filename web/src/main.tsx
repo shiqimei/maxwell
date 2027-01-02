@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { lazy, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { createBrowserRouter, Outlet, RouterProvider } from "react-router-dom";
+import { createBrowserRouter, Outlet, RouterProvider, Navigate } from "react-router-dom";
 import { Toaster } from "sonner";
 
 import { AppShell } from "@/app-shell";
@@ -40,7 +40,9 @@ const router = createBrowserRouter([
       {
         element: <AppShell />,
         children: [
-          { path: "/", element: <OverviewPage /> },
+          // Sessions is the landing tab; Overview keeps its own URL.
+          { path: "/", element: <Navigate to="/sessions" replace /> },
+          { path: "/overview", element: <OverviewPage /> },
           { path: "/trials", element: <TrialsPage /> },
           { path: "/jobs", element: <JobsPage /> },
           { path: "/checkpoints", element: <CheckpointsPage /> },
