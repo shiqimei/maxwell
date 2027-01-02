@@ -518,6 +518,7 @@ class RolloutNode {
   std::atomic<int> policy_ver{0};
   std::atomic<bool> train_yield{false};
   std::atomic<bool> healthy{true};
+  std::atomic<bool> draining{false};
   FlightRecorder* recorder = nullptr;
   FrontierTelemetry* telemetry = nullptr;
 
@@ -845,8 +846,8 @@ class RolloutNode {
         std::sort(free_ids.begin(), free_ids.end());
       }
 
-      // 4. Refill EVERY free slot immediately from TaskQueue!
-      if (!free_ids.empty()) {
+      // 4. Refill EVERY free slot immediately from TaskQueue (unless node is draining)!
+      if (!free_ids.empty() && !draining.load(std::memory_order_relaxed)) {
         auto new_tasks = tq_.pop_up_to(free_ids.size(), slots.empty() ? 20 : 0);
         for (auto& t : new_tasks) {
           int sid = free_ids.front();
@@ -980,7 +981,10 @@ class TrainerService {
 
   int max_staleness = 1;  // Drop trajectories older than (policy_ver - max_staleness)
   float active_kl_beta = 0.02f;
+  float active_lr = 1.2e-5f;
   float temp_boost = 0.0f;
+  std::string best_lora_bytes;
+  int kl_rollbacks = 0;
   FlightRecorder* recorder = nullptr;
   FrontierTelemetry* telemetry = nullptr;
 
@@ -1058,8 +1062,12 @@ class TrainerService {
     // Sort by length so micro-batches have minimal padding overhead.
     std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) { return a.ids.size() < b.ids.size(); });
 
+    std::string pre_step_lora = jarvis.get_lora_bin();
+    if (best_lora_bytes.empty()) best_lora_bytes = pre_step_lora;
+    const float cur_lr = active_lr;
+
     std::vector<WorkerRPC::RlooStepOut> outs;
-    auto run_slice = [](WorkerRPC& w, const std::vector<Sample>& sl) {
+    auto run_slice = [cur_lr](WorkerRPC& w, const std::vector<Sample>& sl) {
       std::vector<WorkerRPC::RlooStepOut> ls;
       if (sl.empty()) return ls;
       // Strict 1-step on-policy Gradient Accumulation across all micro-batches + Global Grad Norm Clipping!
@@ -1078,10 +1086,10 @@ class TrainerService {
           plens.push_back(sl[i].plen);
           advs.push_back(sl[i].adv);
         }
-        ls.push_back(w.step_rloo_batch(seqs, plens, advs, 1.2e-5f, masks, lps, /*accum_only=*/true));
+        ls.push_back(w.step_rloo_batch(seqs, plens, advs, cur_lr, masks, lps, /*accum_only=*/true));
         b0 = b1;
       }
-      w.apply_rloo_step(1.2e-5f);
+      w.apply_rloo_step(cur_lr);
       return ls;
     };
 
@@ -1108,10 +1116,31 @@ class TrainerService {
       outs = run_slice(jarvis, samples);
     }
 
+    float mean_kl = 0.0f;
+    if (!outs.empty()) {
+      for (const auto& x : outs) mean_kl += x.kl_base;
+      mean_kl /= static_cast<float>(outs.size());
+    }
     auto t_sync = std::chrono::steady_clock::now();
-    policy_ver++;
-    jarvis.merge();
-    std::string lbytes = jarvis.get_lora_bin();
+    std::string lbytes;
+    if (mean_kl > 0.25f && !best_lora_bytes.empty()) {
+      // Autonomous Best-Checkpoint Rollback on KL explosion!
+      jarvis.put_lora_bin(best_lora_bytes);
+      jarvis.merge();
+      lbytes = best_lora_bytes;
+      active_lr = std::max(2.0e-6f, active_lr * 0.7f);
+      active_kl_beta = std::min(0.10f, active_kl_beta * 1.5f);
+      jarvis.set_kl_beta(active_kl_beta);
+      if (mini_ok) mini->set_kl_beta(active_kl_beta);
+      kl_rollbacks++;
+      std::cout << "  [AutoRollback] KL spike (" << mean_kl << " > 0.25) -> restored best checkpoint, "
+                << "lr=" << active_lr << " kl_beta=" << active_kl_beta << "\n" << std::flush;
+    } else {
+      policy_ver++;
+      jarvis.merge();
+      lbytes = jarvis.get_lora_bin();
+      best_lora_bytes = lbytes;
+    }
     for (auto* n : nodes) {
       if (n->healthy.load()) {
         n->notify_new_lora_bytes(policy_ver, n->rpc.ssh_host.empty() ? std::string() : lbytes);

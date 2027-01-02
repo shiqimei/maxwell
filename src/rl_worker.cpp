@@ -631,14 +631,16 @@ struct RLWorker {
     std::vector<std::vector<float>> out_logps;
     struct PromptKVEntry {
       uint64_t hash = 0;
+      int len = 0;
       std::vector<int> ids;
-      std::vector<mx::array> k;  // [n_kv_layers] (1, N_KV, L, HEAD_DIM)
+      std::vector<mx::array> k;  // [n_kv_layers] (1, N_KV, L, HEAD_DIM) - READ-ONLY SHARED PHYSICAL PAGES!
       std::vector<mx::array> v;  // [n_kv_layers] (1, N_KV, L, HEAD_DIM)
       mx::array logits0{0};      // (1, VOCAB)
       uint64_t last_use = 0;
     };
     static constexpr size_t MAX_PROMPT_CACHE = 16;
-    std::vector<PromptKVEntry> prompt_kv_cache;
+    std::vector<std::shared_ptr<PromptKVEntry>> prompt_kv_cache;
+    std::vector<std::shared_ptr<const PromptKVEntry>> shared_pref;  // [max_slots] zero-copy shared prefix KV pages!
     int prompt_cache_lora_ver = -1;
     int prompt_cache_kv_layers = -1;
     uint64_t prompt_cache_clock = 0;
@@ -659,6 +661,7 @@ struct RLWorker {
     pool.max_len = max_len;
     pool.sk.assign(max_slots, {});
     pool.sv.assign(max_slots, {});
+    pool.shared_pref.assign(max_slots, nullptr);
     pool.cap.assign(max_slots, 0);
     pool.wptr.assign(max_slots, 0);
     pool.rope.assign(max_slots, 0);
@@ -689,6 +692,7 @@ struct RLWorker {
     pool.cap.clear();
     pool.outs.clear();
     pool.out_logps.clear();
+    pool.shared_pref.clear();
     pool.prompt_kv_cache.clear();
   }
 
@@ -727,6 +731,7 @@ struct RLWorker {
       if (s < 0 || s >= pool.max_slots) continue;
       pool.sk[s].clear();
       pool.sv[s].clear();
+      pool.shared_pref[s].reset();
       pool.cap[s] = 0;
       pool.wptr[s] = 0;
       pool.rope[s] = 0;
@@ -756,7 +761,7 @@ struct RLWorker {
       pool.fed[s] = 0;
       pool.outs[s].clear();
       pool.out_logps[s].clear();
-      if (pool.wptr[s] == 0) new_idx.push_back(j);
+      if (pool.wptr[s] == 0 && !pool.shared_pref[s]) new_idx.push_back(j);
       else cont_idx.push_back(j);
     }
 
@@ -838,30 +843,24 @@ struct RLWorker {
           int s = slots[j];
           const auto& d = deltas[j];
           if (d.empty()) continue;
-          slot_ensure_cap(s, static_cast<int>(d.size()) + 64);
           uint64_t h = hash_ids(d);
-          // Check cross-tick LRU Prompt-KV cache first (0.0ms prefill!)
+          // Check cross-tick LRU Prompt-KV cache first (0.0ms prefill + ZERO-COPY shared physical KV pages!)
           int cached_idx = -1;
           for (size_t ci = 0; ci < pool.prompt_kv_cache.size(); ++ci) {
-            if (pool.prompt_kv_cache[ci].hash == h && pool.prompt_kv_cache[ci].ids == d) {
+            if (pool.prompt_kv_cache[ci]->hash == h && pool.prompt_kv_cache[ci]->ids == d) {
               cached_idx = static_cast<int>(ci);
               break;
             }
           }
           if (cached_idx >= 0) {
             auto& ent = pool.prompt_kv_cache[cached_idx];
-            ent.last_use = ++pool.prompt_cache_clock;
-            int plen = static_cast<int>(d.size());
-            for (int i = 0; i < n_kv_layers; ++i) {
-              pool.sk[s][i] = mx::slice_update(pool.sk[s][i], ent.k[i], {0, 0, 0, 0},
-                                               {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
-              pool.sv[s][i] = mx::slice_update(pool.sv[s][i], ent.v[i], {0, 0, 0, 0},
-                                               {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
-            }
-            pool.wptr[s] = plen;
+            ent->last_use = ++pool.prompt_cache_clock;
+            int plen = ent->len;
+            pool.shared_pref[s] = ent;   // Zero-copy read-only shared physical prefix pages!
+            pool.wptr[s] = 0;            // Private decode buffer starts empty (0 bytes duplicated!)
             pool.rope[s] = plen;
             hit_slots.push_back(s);
-            hit_logits.push_back(ent.logits0);
+            hit_logits.push_back(ent->logits0);
             pool.pf_prefix_hits++;
             pool.pf_prefix_saved_toks += plen;
             continue;
@@ -1029,12 +1028,15 @@ struct RLWorker {
         std::vector<mx::array> slot_masks;
         slot_masks.reserve(ng);
         for (int k = 0; k < ng; ++k) {
-          int lk = lens[k], ws = ws_v[k];
+          int s = gslots[k];
+          int lk = lens[k];
+          int pref_len = (!is_new && pool.shared_pref[s]) ? pool.shared_pref[s]->len : 0;
+          int ws_tot = pref_len + ws_v[k];
           mx::array qi = mx::reshape(mx::arange(0, lk, mx::int32), {1, 1, lk, 1});
           mx::array ki = mx::reshape(mx::arange(0, lk, mx::int32), {1, 1, 1, lk});
           mx::array causal = mx::less_equal(ki, qi);
-          if (ws > 0) {
-            slot_masks.push_back(mx::concatenate({mx::ones({1, 1, lk, ws}, mx::bool_), causal}, 3));
+          if (ws_tot > 0) {
+            slot_masks.push_back(mx::concatenate({mx::ones({1, 1, lk, ws_tot}, mx::bool_), causal}, 3));
           } else {
             slot_masks.push_back(causal);
           }
@@ -1068,11 +1070,20 @@ struct RLWorker {
               vk = sv_l[k][lst.kv_slot];
             }
             mx::array k_att = kk, v_att = vk;
+            std::vector<mx::array> k_seq, v_seq;
+            if (!is_new && pool.shared_pref[s]) {
+              k_seq.push_back(pool.shared_pref[s]->k[lst.kv_slot]);
+              v_seq.push_back(pool.shared_pref[s]->v[lst.kv_slot]);
+            }
             if (ws > 0) {
-              mx::array kh = mx::slice(pool.sk[s][lst.kv_slot], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, ws, mrl::MiniCPM5Engine::HEAD_DIM});
-              mx::array vh = mx::slice(pool.sv[s][lst.kv_slot], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, ws, mrl::MiniCPM5Engine::HEAD_DIM});
-              k_att = mx::concatenate({kh, kk}, 2);
-              v_att = mx::concatenate({vh, vk}, 2);
+              k_seq.push_back(mx::slice(pool.sk[s][lst.kv_slot], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, ws, mrl::MiniCPM5Engine::HEAD_DIM}));
+              v_seq.push_back(mx::slice(pool.sv[s][lst.kv_slot], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, ws, mrl::MiniCPM5Engine::HEAD_DIM}));
+            }
+            if (!k_seq.empty()) {
+              k_seq.push_back(kk);
+              v_seq.push_back(vk);
+              k_att = mx::concatenate(k_seq, 2);
+              v_att = mx::concatenate(v_seq, 2);
             }
             mx::array ok = eng.sdpa_compat(qk, k_att, v_att, eng.ATTN_SCALE, "", true, slot_masks[k]);
             o_parts.push_back(mx::reshape(mx::transpose(ok, {0, 2, 1, 3}), {1, lk, mrl::MiniCPM5Engine::Q_DIM}));
@@ -1117,28 +1128,27 @@ struct RLWorker {
           const auto& d = deltas[gidx[k]];
           int plen = pool.wptr[s];
           mx::array lg_k = mx::slice(logits0, {k, 0}, {k + 1, logits0.shape(1)});
-          // Store in LRU Prompt-KV Cache (only prompts <= 8192 toks so cache stays compact!)
-          if (plen >= 16 && plen <= 8192) {
-            PoolState::PromptKVEntry ent;
-            ent.hash = hash_ids(d);
-            ent.ids = d;
-            ent.logits0 = lg_k;
-            ent.last_use = ++pool.prompt_cache_clock;
-            ent.k.reserve(n_kv_layers);
-            ent.v.reserve(n_kv_layers);
+          // Store in LRU Prompt-KV Cache as Zero-Copy Shared Physical Prefix Pages!
+          if (plen >= 16 && plen <= 16384) {
+            auto ent = std::make_shared<PoolState::PromptKVEntry>();
+            ent->hash = hash_ids(d);
+            ent->len = plen;
+            ent->ids = d;
+            ent->logits0 = lg_k;
+            ent->last_use = ++pool.prompt_cache_clock;
+            ent->k.reserve(n_kv_layers);
+            ent->v.reserve(n_kv_layers);
             for (int i = 0; i < n_kv_layers; ++i) {
-              ent.k.push_back(mx::slice(pool.sk[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM}));
-              ent.v.push_back(mx::slice(pool.sv[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM}));
+              ent->k.push_back(mx::slice(pool.sk[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM}));
+              ent->v.push_back(mx::slice(pool.sv[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM}));
             }
-            // Fan out to same-tick duplicate slots immediately!
+            // Convert owner slot s AND all same-tick duplicate slots to ZERO-COPY shared_pref!
+            pool.shared_pref[s] = ent;
+            pool.wptr[s] = 0;
+            pool.rope[s] = plen;
             for (int ds : dup_slots[k]) {
-              for (int i = 0; i < n_kv_layers; ++i) {
-                pool.sk[ds][i] = mx::slice_update(pool.sk[ds][i], ent.k[i], {0, 0, 0, 0},
-                                                  {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
-                pool.sv[ds][i] = mx::slice_update(pool.sv[ds][i], ent.v[i], {0, 0, 0, 0},
-                                                  {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
-              }
-              pool.wptr[ds] = plen;
+              pool.shared_pref[ds] = ent;  // ZERO bytes copied!
+              pool.wptr[ds] = 0;
               pool.rope[ds] = plen;
               all_slots.push_back(ds);
               all_lg_parts.push_back(lg_k);
@@ -1146,7 +1156,7 @@ struct RLWorker {
             if (pool.prompt_kv_cache.size() >= PoolState::MAX_PROMPT_CACHE) {
               size_t evict = 0;
               for (size_t ci = 1; ci < pool.prompt_kv_cache.size(); ++ci) {
-                if (pool.prompt_kv_cache[ci].last_use < pool.prompt_kv_cache[evict].last_use) evict = ci;
+                if (pool.prompt_kv_cache[ci]->last_use < pool.prompt_kv_cache[evict]->last_use) evict = ci;
               }
               pool.prompt_kv_cache[evict] = std::move(ent);
             } else {
@@ -1268,6 +1278,10 @@ struct RLWorker {
           }
           mx::array k_sl = mx::slice(pool.sk[s][lst.kv_slot], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, next_s, mrl::MiniCPM5Engine::HEAD_DIM});
           mx::array v_sl = mx::slice(pool.sv[s][lst.kv_slot], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, next_s, mrl::MiniCPM5Engine::HEAD_DIM});
+          if (pool.shared_pref[s]) {
+            k_sl = mx::concatenate({pool.shared_pref[s]->k[lst.kv_slot], k_sl}, 2);
+            v_sl = mx::concatenate({pool.shared_pref[s]->v[lst.kv_slot], v_sl}, 2);
+          }
           o_parts.push_back(eng.sdpa_compat(qb, k_sl, v_sl, eng.ATTN_SCALE, "", true, std::nullopt));
         }
         mx::array o = (run_B == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);

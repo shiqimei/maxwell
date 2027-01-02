@@ -51,13 +51,19 @@ class TinyFishWebService {
     } else {
       kiwix_url_ = "http://127.0.0.1:8099";
     }
-    if (!arxiv_db_override.empty()) {
+    if (const char* ad = std::getenv("ARXIV_DB_PATH"); !arxiv_db_override.empty()) {
       arxiv_db_path_ = std::move(arxiv_db_override);
-    } else if (const char* ad = std::getenv("ARXIV_DB_PATH"); ad && ad[0]) {
+    } else if (ad && ad[0]) {
       arxiv_db_path_ = ad;
     } else {
       arxiv_db_path_ = "/Volumes/JarvisData/Services/arxiv/arxiv_fts5.db";
     }
+    rfc_dir_ = (std::getenv("RFC_DIR") && std::getenv("RFC_DIR")[0])
+                   ? std::getenv("RFC_DIR")
+                   : "/Volumes/JarvisData/Services/rfc";
+    oeis_dir_ = (std::getenv("OEIS_DIR") && std::getenv("OEIS_DIR")[0])
+                    ? std::getenv("OEIS_DIR")
+                    : "/Volumes/JarvisData/Services/oeis";
     if (!cache_dir_.empty()) {
       std::error_code ec;
       std::filesystem::create_directories(cache_dir_, ec);
@@ -212,6 +218,37 @@ class TinyFishWebService {
     return true;
   }
 
+  // Detect ietf.org/rfc/rfc<N>.txt or datatracker.ietf.org/doc/html/rfc<N>
+  static bool parse_rfc_url(const std::string& url, std::string& out_num) {
+    std::string lo = url;
+    for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lo.find("ietf.org/") == std::string::npos && lo.find("rfc-editor.org/") == std::string::npos) return false;
+    size_t p = lo.rfind("/rfc");
+    if (p == std::string::npos) return false;
+    size_t s = p + 4;
+    std::string num;
+    while (s < lo.size() && std::isdigit(static_cast<unsigned char>(lo[s]))) num.push_back(lo[s++]);
+    if (num.empty()) return false;
+    out_num = num;
+    return true;
+  }
+
+  // Detect oeis.org/A<6-digit>
+  static bool parse_oeis_url(const std::string& url, std::string& out_id) {
+    std::string lo = url;
+    for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    size_t h = lo.find("oeis.org/");
+    if (h == std::string::npos) return false;
+    size_t p = h + 9;
+    if (p >= lo.size() || lo[p] != 'a') return false;
+    std::string num;
+    size_t q = p + 1;
+    while (q < lo.size() && std::isdigit(static_cast<unsigned char>(lo[q]))) num.push_back(lo[q++]);
+    if (num.size() < 4) return false;
+    out_id = "A" + num;
+    return true;
+  }
+
   WebResult fetch(const std::string& url) {
     auto t0 = std::chrono::steady_clock::now();
     WebResult wr;
@@ -277,6 +314,34 @@ class TinyFishWebService {
           wr.exit_code = 0;
           wr.text = std::move(api_fmt);
           wr.source = "arxiv_api";
+          cache_put(ckey, wr.text);
+          wr.wall_ms = elapsed_ms(t0);
+          return wr;
+        }
+      }
+    }
+
+    // L2C Fast-Path: Local Offline IETF RFC (<0.2ms) & OEIS (<5ms) on SSD!
+    {
+      std::string rfc_num;
+      if (parse_rfc_url(url, rfc_num)) {
+        std::string rfmt = fetch_rfc_local(rfc_num, 6000);
+        if (!rfmt.empty()) {
+          wr.exit_code = 0;
+          wr.text = std::move(rfmt);
+          wr.source = "rfc_local";
+          cache_put(ckey, wr.text);
+          wr.wall_ms = elapsed_ms(t0);
+          return wr;
+        }
+      }
+      std::string oeis_id;
+      if (parse_oeis_url(url, oeis_id)) {
+        std::string ofmt = fetch_oeis_local(oeis_id, 6000);
+        if (!ofmt.empty()) {
+          wr.exit_code = 0;
+          wr.text = std::move(ofmt);
+          wr.source = "oeis_local";
           cache_put(ckey, wr.text);
           wr.wall_ms = elapsed_ms(t0);
           return wr;
@@ -719,7 +784,15 @@ class TinyFishWebService {
   }
 
   std::string search_kiwix(const std::string& query, int max_results, size_t max_chars) {
-    std::string url = kiwix_url_ + "/search?pattern=" + url_encode(query) + "&pageLength=" + std::to_string(max_results);
+    // kiwix-serve rejects multi-ZIM fulltext search mixing incompatible language stemmers (e.g. eng + zho);
+    // auto-select zho if query contains UTF-8 CJK bytes, otherwise eng!
+    bool has_cjk = false;
+    for (unsigned char c : query) {
+      if (c >= 0xE4) { has_cjk = true; break; }
+    }
+    std::string lang_f = has_cjk ? "&books.filter.lang=zho" : "&books.filter.lang=eng";
+    std::string url = kiwix_url_ + "/search?pattern=" + url_encode(query) +
+                      "&pageLength=" + std::to_string(max_results) + lang_f;
     std::string body;
     std::vector<std::string> args = {"/usr/bin/curl", "-sS", "-m", "8", url};
     if (run_curl(args, body) != 0 || body.empty()) return "";
@@ -961,9 +1034,51 @@ class TinyFishWebService {
     return out;
   }
 
+  std::string fetch_rfc_local(const std::string& rfc_num, size_t max_chars) const {
+    if (rfc_dir_.empty()) return "";
+    std::string p = rfc_dir_ + "/rfc" + rfc_num + ".txt";
+    std::ifstream ifs(p);
+    if (!ifs) return "";
+    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (body.empty()) return "";
+    std::string out = "# RFC " + rfc_num + "\n\n" + body;
+    if (out.size() > max_chars) {
+      out.resize(max_chars);
+      out += "\n...[truncated]";
+    }
+    return out;
+  }
+
+  std::string fetch_oeis_local(const std::string& oeis_id, size_t max_chars) const {
+    if (oeis_dir_.empty()) return "";
+    std::string names_gz = oeis_dir_ + "/names.gz";
+    std::string strip_gz = oeis_dir_ + "/stripped.gz";
+    if (!std::filesystem::exists(names_gz)) return "";
+    auto grep_gz = [](const std::string& gz, const std::string& id) -> std::string {
+      std::string out;
+      std::vector<std::string> args = {"/usr/bin/zgrep", "-m", "1", "^" + id + " ", gz};
+      if (run_curl(args, out) != 0) return "";
+      while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+      return out;
+    };
+    std::string name_line = grep_gz(names_gz, oeis_id);
+    std::string seq_line = std::filesystem::exists(strip_gz) ? grep_gz(strip_gz, oeis_id) : "";
+    if (name_line.empty() && seq_line.empty()) return "";
+    std::string out = "# OEIS " + oeis_id + "\n\n";
+    if (!name_line.empty()) out += "Name: " + name_line + "\n";
+    if (!seq_line.empty()) out += "Terms: " + seq_line + "\n";
+    if (out.size() > max_chars) {
+      out.resize(max_chars);
+      out += "\n...[truncated]";
+    }
+    return out;
+  }
+
   std::string api_key_;
   std::string kiwix_url_;
   std::string arxiv_db_path_;
+  std::string rfc_dir_;
+  std::string oeis_dir_;
   std::string cache_dir_;
   std::mutex mu_;
   std::unordered_map<std::string, std::string> mem_cache_;
@@ -1177,6 +1292,13 @@ inline bool run_web_self_test(std::ostream& os) {
                  "ms, " + std::to_string(af.text.size()) + "B, url=" + aurl;
   }
   all_ok &= check("L2B Local arXiv SQLite Fetch", l2b_ok, l2b_detail);
+
+  // 4b. L2C Local Offline OEIS Fetch (Fibonacci A000045)
+  auto oe = web.fetch("https://oeis.org/A000045");
+  bool l2c_ok = (oe.exit_code == 0 && oe.source == "oeis_local" && oe.text.find("Fibonacci") != std::string::npos);
+  all_ok &= check("L2C Local OEIS Fetch (A000045)", l2c_ok,
+                  "source=" + oe.source + ", " + std::to_string(static_cast<int>(oe.wall_ms)) +
+                  "ms, " + std::to_string(oe.text.size()) + "B");
 
   // 5. L3A Free Wikipedia MediaWiki API (or local Kiwix once enwiki ZIM finishes)
   auto w1 = web.fetch("https://en.wikipedia.org/wiki/Electron_mass");

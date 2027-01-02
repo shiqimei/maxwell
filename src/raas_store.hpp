@@ -459,6 +459,28 @@ class FlightRecorder {
         << "}\n";
   }
 
+  // GET /api/train/history -> JSON array of recent train & audit events for live Web UI curves!
+  std::string train_history_json(size_t max_rows = 200) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::string> lines;
+    if (!train_path_.empty()) {
+      std::ifstream ifs(train_path_);
+      std::string line;
+      while (std::getline(ifs, line)) {
+        if (!line.empty() && line.front() == '{') lines.push_back(std::move(line));
+      }
+    }
+    size_t start = (lines.size() > max_rows) ? (lines.size() - max_rows) : 0;
+    std::ostringstream oss;
+    oss << "{\"steps\":[";
+    for (size_t i = start; i < lines.size(); ++i) {
+      if (i > start) oss << ",";
+      oss << lines[i];
+    }
+    oss << "]}";
+    return oss.str();
+  }
+
   // Zero-Leakage GET /api/evals (Per-dataset pass rate + overall summary + eval trials!)
   std::string evals_json(int audit_passed = 5, int audit_total = 12, bool include_trials = true) const {
     std::lock_guard<std::mutex> lk(mu_);

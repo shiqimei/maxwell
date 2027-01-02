@@ -206,7 +206,7 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
   }
   listen(srv, 64);
   std::cout << "[RaaS-C++20] Concurrent TCP TaskQueue Server listening on :" << port
-            << " (commands: PUSH | PUSH_TEXT | ADD_WORKER | STATS | CLOSE)\n" << std::flush;
+            << " (commands: PUSH | PUSH_TEXT | ADD_WORKER | DRAIN_WORKER | STATS | CLOSE)\n" << std::flush;
 
   while (!tq.is_closed()) {
     int cfd = accept(srv, nullptr, nullptr);
@@ -259,6 +259,22 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
           } catch (const std::exception& e) {
             std::fprintf(fp, "ERR %s\n", e.what());
           }
+          std::fflush(fp);
+        } else if (cmd == "DRAIN_WORKER") {
+          // Elastic graceful drain: stops refilling slots on named worker while in-flight rollouts complete!
+          std::string wname;
+          iss >> wname;
+          bool found = false;
+          {
+            std::lock_guard<std::mutex> lk(nodes_mu);
+            for (auto* n : nodes) {
+              if (n->rpc.name == wname) {
+                n->draining.store(true);
+                found = true;
+              }
+            }
+          }
+          std::fputs(found ? "OK DRAINING\n" : "ERR worker not found\n", fp);
           std::fflush(fp);
         } else if (cmd == "RUN_EVAL_FILE") {
           // Format per line (TSV): dataset \t task_id \t is_solvable(1/0) \t prompt_b64 \t setup_b64 \t grade_b64
@@ -604,6 +620,9 @@ int main(int argc, char** argv) {
         int64_t since = 0;
         try { since = std::stoll(qget("since", "0")); } catch (...) {}
         return {"application/json", history.json(since)};
+      }
+      if (path == "/api/train/history") {
+        return {"application/json", recorder.train_history_json()};
       }
       if (path == "/api/pipeline") {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
