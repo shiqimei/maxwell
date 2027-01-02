@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <style>.t{fill:#0a0a0a}.g{stroke:#fafafa}@media (prefers-color-scheme:dark){.t{fill:#fafafa}.g{stroke:#0a0a0a}}</style>
+  <rect class="t" width="512" height="512" rx="112"/>
+  <g class="g"><path d="M140 170 H372 L256 372 Z" fill="none" stroke-width="46" stroke-linejoin="round"/></g>
+</svg>

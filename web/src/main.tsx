@@ -62,3 +62,13 @@ createRoot(document.getElementById("root")!).render(
     </I18nProvider>
   </StrictMode>,
 );
+
+// PWA: the service worker caches the app shell for production builds only. Under the Vite dev server
+// it would serve stale modules and break HMR, so any leftover registration is removed there.
+if ("serviceWorker" in navigator) {
+  if (import.meta.env.PROD) {
+    window.addEventListener("load", () => void navigator.serviceWorker.register("/sw.js"));
+  } else {
+    void navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => void r.unregister()));
+  }
+}
