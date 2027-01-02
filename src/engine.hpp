@@ -288,7 +288,10 @@ struct MiniCPM5Engine {
       const mx::array& q, const mx::array& k, const mx::array& v, float scale, const Str& mask_mode,
       bool force_fused = true, const std::optional<mx::array>& mask = std::nullopt) {
     if constexpr (requires { mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, mask, std::nullopt, true); }) {
-      return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, mask, std::nullopt, force_fused);
+      int q_len = q.shape(2);
+      int gqa = std::max(1, q.shape(1) / std::max(1, k.shape(1)));
+      bool safe_fused = force_fused && !(q_len > 1 && q_len <= 8 && q_len * gqa > 32);
+      return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask_mode, mask, std::nullopt, safe_fused);
     } else {
       return mx::fast::scaled_dot_product_attention(q, k, v, scale, mask_mode, mask);
     }
