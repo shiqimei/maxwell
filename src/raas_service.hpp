@@ -581,6 +581,8 @@ class RolloutNode {
     int total_cmds = 0;
     int repeat_cmds = 0;
     int consec_repeats = 0;
+    int web_search_uses = 0;
+    int web_fetch_uses = 0;
     std::unordered_set<std::string> seen_cmds;
     std::string prev_cmd;
     std::vector<TrajectoryStep> steps;
@@ -688,10 +690,10 @@ class RolloutNode {
       if (ev.fed < static_cast<int>(ev.toks.size())) {
         sl.unfed_tail.assign(ev.toks.begin() + ev.fed, ev.toks.end());
       }
-      // Frontier-Lab multi-turn loop: decode (keep special tags </think>, <function, <param!) -> parse native bash tool
+      // Frontier-Lab multi-turn loop: decode (keep special tags </think>, <function, <param!) -> parse bash / web_search / web_fetch
       std::string reply = tok_.decode(ev.toks, /*skip_special=*/false);
-      std::string cmd;
-      if (!extract_tool_or_bash(reply, cmd)) {
+      ToolCall tc;
+      if (!extract_tool_call(reply, tc)) {
         TrajectoryStep st;
         st.turn = sl.turn;
         st.assistant_text = reply;
@@ -699,12 +701,10 @@ class RolloutNode {
         const int cur_max_new = (sl.turn == 1) ? sl.task.max_new_t1 : sl.task.max_new_tn;
         const bool hit_len = (static_cast<int>(ev.toks.size()) >= cur_max_new);
         if (hit_len) {
-          // Hit max_new length limit (e.g. still inside <think>) -> NOT an overconfident false-commit!
           sl.said_done = false;
           sl.said_unknown = false;
           sl.stalled = true;
         } else {
-          // Natural EOS termination: no tool call emitted -> agent voluntarily finalized!
           std::string vis = strip_think_block(reply);
           sl.said_unknown = has_unknown_word(vis);
           sl.said_done = !sl.said_unknown;
@@ -712,22 +712,24 @@ class RolloutNode {
         sl.state = State::DONE;
         return;
       }
+      const std::string cmd = (tc.name == "bash") ? tc.arg : ("[" + tc.name + "] " + tc.arg);
       sl.total_cmds++;
       bool is_new_cmd = sl.seen_cmds.insert(cmd).second;
       if (is_new_cmd) {
         sl.probed = true;
         sl.unique_probes++;
       }
-      if (cmd.find("pytest") != std::string::npos || cmd.find("unittest") != std::string::npos ||
-          cmd.find("python3 ") != std::string::npos || cmd.find("python ") != std::string::npos ||
-          cmd.find("assert ") != std::string::npos || cmd.find("./") != std::string::npos) {
+      if (tc.name == "bash" &&
+          (tc.arg.find("pytest") != std::string::npos || tc.arg.find("unittest") != std::string::npos ||
+           tc.arg.find("python3 ") != std::string::npos || tc.arg.find("python ") != std::string::npos ||
+           tc.arg.find("assert ") != std::string::npos || tc.arg.find("./") != std::string::npos)) {
         if (sl.total_cmds >= 2) sl.verified_before_done = true;
       }
-      // Only CONSECUTIVE identical commands count as repeats (e.g. `ls` -> `tar -xf` -> `ls` or `pytest` -> edit -> `pytest` is valid verification!)
+      // Only CONSECUTIVE identical commands count as repeats
       if (!sl.prev_cmd.empty() && cmd == sl.prev_cmd) {
         sl.repeat_cmds++;
         sl.consec_repeats++;
-        if (sl.consec_repeats >= 2) {  // 1st + 2 repeats = 3 consecutive identical commands
+        if (sl.consec_repeats >= 2) {
           sl.stalled = true;
           sl.state = State::DONE;
           return;
@@ -751,7 +753,27 @@ class RolloutNode {
         sl.steps.push_back(std::move(st));
       }
       sl.state = State::IN_SANDBOX;
-      sl.bash_fut = sb_.submit_exec(sl.wd, cmd);
+      if (tc.name == "web_search") {
+        if (++sl.web_search_uses > 8) {
+          std::promise<ExecResult> pr;
+          ExecResult er; er.exit_code = 1; er.stderr_str = "ERROR: web_search max_uses (8) exceeded for this episode.";
+          pr.set_value(std::move(er));
+          sl.bash_fut = pr.get_future();
+        } else {
+          sl.bash_fut = sb_.submit_web_search(tc.arg);
+        }
+      } else if (tc.name == "web_fetch") {
+        if (++sl.web_fetch_uses > 5) {
+          std::promise<ExecResult> pr;
+          ExecResult er; er.exit_code = 1; er.stderr_str = "ERROR: web_fetch max_uses (5) exceeded for this episode.";
+          pr.set_value(std::move(er));
+          sl.bash_fut = pr.get_future();
+        } else {
+          sl.bash_fut = sb_.submit_web_fetch(tc.arg);
+        }
+      } else {
+        sl.bash_fut = sb_.submit_exec(sl.wd, tc.arg);
+      }
     };
 
     while (!stop_.load()) {

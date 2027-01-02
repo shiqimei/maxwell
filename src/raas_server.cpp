@@ -294,7 +294,10 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
               t.max_new_tn = 4096;
               t.prompt_text = b64_decode(cols[3]);
               t.system_prompt = sys_prompt;
-              t.tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a bash command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]";
+              t.tools_json =
+                  "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a bash command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}},"
+                  "{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"description\":\"Search the web for facts, formulas, documentation, or references\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}},"
+                  "{\"type\":\"function\",\"function\":{\"name\":\"web_fetch\",\"description\":\"Fetch and read the clean text content of a web page URL\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}}}]";
               t.prompt_ids = tok.apply_chat_template(sys_prompt, t.prompt_text, /*enable_thinking=*/true);
               t.setup_cmd = b64_decode(cols[4]);
               t.grade_cmd = b64_decode(cols[5]);
@@ -410,16 +413,24 @@ int main(int argc, char** argv) {
   if (!bench_144 && !bench_pipeline && port == 0 && http_port == 0) bench_pipeline = true;
 
   // Frontier-Lab Agentic RL: Official MiniCPM5-2B <tools> header ONLY (verbatim from chat_template.jinja).
-  // ZERO persona/strategy coaching! Behavior is shaped purely by verifiable MCS RL reward + <think> reasoning.
+  // 3 orthogonal atomic tools: bash + web_search + web_fetch (ZERO persona/strategy coaching!).
   const std::string TOOLS_JSON =
       "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a bash command\","
-      "\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]";
+      "\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}},"
+      "{\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"description\":\"Search the web for facts, formulas, documentation, or references\","
+      "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}},"
+      "{\"type\":\"function\",\"function\":{\"name\":\"web_fetch\",\"description\":\"Fetch and read the clean text content of a web page URL\","
+      "\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}}}]";
   const std::string SYS_PROMPT =
       "# Tools\n\n"
       "You are provided with function signatures within <tools></tools> XML tags:\n"
       "<tools>\n"
       "{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Execute a bash command\", "
       "\"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}}, \"required\": [\"command\"]}}}\n"
+      "{\"type\": \"function\", \"function\": {\"name\": \"web_search\", \"description\": \"Search the web for facts, formulas, documentation, or references\", "
+      "\"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}}\n"
+      "{\"type\": \"function\", \"function\": {\"name\": \"web_fetch\", \"description\": \"Fetch and read the clean text content of a web page URL\", "
+      "\"parameters\": {\"type\": \"object\", \"properties\": {\"url\": {\"type\": \"string\"}}, \"required\": [\"url\"]}}}\n"
       "</tools>\n\n"
       "Tool usage guidelines:\n"
       "- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n"
@@ -462,6 +473,7 @@ int main(int argc, char** argv) {
   const int group_k = (bench_pipeline || bench_144) ? 4 : 8;
   ReplayQueue rq(/*group_size=*/group_k);
   SandboxService sb(/*num_workers=*/24, /*timeout_ms=*/1000);
+  std::cout << "  [TinyFish-Web] " << (sb.web_enabled() ? "ENABLED (api.search.tinyfish.ai + api.fetch.tinyfish.ai, blocked_domains + disk cache)" : "DISABLED (no TINYFISH_API_KEY in env/.env)") << "\n" << std::flush;
   FrontierTelemetry telemetry;
   FlightRecorder recorder(ckpt_dir);
   CheckpointManager ckpt(ckpt_dir);

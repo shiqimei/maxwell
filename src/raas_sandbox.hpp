@@ -22,6 +22,8 @@
 #include <thread>
 #include <vector>
 
+#include "raas_web.hpp"
+
 namespace mrl::raas {
 
 struct ExecResult {
@@ -66,13 +68,30 @@ inline std::string strip_think_block(const std::string& text) {
   return text;
 }
 
-// Extract native MiniCPM5 <function name="bash"><param name="command">...</param></function> (incl. CDATA)
+struct ToolCall {
+  std::string name;  // "bash", "web_search", or "web_fetch"
+  std::string arg;   // command, query, or url
+};
+
+// Extract native MiniCPM5 <function name="bash|web_search|web_fetch"><param ...>...</param></function> (incl. CDATA)
 // with fallback to ```bash ... ``` outside <think>...</think>!
-inline bool extract_tool_or_bash(const std::string& text, std::string& out_cmd) {
+inline bool extract_tool_call(const std::string& text, ToolCall& out) {
   std::string vis = strip_think_block(text);
   size_t fn = vis.find("<function");
   if (fn != std::string::npos) {
+    size_t fn_gt = vis.find('>', fn);
     size_t fn_end = vis.find("</function>", fn);
+    std::string header = (fn_gt != std::string::npos) ? vis.substr(fn, fn_gt - fn) : "";
+    std::string fname = "bash";
+    size_t np = header.find("name=");
+    if (np != std::string::npos) {
+      size_t q1 = header.find_first_of("\"'", np + 5);
+      if (q1 != std::string::npos) {
+        size_t q2 = header.find(header[q1], q1 + 1);
+        if (q2 != std::string::npos) fname = header.substr(q1 + 1, q2 - q1 - 1);
+      }
+    }
+    if (fname != "bash" && fname != "web_search" && fname != "web_fetch") fname = "bash";
     std::string block = (fn_end != std::string::npos) ? vis.substr(fn, fn_end - fn) : vis.substr(fn);
     size_t p_open = block.find("<param");
     if (p_open != std::string::npos) {
@@ -88,13 +107,27 @@ inline bool extract_tool_or_bash(const std::string& text, std::string& out_cmd) 
         size_t a = val.find_first_not_of(" \t\r\n");
         if (a != std::string::npos) {
           size_t b = val.find_last_not_of(" \t\r\n");
-          out_cmd = val.substr(a, b - a + 1);
-          return !out_cmd.empty();
+          out.name = fname;
+          out.arg = val.substr(a, b - a + 1);
+          return !out.arg.empty();
         }
       }
     }
   }
-  return extract_bash_block(vis, out_cmd);
+  std::string cmd;
+  if (extract_bash_block(vis, cmd)) {
+    out.name = "bash";
+    out.arg = std::move(cmd);
+    return true;
+  }
+  return false;
+}
+
+inline bool extract_tool_or_bash(const std::string& text, std::string& out_cmd) {
+  ToolCall tc;
+  if (!extract_tool_call(text, tc)) return false;
+  out_cmd = std::move(tc.arg);
+  return true;
 }
 
 // Fast pure C++20 command safety & anti-cheat guard (zero regex).
@@ -262,6 +295,48 @@ class SandboxService {
     return fut;
   }
 
+  std::future<ExecResult> submit_web_search(std::string query) {
+    auto p = std::make_shared<std::promise<ExecResult>>();
+    auto fut = p->get_future();
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      jobs_.push([this, q = std::move(query), p]() mutable {
+        auto wr = web_.search(q);
+        ExecResult er;
+        er.exit_code = wr.exit_code;
+        er.stdout_str = (wr.exit_code == 0) ? std::move(wr.text) : "";
+        er.stderr_str = (wr.exit_code != 0) ? std::move(wr.text) : "";
+        er.wall_ms = wr.wall_ms;
+        total_execs_.fetch_add(1, std::memory_order_relaxed);
+        p->set_value(std::move(er));
+      });
+    }
+    cv_.notify_one();
+    return fut;
+  }
+
+  std::future<ExecResult> submit_web_fetch(std::string url) {
+    auto p = std::make_shared<std::promise<ExecResult>>();
+    auto fut = p->get_future();
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      jobs_.push([this, u = std::move(url), p]() mutable {
+        auto wr = web_.fetch(u);
+        ExecResult er;
+        er.exit_code = wr.exit_code;
+        er.stdout_str = (wr.exit_code == 0) ? std::move(wr.text) : "";
+        er.stderr_str = (wr.exit_code != 0) ? std::move(wr.text) : "";
+        er.wall_ms = wr.wall_ms;
+        total_execs_.fetch_add(1, std::memory_order_relaxed);
+        p->set_value(std::move(er));
+      });
+    }
+    cv_.notify_one();
+    return fut;
+  }
+
+  bool web_enabled() const { return web_.enabled(); }
+
   void shutdown() {
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -293,6 +368,7 @@ class SandboxService {
   }
 
   int timeout_ms_;
+  TinyFishWebService web_;
   std::mutex mu_;
   std::condition_variable cv_;
   std::queue<std::function<void()>> jobs_;
