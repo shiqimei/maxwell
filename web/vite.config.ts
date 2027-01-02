@@ -18,8 +18,9 @@ const proxy = {
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: { alias: { "@": path.resolve(__dirname, "./src") } },
-  server: { host: true, port, strictPort: true, proxy },
-  preview: { host: true, port, strictPort: true, proxy },
+  // *.ts.net: HTTPS via `tailscale serve` (see README); Vite rejects unknown Host headers otherwise.
+  server: { host: true, port, strictPort: true, proxy, allowedHosts: [".ts.net"] },
+  preview: { host: true, port, strictPort: true, proxy, allowedHosts: [".ts.net"] },
   build: {
     outDir: "dist",
     sourcemap: false,
