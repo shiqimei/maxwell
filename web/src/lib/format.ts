@@ -29,3 +29,12 @@ export function relativeTime(ms: number | undefined, lang: "en" | "zh", now = Da
 }
 
 export const absoluteTime = (ms: number | undefined) => (ms ? new Date(ms).toLocaleString() : "");
+
+/** 842 → "842", 1195 → "1.2k", 12000 → "12k", 2_450_000 → "2.5M". */
+export function compact(v: number | undefined) {
+  const n = Math.max(0, v ?? 0);
+  const short = (x: number, unit: string) => `${Number(x.toFixed(1))}${unit}`;
+  if (n < 1000) return String(Math.round(n));
+  if (n < 999_950) return short(n / 1000, "k");
+  return short(n / 1_000_000, "M");
+}

@@ -22,7 +22,7 @@ import {
   type SessionTool,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { duration, num } from "@/lib/format";
+import { compact, duration } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useMainSidebar } from "@/lib/sidebar";
 
@@ -187,7 +187,7 @@ function AssistantTurn({ m, last }: { m: SessionMessage; last: boolean }) {
         <CopyAction text={m.content} />
         {m.tokens || m.checkpoint_id ? (
           <Hint hint={m.checkpoint_id ? t("ss.modelHint", { ckpt: m.checkpoint_id }) : undefined} className="ml-1">
-            {[m.tokens ? t("ss.tokens", { n: num(m.tokens) }) : "", m.checkpoint_id ?? ""].filter(Boolean).join(" · ")}
+            {[m.tokens ? t("ss.tokens", { n: compact(m.tokens) }) : "", m.checkpoint_id ?? ""].filter(Boolean).join(" · ")}
           </Hint>
         ) : null}
       </div>
