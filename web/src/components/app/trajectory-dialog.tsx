@@ -2,7 +2,7 @@
 // Long trajectories (up to 200 turns) are virtualised so only visible steps are rendered.
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Check, ChevronLeft, ChevronRight, Copy, CornerDownRight, Compass, ExternalLink, Globe, TerminalSquare } from "lucide-react";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ErrorState, Hint, LoadingState, tone } from "@/components/app/common";
 import { OutcomeBadge, outcomeOf, Reward } from "@/components/app/trials-table";
@@ -18,6 +18,33 @@ import { absoluteTime, duration, num, pct } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 
 const VIRTUALIZE_OVER = 30;
+
+const Markdown = lazy(() => import("@/components/app/markdown"));
+
+/** Markdown with fenced blocks in the collapsible code style; plain text until the renderer chunk loads. */
+function MD({ text, className }: { text: string; className?: string }) {
+  return (
+    <Suspense fallback={<p className={cn("whitespace-pre-wrap break-words", className)}>{text}</p>}>
+      <Markdown text={text} className={className} block={(code) => <Code>{code}</Code>} />
+    </Suspense>
+  );
+}
+
+/** Folds long content behind "Show more" (height cap + fade), keyed off the text size. */
+function Fold({ long, children, maxH = "max-h-[144px]" }: { long: boolean; children: ReactNode; maxH?: string }) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div>
+      <div className={cn(long && !expanded && cn(maxH, "overflow-hidden [mask-image:linear-gradient(to_bottom,black_70%,transparent)]"))}>{children}</div>
+      {long ? (
+        <button type="button" className="mt-1 text-[11px] text-muted-foreground hover:text-foreground" onClick={() => setExpanded((e) => !e)}>
+          {expanded ? t("traj.showLess") : t("traj.showMore")}
+        </button>
+      ) : null}
+    </div>
+  );
+}
 
 export function TrajectoryDialog() {
   const { t } = useI18n();
@@ -463,7 +490,7 @@ function WebFetchCall({ url, step: s }: { url: string; step: Step }) {
   const m = /^# (.*)\n+/.exec(s.stdout);
   const title = m?.[1].trim() ?? "";
   // Extracted page text separates every line with blank lines; keep one line per paragraph.
-  const body = (m ? s.stdout.slice(m[0].length) : s.stdout).replace(/\n[ \t]*(\n[ \t]*)+/g, "\n").trim();
+  const body = (m ? s.stdout.slice(m[0].length) : s.stdout).replace(/\n[ \t]*(\n[ \t]*)+/g, "\n\n").trim();
   return (
     <div className="space-y-1.5">
       <Label icon={<Globe className="size-3.5" />} copy={url}>{t("traj.webFetch")}</Label>
@@ -485,7 +512,9 @@ function WebFetchCall({ url, step: s }: { url: string; step: Step }) {
           <Label icon={<CornerDownRight className="size-3.5" />} copy={s.stdout}>{t("traj.page")}</Label>
           <div className="rounded-md bg-muted/70 px-3 py-2.5">
             {title ? <div className="mb-1 text-[13px] font-medium">{title}</div> : null}
-            <Code plain>{body}</Code>
+            <Fold long={body.length > 1200} maxH="max-h-[180px]">
+              <MD text={body} className="text-[12.5px] leading-6 text-foreground/85 [&_p]:my-1" />
+            </Fold>
           </div>
         </>
       ) : (
@@ -522,30 +551,10 @@ function splitAssistant(text: string, cmd?: string): { reasoning: string; reply:
 
 /** The model's thinking: plain grey text, so it reads apart from replies, commands and output. */
 function Reasoning({ text }: { text: string }) {
-  const { t } = useI18n();
-  const [expanded, setExpanded] = useState(false);
-  const long = text.length > 600 || text.split("\n").length > 8;
   return (
-    <div>
-      <p className={cn("whitespace-pre-wrap break-words text-[13px] leading-6 text-muted-foreground", long && !expanded && "line-clamp-6")}>
-        {inlineCode(text)}
-      </p>
-      {long ? (
-        <button type="button" className="mt-1 text-[11px] text-muted-foreground hover:text-foreground" onClick={() => setExpanded((e) => !e)}>
-          {expanded ? t("traj.showLess") : t("traj.showMore")}
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
-function inlineCode(text: string) {
-  return text.split(/(`[^`\n]+`)/g).map((seg, j) =>
-    seg.startsWith("`") && seg.endsWith("`") && seg.length > 1 ? (
-      <code key={j} className="rounded bg-muted px-1 py-0.5 font-mono text-[0.95em]">{seg.slice(1, -1)}</code>
-    ) : (
-      seg
-    ),
+    <Fold long={text.length > 600 || text.split("\n").length > 8}>
+      <MD text={text} className="text-[13px] leading-6 text-muted-foreground" />
+    </Fold>
   );
 }
 
@@ -642,30 +651,13 @@ function Code({ children, muted, error, plain }: { children: string; muted?: boo
  * `omitCode` drops the fenced block that was executed, since it is shown again under "Command".
  */
 function Prose({ text, omitCode }: { text: string; omitCode?: string }) {
-  const parts: { code: boolean; body: string }[] = [];
-  const re = /```[\w+-]*[^\n]*\n?([\s\S]*?)(?:```|$)/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    if (m.index > last) parts.push({ code: false, body: text.slice(last, m.index) });
-    const body = m[1].replace(/\n$/, "");
-    if (!(omitCode && body.trim() === omitCode.trim())) parts.push({ code: true, body });
-    last = re.lastIndex;
-  }
-  if (last < text.length) parts.push({ code: false, body: text.slice(last) });
-
-  return (
-    <div className="space-y-2">
-      {parts.map((p, i) => {
-        if (p.code) return <Code key={i}>{p.body}</Code>;
-        const body = p.body.replace(/^\n+|\s+$/g, "").replace(/\n{3,}/g, "\n\n");
-        if (!body) return null;
-        return (
-          <p key={i} className="whitespace-pre-wrap break-words text-[13px] leading-6 text-foreground">
-            {inlineCode(body)}
-          </p>
-        );
-      })}
-    </div>
-  );
+  const body = useMemo(() => {
+    let out = text;
+    if (omitCode?.trim()) {
+      out = out.replace(/```[\w+-]*[^\n]*\n?([\s\S]*?)(?:```|$)/g, (block, inner: string) => (inner.trim() === omitCode.trim() ? "" : block));
+    }
+    return out.replace(/\n{3,}/g, "\n\n").trim();
+  }, [text, omitCode]);
+  if (!body) return null;
+  return <MD text={body} className="text-[13px] leading-6 text-foreground" />;
 }

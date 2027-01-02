@@ -29,6 +29,7 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes("node_modules")) return;
           if (/recharts|d3-|victory/.test(id)) return "charts";
+          if (/katex|react-markdown|remark-|rehype-|micromark|mdast-|hast-|unified|unist-|vfile/.test(id)) return "markdown";
           if (/@radix-ui|lucide-react|sonner/.test(id)) return "ui";
           if (/react-dom|react-router|scheduler|@tanstack/.test(id)) return "react";
         },
