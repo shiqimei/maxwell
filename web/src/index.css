@@ -97,6 +97,12 @@
 }
 
 @layer base {
+  /* Emphasis at semibold, not full bold — same as Fennec's Markdown (THI-187). */
+  b,
+  strong {
+    font-weight: 600;
+  }
+
   * {
     scrollbar-width: thin;
     scrollbar-color: var(--border) transparent;

@@ -144,7 +144,7 @@ function Shell() {
           </DialogContent>
         </Dialog>
 
-        <main className={cn("mx-auto w-full max-w-[1280px] flex-1 px-5 sm:px-8", fullHeight ? "max-w-none py-0 md:pl-0" : "py-8 lg:py-20")}>
+        <main className={cn("mx-auto w-full max-w-[1280px] flex-1 px-5 sm:px-8", fullHeight ? "max-w-none px-0 py-0 sm:px-0" : "py-8 lg:py-20")}>
           <Suspense fallback={<LoadingState />}>
             <Outlet />
           </Suspense>

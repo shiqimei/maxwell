@@ -445,7 +445,7 @@ export function SessionsPage() {
       {/* Conversation */}
       <section className="flex min-w-0 flex-1 flex-col">
         {/* Narrow screens have no chat list, so a picker stands in for it (and names the chat). */}
-        <header className="flex shrink-0 items-center gap-2 pt-4 md:hidden">
+        <header className="flex shrink-0 items-center gap-2 px-5 pt-4 sm:px-8 md:hidden">
           {sessions.length > 0 ? (
             <Select value={id ?? ""} onValueChange={(v) => open(v)}>
               <SelectTrigger className="h-8 min-w-0 flex-1 text-[13px]" aria-label={t("nav.sessions")}>
@@ -488,7 +488,7 @@ export function SessionsPage() {
               const el = e.currentTarget;
               setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 80);
             }}
-            className="h-full overflow-y-auto"
+            className="h-full overflow-y-auto px-5 [scrollbar-gutter:stable_both-edges] sm:px-8"
           >
             {body}
           </div>
@@ -505,7 +505,7 @@ export function SessionsPage() {
           ) : null}
         </div>
 
-        <div className="shrink-0 pb-6 pt-2">
+        <div className="shrink-0 px-5 pb-6 pt-2 sm:px-8">
           {/* Codex-style composer: text on top, the model picker and send button bottom-right. */}
           <form
             className="mx-auto max-w-3xl rounded-[22px] border border-foreground/10 bg-popover px-5 pb-3 pt-4 shadow-[0_4px_16px_-8px_rgb(0_0_0/0.12)]"
