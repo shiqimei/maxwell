@@ -371,11 +371,17 @@ export async function cancelSessionRun(id: string, runId: string): Promise<void>
 }
 
 /** Cloud Agents API v1: POST /api/sessions/{id}/runs -> GET /api/sessions/{id}/runs/{runId}/stream (EventSource + Last-Event-ID). */
-export async function streamSessionMessage(id: string, content: string, h: SessionStreamHandlers, signal?: AbortSignal): Promise<Session> {
+export async function streamSessionMessage(
+  id: string,
+  content: string,
+  h: SessionStreamHandlers,
+  signal?: AbortSignal,
+  checkpoint?: string,
+): Promise<Session> {
   const runRes = await fetch(`/api/sessions/${encodeURIComponent(id)}/runs`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ prompt: { text: content } }),
+    body: JSON.stringify({ prompt: { text: content }, ...(checkpoint ? { checkpoint } : {}) }),
     signal,
   });
   if (!runRes.ok) throw new Error(`HTTP ${runRes.status}`);

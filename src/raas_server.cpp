@@ -793,10 +793,31 @@ int main(int argc, char** argv) {
           return ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"session not found\"}";
         }
         if (act == "runs" || act == "messages") {
-          // Support both Cloud Agents v1 `{"prompt":{"text":"..."}}` and `{"content":"..."}`!
+          // Support both Cloud Agents v1 `{"prompt":{"text":"..."}}` and `{"content":"..."}`, plus optional `checkpoint`!
           std::string text = http_json::extract_str_field(body, "text");
           if (text.empty()) text = http_json::extract_str_field(body, "content");
           if (text.empty()) return "{\"error\":\"prompt.text is required\"}";
+          std::string req_ckpt = http_json::extract_str_field(body, "checkpoint");
+          if (!req_ckpt.empty() && req_ckpt != recorder.current_head()) {
+            std::string lbytes, orig_br;
+            if (!recorder.load_checkpoint_bytes(req_ckpt, lbytes, orig_br)) {
+              return "{\"error\":\"requested checkpoint not found\"}";
+            }
+            if (!lbytes.empty()) {
+              trainer.jarvis.put_lora_bin(lbytes);
+              trainer.jarvis.merge();
+            }
+            std::string live_bytes = trainer.jarvis.get_lora_bin();
+            {
+              std::lock_guard<std::mutex> lk(nodes_mu);
+              for (auto* n : nodes) {
+                if (n->healthy.load()) {
+                  n->notify_new_lora_bytes(trainer.policy_ver, n->rpc.ssh_host.empty() ? std::string() : live_bytes);
+                }
+              }
+            }
+            recorder.set_head(req_ckpt, orig_br);
+          }
           return session_mgr.start_run(
               sid, text, SYS_PROMPT, tok, trainer.jarvis, sb,
               recorder.current_head(), recorder.current_branch(), /*max_steps=*/6, /*temp=*/0.6f);
