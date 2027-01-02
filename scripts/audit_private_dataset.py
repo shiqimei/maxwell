@@ -72,6 +72,7 @@ def load_public_prompts(eval_dir: Path):
 def main():
     in_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/maxwell/private_v1")
     eval_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/tmp/maxwell/evals")
+    version = sys.argv[3] if len(sys.argv) > 3 else "private_v2"
     pub_prompts = load_public_prompts(eval_dir)
 
     all_tasks = []
@@ -80,11 +81,12 @@ def main():
     verified_train = []
     verified_test = []
 
-    for fname in RAW_FILES:
+    raw_files = sorted(p.name for p in in_dir.glob("raw_*.jsonl"))
+    if not raw_files:
+        print(f"[FAIL] No raw_*.jsonl files found in {in_dir}")
+        sys.exit(1)
+    for fname in raw_files:
         fpath = in_dir / fname
-        if not fpath.is_file():
-            print(f"[FAIL] Missing raw file: {fpath}")
-            sys.exit(1)
         for idx, line in enumerate(fpath.read_text(encoding="utf-8").splitlines(), 1):
             if not line.strip():
                 continue
@@ -188,14 +190,15 @@ def main():
         path.write_text("".join(lines), encoding="utf-8")
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    train_tsv = in_dir / "private_train_v1.tsv"
-    test_tsv = in_dir / "private_test_v1.tsv"
+    train_tsv = in_dir / f"private_train_{version}.tsv"
+    test_tsv = in_dir / f"private_test_{version}.tsv"
     train_sha = write_tsv(train_tsv, verified_train)
     test_sha = write_tsv(test_tsv, verified_test)
 
     manifest = {
-        "version": "private_v1",
+        "version": version,
         "audited_host": os.uname().sysname + " " + os.uname().machine,
+        "raw_files": raw_files,
         "total_candidates": len(all_tasks),
         "rejected": len(failures),
         "train_count": len(verified_train),
@@ -208,7 +211,7 @@ def main():
         "test_task_ids": [t["task_id"] for t in verified_test],
         "train_test_overlap": sorted(set(t["task_id"] for t in verified_train) & set(t["task_id"] for t in verified_test)),
     }
-    (in_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (in_dir / f"manifest_{version}.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print("\n=== AUDIT SUMMARY ===")
     print(json.dumps(manifest, indent=2))
     if failures:
