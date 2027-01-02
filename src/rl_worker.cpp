@@ -629,6 +629,21 @@ struct RLWorker {
     std::vector<bool> decoding;
     std::vector<std::vector<int>> outs;
     std::vector<std::vector<float>> out_logps;
+    struct PromptKVEntry {
+      uint64_t hash = 0;
+      std::vector<int> ids;
+      std::vector<mx::array> k;  // [n_kv_layers] (1, N_KV, L, HEAD_DIM)
+      std::vector<mx::array> v;  // [n_kv_layers] (1, N_KV, L, HEAD_DIM)
+      mx::array logits0{0};      // (1, VOCAB)
+      uint64_t last_use = 0;
+    };
+    static constexpr size_t MAX_PROMPT_CACHE = 16;
+    std::vector<PromptKVEntry> prompt_kv_cache;
+    int prompt_cache_lora_ver = -1;
+    int prompt_cache_kv_layers = -1;
+    uint64_t prompt_cache_clock = 0;
+    long long pf_prefix_hits = 0;
+    long long pf_prefix_saved_toks = 0;
     int pf_calls = 0;
     int pf_cont_groups = 0;
     long long pf_cont_real_toks = 0;
@@ -664,7 +679,9 @@ struct RLWorker {
                 << " new=" << std::fixed << std::setprecision(2) << pool.pf_new_s
                 << "s cont=" << pool.pf_cont_s << "s (grp=" << pool.pf_cont_groups
                 << " real_tok=" << pool.pf_cont_real_toks << " avg_hist=" << avg_h
-                << ") eval=" << pool.pf_eval_s << "s\n" << std::flush;
+                << ") prefix_hits=" << pool.pf_prefix_hits
+                << " saved_tok=" << pool.pf_prefix_saved_toks
+                << " eval=" << pool.pf_eval_s << "s\n" << std::flush;
     }
     pool.active = false;
     pool.sk.clear();
@@ -672,6 +689,7 @@ struct RLWorker {
     pool.cap.clear();
     pool.outs.clear();
     pool.out_logps.clear();
+    pool.prompt_kv_cache.clear();
   }
 
   // On-demand per-slot page growth (multiples of PAGE_SIZE=512, up to 131,072 tokens).
@@ -768,7 +786,107 @@ struct RLWorker {
       }
     };
 
-    auto run_group = [&](const std::vector<int>& gidx, bool is_new) {
+    auto hash_ids = [](const std::vector<int>& ids) -> uint64_t {
+      uint64_t h = 14695981039346656037ULL;
+      for (int id : ids) {
+        uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(id));
+        h ^= x;
+        h *= 1099511628211ULL;
+      }
+      return h;
+    };
+
+    auto sample_and_finish = [&](const std::vector<int>& gslots_in, const mx::array& lg_in) {
+      int m = static_cast<int>(gslots_in.size());
+      if (m == 0) return;
+      std::vector<float> inv_t(m);
+      for (int k = 0; k < m; ++k) inv_t[k] = (pool.temp[gslots_in[k]] <= 1e-5f) ? 0.0f : (1.0f / pool.temp[gslots_in[k]]);
+      bool all_greedy = std::all_of(inv_t.begin(), inv_t.end(), [](float t) { return t == 0.0f; });
+      mx::array inv_arr = mx::array(inv_t.data(), {m}, mx::float32);
+      mx::array greedy = mx::astype(mx::argmax(lg_in, -1), mx::int32);
+      mx::array tok0 = all_greedy
+          ? greedy
+          : mx::where(mx::greater(inv_arr, mx::array(0.0f)),
+                      mx::astype(mx::random::categorical(mx::multiply(mx::astype(lg_in, mx::float32), mx::reshape(inv_arr, {m, 1}))), mx::int32),
+                      greedy);
+      mx::array lp0 = gather_logp_2d(lg_in, tok0, inv_arr);
+      mx::eval({tok0, lp0});
+      const int* ptr = tok0.data<int>();
+      const float* lptr = lp0.data<float>();
+      for (int k = 0; k < m; ++k) finish_first_tok(gslots_in[k], ptr[k], lptr[k]);
+    };
+
+    auto run_group = [&](const std::vector<int>& gidx_orig, bool is_new) {
+      if (gidx_orig.empty()) return;
+
+      // Invalidate cross-tick Prompt-KV cache whenever LoRA weights or loop schedule change!
+      if (is_new && (pool.prompt_cache_lora_ver != lora_ver_counter ||
+                     pool.prompt_cache_kv_layers != n_kv_layers)) {
+        pool.prompt_kv_cache.clear();
+        pool.prompt_cache_lora_ver = lora_ver_counter;
+        pool.prompt_cache_kv_layers = n_kv_layers;
+      }
+
+      // 1. Cross-Tick LRU Prompt-KV Cache Lookup + Same-Tick K=8 Prompt Deduplication!
+      std::vector<int> gidx = gidx_orig;
+      std::vector<std::vector<int>> dup_slots;  // dup_slots[u] = extra slots sharing u's prompt in this tick
+      if (is_new) {
+        std::vector<int> hit_slots;
+        std::vector<mx::array> hit_logits;
+        std::vector<int> miss_unique;
+        for (int j : gidx_orig) {
+          int s = slots[j];
+          const auto& d = deltas[j];
+          if (d.empty()) continue;
+          slot_ensure_cap(s, static_cast<int>(d.size()) + 64);
+          uint64_t h = hash_ids(d);
+          // Check cross-tick LRU Prompt-KV cache first (0.0ms prefill!)
+          int cached_idx = -1;
+          for (size_t ci = 0; ci < pool.prompt_kv_cache.size(); ++ci) {
+            if (pool.prompt_kv_cache[ci].hash == h && pool.prompt_kv_cache[ci].ids == d) {
+              cached_idx = static_cast<int>(ci);
+              break;
+            }
+          }
+          if (cached_idx >= 0) {
+            auto& ent = pool.prompt_kv_cache[cached_idx];
+            ent.last_use = ++pool.prompt_cache_clock;
+            int plen = static_cast<int>(d.size());
+            for (int i = 0; i < n_kv_layers; ++i) {
+              pool.sk[s][i] = mx::slice_update(pool.sk[s][i], ent.k[i], {0, 0, 0, 0},
+                                               {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+              pool.sv[s][i] = mx::slice_update(pool.sv[s][i], ent.v[i], {0, 0, 0, 0},
+                                               {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+            }
+            pool.wptr[s] = plen;
+            pool.rope[s] = plen;
+            hit_slots.push_back(s);
+            hit_logits.push_back(ent.logits0);
+            pool.pf_prefix_hits++;
+            pool.pf_prefix_saved_toks += plen;
+            continue;
+          }
+          // Same-tick K=8 deduplication: only prefill 1 unique copy per distinct prompt!
+          int dup_u = -1;
+          for (size_t u = 0; u < miss_unique.size(); ++u) {
+            if (deltas[miss_unique[u]] == d) { dup_u = static_cast<int>(u); break; }
+          }
+          if (dup_u >= 0) {
+            dup_slots[dup_u].push_back(s);
+            pool.pf_prefix_hits++;
+            pool.pf_prefix_saved_toks += static_cast<int>(d.size());
+          } else {
+            miss_unique.push_back(j);
+            dup_slots.emplace_back();
+          }
+        }
+        if (!hit_slots.empty()) {
+          mx::array hlg = (hit_logits.size() == 1) ? hit_logits[0] : mx::concatenate(hit_logits, 0);
+          sample_and_finish(hit_slots, hlg);
+        }
+        gidx = std::move(miss_unique);
+      }
+
       int ng = static_cast<int>(gidx.size());
       if (ng == 0) return;
       int max_d = 0;
@@ -989,21 +1107,73 @@ struct RLWorker {
         }
       }
 
-      std::vector<float> inv_t(ng);
-      for (int k = 0; k < ng; ++k) inv_t[k] = (pool.temp[gslots[k]] <= 1e-5f) ? 0.0f : (1.0f / pool.temp[gslots[k]]);
-      bool all_greedy = std::all_of(inv_t.begin(), inv_t.end(), [](float t) { return t == 0.0f; });
-      mx::array inv_arr = mx::array(inv_t.data(), {ng}, mx::float32);
-      mx::array greedy = mx::astype(mx::argmax(logits0, -1), mx::int32);
-      mx::array tok0 = all_greedy
-          ? greedy
-          : mx::where(mx::greater(inv_arr, mx::array(0.0f)),
-                      mx::astype(mx::random::categorical(mx::multiply(mx::astype(logits0, mx::float32), mx::reshape(inv_arr, {ng, 1}))), mx::int32),
-                      greedy);
-      mx::array lp0 = gather_logp_2d(logits0, tok0, inv_arr);
-      mx::eval({tok0, lp0});
-      const int* ptr = tok0.data<int>();
-      const float* lptr = lp0.data<float>();
-      for (int k = 0; k < ng; ++k) finish_first_tok(gslots[k], ptr[k], lptr[k]);
+      // Populate cross-tick LRU Prompt-KV Cache & fan out to any same-tick K=8 duplicate slots!
+      if (is_new) {
+        std::vector<int> all_slots = gslots;
+        std::vector<mx::array> all_lg_parts;
+        all_lg_parts.push_back(logits0);
+        for (int k = 0; k < ng; ++k) {
+          int s = gslots[k];
+          const auto& d = deltas[gidx[k]];
+          int plen = pool.wptr[s];
+          mx::array lg_k = mx::slice(logits0, {k, 0}, {k + 1, logits0.shape(1)});
+          // Store in LRU Prompt-KV Cache (only prompts <= 8192 toks so cache stays compact!)
+          if (plen >= 16 && plen <= 8192) {
+            PoolState::PromptKVEntry ent;
+            ent.hash = hash_ids(d);
+            ent.ids = d;
+            ent.logits0 = lg_k;
+            ent.last_use = ++pool.prompt_cache_clock;
+            ent.k.reserve(n_kv_layers);
+            ent.v.reserve(n_kv_layers);
+            for (int i = 0; i < n_kv_layers; ++i) {
+              ent.k.push_back(mx::slice(pool.sk[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM}));
+              ent.v.push_back(mx::slice(pool.sv[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM}));
+            }
+            // Fan out to same-tick duplicate slots immediately!
+            for (int ds : dup_slots[k]) {
+              for (int i = 0; i < n_kv_layers; ++i) {
+                pool.sk[ds][i] = mx::slice_update(pool.sk[ds][i], ent.k[i], {0, 0, 0, 0},
+                                                  {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+                pool.sv[ds][i] = mx::slice_update(pool.sv[ds][i], ent.v[i], {0, 0, 0, 0},
+                                                  {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+              }
+              pool.wptr[ds] = plen;
+              pool.rope[ds] = plen;
+              all_slots.push_back(ds);
+              all_lg_parts.push_back(lg_k);
+            }
+            if (pool.prompt_kv_cache.size() >= PoolState::MAX_PROMPT_CACHE) {
+              size_t evict = 0;
+              for (size_t ci = 1; ci < pool.prompt_kv_cache.size(); ++ci) {
+                if (pool.prompt_kv_cache[ci].last_use < pool.prompt_kv_cache[evict].last_use) evict = ci;
+              }
+              pool.prompt_kv_cache[evict] = std::move(ent);
+            } else {
+              pool.prompt_kv_cache.push_back(std::move(ent));
+            }
+          } else {
+            for (int ds : dup_slots[k]) {
+              for (int i = 0; i < n_kv_layers; ++i) {
+                mx::array kk = mx::slice(pool.sk[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+                mx::array vv = mx::slice(pool.sv[s][i], {0, 0, 0, 0}, {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+                pool.sk[ds][i] = mx::slice_update(pool.sk[ds][i], kk, {0, 0, 0, 0},
+                                                  {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+                pool.sv[ds][i] = mx::slice_update(pool.sv[ds][i], vv, {0, 0, 0, 0},
+                                                  {1, mrl::MiniCPM5Engine::N_KV, plen, mrl::MiniCPM5Engine::HEAD_DIM});
+              }
+              pool.wptr[ds] = plen;
+              pool.rope[ds] = plen;
+              all_slots.push_back(ds);
+              all_lg_parts.push_back(lg_k);
+            }
+          }
+        }
+        mx::array full_lg = (all_lg_parts.size() == 1) ? all_lg_parts[0] : mx::concatenate(all_lg_parts, 0);
+        sample_and_finish(all_slots, full_lg);
+      } else {
+        sample_and_finish(gslots, logits0);
+      }
     };
 
     pool.pf_calls++;

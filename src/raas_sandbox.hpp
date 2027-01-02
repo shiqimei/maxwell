@@ -9,17 +9,22 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <mutex>
 #include <queue>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "raas_web.hpp"
@@ -177,13 +182,17 @@ inline ExecResult run_bash_posix(const std::string& work_dir, const std::string&
   }
   if (pid == 0) {
     setpgid(0, 0);
-    // Hard POSIX resource limits: 2s CPU, 16MB file size, 128 open FDs (prevents runaway scripts / disk fill!)
-    struct rlimit rl_cpu{2, 2};
+    // Hard POSIX resource limits: 5s CPU, 32MB file size, 128 open FDs, 64 child procs (blocks fork bombs & disk fill!)
+    struct rlimit rl_cpu{5, 5};
     setrlimit(RLIMIT_CPU, &rl_cpu);
-    struct rlimit rl_fsize{16 * 1024 * 1024, 16 * 1024 * 1024};
+    struct rlimit rl_fsize{32 * 1024 * 1024, 32 * 1024 * 1024};
     setrlimit(RLIMIT_FSIZE, &rl_fsize);
     struct rlimit rl_nofile{128, 128};
     setrlimit(RLIMIT_NOFILE, &rl_nofile);
+#ifdef RLIMIT_NPROC
+    struct rlimit rl_nproc{64, 64};
+    setrlimit(RLIMIT_NPROC, &rl_nproc);
+#endif
     if (!work_dir.empty()) (void)chdir(work_dir.c_str());
     dup2(out_pipe[1], STDOUT_FILENO);
     dup2(err_pipe[1], STDERR_FILENO);
@@ -337,6 +346,62 @@ class SandboxService {
 
   bool web_enabled() const { return web_.enabled(); }
 
+  // APFS Copy-on-Write Snapshot Sandbox Materializer:
+  // Runs setup_cmd ONCE per unique setup_cmd into a golden template directory, then uses native
+  // macOS clonefile(2) (APFS CoW, <0.5ms, zero extra disk blocks!) to clone into each rollout's work_dir!
+  bool materialize_workspace(const std::string& setup_cmd, const std::string& dest_dir) {
+    if (setup_cmd.empty() || dest_dir.empty()) return false;
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : setup_cmd) { h ^= c; h *= 1099511628211ULL; }
+    char hbuf[20];
+    std::snprintf(hbuf, sizeof(hbuf), "%016llx", static_cast<unsigned long long>(h));
+    std::string key(hbuf);
+    std::string tmpl_dir = "/tmp/maxwell_cow_snap/" + key;
+
+    std::shared_ptr<std::mutex> key_mu;
+    {
+      std::lock_guard<std::mutex> lk(snap_mu_);
+      auto& ptr = snap_locks_[key];
+      if (!ptr) ptr = std::make_shared<std::mutex>();
+      key_mu = ptr;
+    }
+    {
+      std::lock_guard<std::mutex> klk(*key_mu);
+      if (!std::filesystem::exists(tmpl_dir + "/.snap_ready")) {
+        std::error_code ec;
+        std::filesystem::remove_all(tmpl_dir, ec);
+        std::filesystem::create_directories(tmpl_dir, ec);
+        auto sr = run_bash_posix(tmpl_dir, setup_cmd, 5000);
+        if (sr.exit_code == 0) {
+          std::ofstream ofs(tmpl_dir + "/.snap_ready");
+          ofs << "1";
+        } else {
+          // Fallback: run setup_cmd directly in dest_dir
+          std::filesystem::create_directories(dest_dir, ec);
+          (void)run_bash_posix(dest_dir, setup_cmd, 5000);
+          return false;
+        }
+      }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dest_dir, ec);
+#ifdef __APPLE__
+    if (clonefile(tmpl_dir.c_str(), dest_dir.c_str(), 0) == 0) {
+      std::filesystem::remove(dest_dir + "/.snap_ready", ec);
+      cow_clones_.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+#endif
+    std::filesystem::copy(tmpl_dir, dest_dir,
+                          std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing,
+                          ec);
+    std::filesystem::remove(dest_dir + "/.snap_ready", ec);
+    return !ec;
+  }
+
+  uint64_t cow_clones() const { return cow_clones_.load(std::memory_order_relaxed); }
+
   void shutdown() {
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -375,6 +440,9 @@ class SandboxService {
   std::vector<std::thread> workers_;
   bool stop_ = false;
   std::atomic<uint64_t> total_execs_{0};
+  std::mutex snap_mu_;
+  std::unordered_map<std::string, std::shared_ptr<std::mutex>> snap_locks_;
+  std::atomic<uint64_t> cow_clones_{0};
 };
 
 }  // namespace mrl::raas

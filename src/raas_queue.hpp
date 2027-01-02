@@ -90,31 +90,51 @@ struct TaskCmp {
 
 class TaskQueue {
  public:
-  // Maxwell's Demon Active Information-Gain Curriculum:
-  // Tracks per-family EMA pass_rate and prioritizes the 15%..80% frontier zone (max gradient per FLOP)!
-  struct FamilyCurriculum {
+  // Maxwell's Demon Active Information-Gain Curriculum (Per-Task + Per-Family):
+  // Tracks sliding EMA pass_rate at BOTH task_id and family granularity and prioritizes
+  // the 10%..85% frontier zone (maximum RLOO gradient signal per FLOP)!
+  struct CurriculumStats {
     double ema_pass = 0.5;
     double ema_reward = 0.0;
     uint64_t count = 0;
   };
 
-  void record_outcome(const std::string& family, bool passed, float reward) {
-    if (family.empty()) return;
+  void record_outcome(const std::string& family, bool passed, float reward,
+                      const std::string& task_id = "") {
     std::lock_guard<std::mutex> lk(mu_);
-    auto& fc = curriculum_[family];
-    double alpha = (fc.count < 8) ? (1.0 / static_cast<double>(fc.count + 1)) : 0.12;
-    fc.ema_pass = (1.0 - alpha) * fc.ema_pass + alpha * (passed ? 1.0 : 0.0);
-    fc.ema_reward = (1.0 - alpha) * fc.ema_reward + alpha * static_cast<double>(reward);
-    fc.count++;
+    auto update = [&](std::unordered_map<std::string, CurriculumStats>& mp, const std::string& key) {
+      if (key.empty()) return;
+      auto& st = mp[key];
+      double alpha = (st.count < 8) ? (1.0 / static_cast<double>(st.count + 1)) : 0.15;
+      st.ema_pass = (1.0 - alpha) * st.ema_pass + alpha * (passed ? 1.0 : 0.0);
+      st.ema_reward = (1.0 - alpha) * st.ema_reward + alpha * static_cast<double>(reward);
+      st.count++;
+    };
+    update(family_curriculum_, family);
+    update(task_curriculum_, task_id);
   }
 
-  int curriculum_delta_locked(const std::string& family) const {
-    if (family.empty()) return 0;
-    auto it = curriculum_.find(family);
-    if (it == curriculum_.end() || it->second.count < 8) return 0;
-    double p = it->second.ema_pass;
-    if (p >= 0.15 && p <= 0.80) return -15;  // Frontier zone: maximum learning signal!
-    if (p > 0.92 || p < 0.05) return +15;    // Saturated or impossible: deprioritize!
+  int curriculum_delta_locked(const std::string& family, const std::string& task_id) const {
+    // 1. Per-task frontier curriculum takes precedence once task has >= 4 rollouts
+    if (!task_id.empty()) {
+      auto it = task_curriculum_.find(task_id);
+      if (it != task_curriculum_.end() && it->second.count >= 4) {
+        double p = it->second.ema_pass;
+        if (p >= 0.10 && p <= 0.85) return -20;                  // Peak learning frontier!
+        if (p >= 0.95) return +25;                               // Already mastered -> deprioritize
+        if (p <= 0.02 && it->second.count >= 8) return +25;      // 0/8 dead zone -> deprioritize
+        return 0;
+      }
+    }
+    // 2. Fallback to per-family frontier curriculum
+    if (!family.empty()) {
+      auto it = family_curriculum_.find(family);
+      if (it != family_curriculum_.end() && it->second.count >= 8) {
+        double p = it->second.ema_pass;
+        if (p >= 0.15 && p <= 0.80) return -15;
+        if (p > 0.92 || p < 0.05) return +15;
+      }
+    }
     return 0;
   }
 
@@ -122,7 +142,9 @@ class TaskQueue {
     {
       std::lock_guard<std::mutex> lk(mu_);
       t.seq = seq_++;
-      if (t.priority > 0) t.priority += curriculum_delta_locked(t.family);
+      if (t.priority > 0 && !t.is_eval) {
+        t.priority += curriculum_delta_locked(t.family, t.task_id);
+      }
       pq_.push(std::move(t));
       total_pushed_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -134,7 +156,9 @@ class TaskQueue {
       std::lock_guard<std::mutex> lk(mu_);
       for (auto& t : tasks) {
         t.seq = seq_++;
-        if (t.priority > 0) t.priority += curriculum_delta_locked(t.family);
+        if (t.priority > 0 && !t.is_eval) {
+          t.priority += curriculum_delta_locked(t.family, t.task_id);
+        }
         pq_.push(std::move(t));
       }
       total_pushed_.fetch_add(tasks.size(), std::memory_order_relaxed);
@@ -189,7 +213,8 @@ class TaskQueue {
   mutable std::mutex mu_;
   std::condition_variable cv_;
   std::priority_queue<RolloutTask, std::vector<RolloutTask>, TaskCmp> pq_;
-  std::unordered_map<std::string, FamilyCurriculum> curriculum_;
+  std::unordered_map<std::string, CurriculumStats> family_curriculum_;
+  std::unordered_map<std::string, CurriculumStats> task_curriculum_;
   uint64_t seq_ = 0;
   bool closed_ = false;
   std::atomic<uint64_t> total_pushed_{0};

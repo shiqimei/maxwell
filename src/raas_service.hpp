@@ -663,7 +663,7 @@ class RolloutNode {
       if (telemetry) telemetry->trajectories_recorded.fetch_add(1, std::memory_order_relaxed);
     }
     if (!res.is_eval) {
-      tq_.record_outcome(res.family, res.passed, res.reward);
+      tq_.record_outcome(res.family, res.passed, res.reward, res.task_id);
       rq_.put(std::move(res));
     }
   }
@@ -858,8 +858,7 @@ class RolloutNode {
           sc.wd = t.work_dir;
           if (sc.wd.empty() && !t.setup_cmd.empty()) {
             sc.wd = "/tmp/raas_cpp_" + rpc.name + "_" + std::to_string(sid) + "_" + std::to_string(t.seq);
-            std::filesystem::create_directories(sc.wd);
-            (void)run_bash_posix(sc.wd, t.setup_cmd, 1000);
+            sb_.materialize_workspace(t.setup_cmd, sc.wd);
           }
           sc.prompt_len = static_cast<int>(t.prompt_ids.size());
           sc.pending_delta = t.prompt_ids;
@@ -999,16 +998,7 @@ class TrainerService {
     std::vector<Sample> samples;
     int stale_dropped = 0;
     int zero_var_skipped = 0;
-    // Check if any group has non-zero reward variance (if so, skip zero-variance degenerate groups!)
-    bool any_nonzero_var = false;
-    for (const auto& [_, grp] : groups) {
-      float sum_r = 0.0f;
-      for (const auto& e : grp) sum_r += e.reward;
-      float mean_r = sum_r / std::max<size_t>(1, grp.size());
-      float var = 0.0f;
-      for (const auto& e : grp) var += (e.reward - mean_r) * (e.reward - mean_r);
-      if (var > 1e-6f) { any_nonzero_var = true; break; }
-    }
+    // Strict DAPO Dynamic Sampling: ALWAYS skip zero-variance groups (0/K or K/K -> zero RLOO gradient!)
     for (const auto& [_, grp] : groups) {
       float sum_r = 0.0f;
       for (const auto& e : grp) sum_r += e.reward;
@@ -1016,7 +1006,7 @@ class TrainerService {
       float var = 0.0f;
       for (const auto& e : grp) var += (e.reward - mean_r) * (e.reward - mean_r);
       float sd = std::sqrt(var / std::max<size_t>(1, grp.size()));
-      if (any_nonzero_var && sd <= 1e-4f) {
+      if (sd <= 1e-4f) {
         zero_var_skipped++;
         continue;
       }
@@ -1030,7 +1020,7 @@ class TrainerService {
         }
         float off_policy_damp = (staleness == 0) ? 1.0f : 0.75f;
         float loo = grp.size() > 1 ? (sum_r - grp[j].reward) / static_cast<float>(grp.size() - 1) : mean_r;
-        float raw_adv = sd > 1e-4f ? (grp[j].reward - loo) / (sd + 1e-4f) : 0.25f;
+        float raw_adv = (grp[j].reward - loo) / (sd + 1e-4f);
         float adv = std::clamp(raw_adv * off_policy_damp, -1.2f, 1.2f);
         Sample sp;
         size_t lim = std::min<size_t>(grp[j].full_token_ids.size(), 4096);
@@ -1052,6 +1042,18 @@ class TrainerService {
       }
     }
     int fresh_samples = static_cast<int>(samples.size());
+    if (samples.empty()) {
+      for (auto* n : nodes) n->train_yield.store(false);
+      TrainStats st;
+      st.policy_ver = policy_ver;
+      st.stale_dropped = stale_dropped;
+      st.zero_var_skipped = zero_var_skipped;
+      st.train_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (telemetry) {
+        telemetry->zero_var_groups_skipped.fetch_add(zero_var_skipped, std::memory_order_relaxed);
+      }
+      return st;
+    }
     // DAPO Dynamic Sampling: keep ALL valid non-zero-variance fresh samples (ZERO sample waste!)
     // Sort by length so micro-batches have minimal padding overhead.
     std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) { return a.ids.size() < b.ids.size(); });
