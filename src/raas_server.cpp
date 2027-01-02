@@ -1149,14 +1149,18 @@ int main(int argc, char** argv) {
       while (!tq.is_closed() || rq.ready_count() >= kLiveTrainGroups) {
         auto groups = rq.pop_groups(kLiveTrainGroups, 2000);
         if (groups.size() >= kLiveTrainGroups) {
-          auto st = trainer.train_rloo_round(groups);
-          std::cout << "  [Trainer-C++20] policy v" << st.policy_ver << " updated in " << st.train_s
-                    << "s (sync=" << st.sync_ms << "ms, fresh=" << st.fresh_samples
-                    << ", stale_drop=" << st.stale_dropped << ", updates=" << st.updates
-                    << ", zv_skip=" << st.zero_var_skipped << ", loss=" << st.avg_loss
-                    << ", kl=" << st.avg_kl_base << ", H=" << st.avg_entropy << ")\n" << std::flush;
-          if (st.updates > 0) {
-            auditor.evaluate_and_gate("v" + std::to_string(st.policy_ver), st.lora_bytes);
+          try {
+            auto st = trainer.train_rloo_round(groups);
+            std::cout << "  [Trainer-C++20] policy v" << st.policy_ver << " updated in " << st.train_s
+                      << "s (sync=" << st.sync_ms << "ms, fresh=" << st.fresh_samples
+                      << ", stale_drop=" << st.stale_dropped << ", updates=" << st.updates
+                      << ", zv_skip=" << st.zero_var_skipped << ", loss=" << st.avg_loss
+                      << ", kl=" << st.avg_kl_base << ", H=" << st.avg_entropy << ")\n" << std::flush;
+            if (st.updates > 0) {
+              auditor.evaluate_and_gate("v" + std::to_string(st.policy_ver), st.lora_bytes);
+            }
+          } catch (const std::exception& e) {
+            std::cerr << "  [Trainer-C++20] ERR in train_rloo_round: " << e.what() << "\n" << std::flush;
           }
         }
       }

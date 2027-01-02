@@ -1093,8 +1093,10 @@ class TrainerService {
       std::vector<WorkerRPC::RlooStepOut> ls;
       if (sl.empty()) return ls;
       // Strict 1-step on-policy Gradient Accumulation across all micro-batches + Global Grad Norm Clipping!
+      // Size micro-batch by the LONGEST sequence in the slice (not sl[b0]!) so logits [mb, L, 130560] never Metal-OOM!
       for (size_t b0 = 0; b0 < sl.size(); ) {
-        size_t mb = (sl[b0].ids.size() > 2048) ? 2 : 4;
+        size_t mb = 1;
+        if (b0 + 1 < sl.size() && sl[b0 + 1].ids.size() <= 1536) mb = 2;
         size_t b1 = std::min(b0 + mb, sl.size());
         std::vector<std::vector<int>> seqs;
         std::vector<std::vector<uint8_t>> masks;
