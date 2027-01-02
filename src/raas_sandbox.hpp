@@ -61,7 +61,7 @@ inline bool extract_bash_block(const std::string& text, std::string& out_cmd) {
     out_cmd = "python3 - <<'PY'\n" + body + "\nPY";
     return true;
   }
-  if (lang.empty() || lang == "bash" || lang == "sh" || lang == "zsh") {
+  if (lang == "bash" || lang == "sh" || lang == "zsh") {
     out_cmd = std::move(body);
     return true;
   }
@@ -190,6 +190,13 @@ inline void ensure_sandbox_web_shims(int gw_port = 8199) {
     }
     chmod("/tmp/maxwell_shim/bin/curl", 0755);
 
+    // 1b. Transparent python -> python3 shim (macOS ships only python3, not python)
+    {
+      std::ofstream ofs("/tmp/maxwell_shim/bin/python");
+      ofs << "#!/bin/bash\nexec python3 \"$@\"\n";
+    }
+    chmod("/tmp/maxwell_shim/bin/python", 0755);
+
     // 2. Transparent Python sitecustomize.py (hooks urllib.request.urlopen + requests if installed)
     {
       std::ofstream ofs("/tmp/maxwell_shim/py/sitecustomize.py");
@@ -259,15 +266,29 @@ inline ExecResult run_bash_posix(const std::string& work_dir, const std::string&
   }
   if (pid == 0) {
     setpgid(0, 0);
-    // Hard POSIX resource limits: 5s CPU, 32MB file size, 128 open FDs (process group killed on timeout!)
+    // Hard POSIX resource limits: 20s CPU, 64MB file size, 256 open FDs (process group killed on timeout!)
     // Note: RLIMIT_NPROC is per-UID on macOS (counts host processes), so we enforce isolation via process-group SIGKILL.
-    struct rlimit rl_cpu{5, 5};
+    struct rlimit rl_cpu{20, 20};
     setrlimit(RLIMIT_CPU, &rl_cpu);
-    struct rlimit rl_fsize{32 * 1024 * 1024, 32 * 1024 * 1024};
+    struct rlimit rl_fsize{64 * 1024 * 1024, 64 * 1024 * 1024};
     setrlimit(RLIMIT_FSIZE, &rl_fsize);
-    struct rlimit rl_nofile{128, 128};
+    struct rlimit rl_nofile{256, 256};
     setrlimit(RLIMIT_NOFILE, &rl_nofile);
-    if (!work_dir.empty()) (void)chdir(work_dir.c_str());
+    if (!work_dir.empty()) {
+      (void)chdir(work_dir.c_str());
+      // Isolate HOME/TMPDIR/XDG/git config inside work_dir so Seatbelt never blocks ~/.gitconfig or /tmp writes!
+      setenv("HOME", work_dir.c_str(), 1);
+      setenv("TMPDIR", work_dir.c_str(), 1);
+      std::string xdg = work_dir + "/.config";
+      setenv("XDG_CONFIG_HOME", xdg.c_str(), 1);
+    }
+    setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+    setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
+    setenv("GIT_TERMINAL_PROMPT", "0", 1);
+    setenv("GIT_AUTHOR_NAME", "Maxwell", 1);
+    setenv("GIT_AUTHOR_EMAIL", "maxwell@local", 1);
+    setenv("GIT_COMMITTER_NAME", "Maxwell", 1);
+    setenv("GIT_COMMITTER_EMAIL", "maxwell@local", 1);
     // Route bash curl, Python (urllib/requests), Node (fetch), and HTTP_PROXY through L0/L1/L2/L3 Gateway!
     std::string gw_url = "http://127.0.0.1:" + std::to_string(gw_port);
     const char* old_path = std::getenv("PATH");

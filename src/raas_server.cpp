@@ -570,7 +570,7 @@ int main(int argc, char** argv) {
   TaskQueue tq;
   const int group_k = (bench_pipeline || bench_144) ? 4 : 8;
   ReplayQueue rq(/*group_size=*/group_k);
-  SandboxService sb(/*num_workers=*/24, /*timeout_ms=*/1000);
+  SandboxService sb(/*num_workers=*/24, /*timeout_ms=*/15000);
   std::cout << "  [TinyFish-Web] " << (sb.web_enabled() ? "ENABLED (api.search.tinyfish.ai + api.fetch.tinyfish.ai, blocked_domains + disk cache)" : "DISABLED (no TINYFISH_API_KEY in env/.env)") << "\n" << std::flush;
   FrontierTelemetry telemetry;
   FlightRecorder recorder(ckpt_dir);

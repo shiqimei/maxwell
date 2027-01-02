@@ -647,7 +647,7 @@ class RolloutNode {
     res.prompt_text = sl.task.prompt_text;
     res.steps = std::move(sl.steps);
     if (!sl.task.grade_cmd.empty()) {
-      auto gr = run_bash_posix(sl.wd, sl.task.grade_cmd, 1000);
+      auto gr = run_bash_posix(sl.wd, sl.task.grade_cmd, 15000);
       if (gr.exit_code == 0 && !gr.stdout_str.empty()) {
         try { res.frac = std::stof(gr.stdout_str); } catch (...) { res.frac = 0.0f; }
       }
