@@ -131,6 +131,32 @@ class FlightRecorder {
     else mcs_agg_.add(sig);
 
     if (dir_.empty()) return;
+    // Compute exact token-level uncertainty metrics from behavior policy logprobs (assistant tokens only)
+    double mean_nll = 0.0, p90_nll = 0.0, high_ent_frac = 0.0;
+    size_t n_asst_toks = 0;
+    {
+      std::vector<float> nlls;
+      const size_t n = std::min(ep.old_logps.size(), ep.asst_mask.size());
+      nlls.reserve(n);
+      double sum_nll = 0.0;
+      size_t high_cnt = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (ep.asst_mask[i] == 1 && ep.old_logps[i] < 0.0f) {
+          float nll = -ep.old_logps[i];
+          nlls.push_back(nll);
+          sum_nll += nll;
+          if (nll > 1.0f) ++high_cnt;
+        }
+      }
+      n_asst_toks = nlls.size();
+      if (n_asst_toks > 0) {
+        mean_nll = sum_nll / static_cast<double>(n_asst_toks);
+        high_ent_frac = static_cast<double>(high_cnt) / static_cast<double>(n_asst_toks);
+        size_t idx90 = static_cast<size_t>(0.9 * static_cast<double>(n_asst_toks - 1));
+        std::nth_element(nlls.begin(), nlls.begin() + idx90, nlls.end());
+        p90_nll = nlls[idx90];
+      }
+    }
     std::ofstream ofs(traj_path_, std::ios::app);
     if (!ofs) return;
     ofs << "{\"ts_ms\":" << ts
@@ -143,6 +169,10 @@ class FlightRecorder {
         << ",\"passed\":" << (ep.passed ? "true" : "false")
         << ",\"frac\":" << std::fixed << std::setprecision(4) << ep.frac
         << ",\"reward\":" << ep.reward
+        << ",\"n_asst_toks\":" << n_asst_toks
+        << ",\"mean_nll\":" << std::setprecision(4) << mean_nll
+        << ",\"p90_nll\":" << std::setprecision(4) << p90_nll
+        << ",\"high_ent_frac\":" << std::setprecision(4) << high_ent_frac
         << ",\"probed\":" << (ep.probed ? "true" : "false")
         << ",\"unique_probes\":" << ep.unique_probes
         << ",\"verified\":" << (ep.verified_before_done ? "true" : "false")
