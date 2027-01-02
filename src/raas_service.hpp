@@ -72,7 +72,9 @@ class WorkerRPC {
 
       std::vector<std::string> args;
       if (!ssh_host.empty()) {
-        args = {"ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", ssh_host};
+        args = {"ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=6",
+                "-o", "TCPKeepAlive=yes", ssh_host};
       }
       args.push_back(worker_bin);
       args.push_back(model_file);
@@ -118,8 +120,9 @@ class WorkerRPC {
       throw std::runtime_error("WorkerRPC::connect_tcp: connect failed to " + host + ":" + std::to_string(port));
     }
     freeaddrinfo(res);
-    int nodelay = 1;
+    int nodelay = 1, keepalive = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
     int fd_in = dup(fd);
     auto w = std::unique_ptr<WorkerRPC>(new WorkerRPC(std::move(node_name), host + ":" + std::to_string(port), fd, fd_in));
     return w;
