@@ -162,7 +162,7 @@ function HistoryList({ tree, nodes, selectedId, onSelect }: { tree: CheckpointTr
           return (
             <li key={n.id}>
               <button type="button" onClick={() => onSelect(n.id)} style={{ height: ROW, paddingLeft: graphW }} className="group flex w-full text-left">
-                <div className={cn("flex h-full min-w-0 flex-1 items-center gap-3 rounded-md px-3 transition-colors group-hover:bg-muted/60", sel && "bg-muted group-hover:bg-muted")}>
+                <div className={cn("flex h-full min-w-0 flex-1 items-center gap-3 rounded-md px-3 transition-colors group-hover:bg-foreground/[0.04]", sel && "bg-foreground/[0.07] group-hover:bg-foreground/[0.07]")}>
                 <div className="min-w-0 flex-1">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span className="truncate text-[13px] font-medium">{titleOf(n, t("ck.baseBadge"))}</span>

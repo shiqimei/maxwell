@@ -1,7 +1,7 @@
 // Trial trajectory inspector — layout follows grok2api's request-audit detail dialog.
 // Long trajectories (up to 200 turns) are virtualised so only visible steps are rendered.
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Check, ChevronLeft, ChevronRight, Copy, CornerDownRight, Compass, ExternalLink, Globe, TerminalSquare } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Compass, Copy, CornerDownRight, ExternalLink, Globe, Terminal, TerminalSquare } from "lucide-react";
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ErrorState, Hint, LoadingState, tone } from "@/components/app/common";
@@ -701,8 +701,8 @@ export function CollapsibleToolTrace({
   const Icon = name === "web_search" ? Compass : name === "web_fetch" ? Globe : Terminal;
   const stepLike: Step = {
     turn: 1,
-    assistant_text: "",
-    bash_cmd: name === "bash" ? arg : `${name}: ${arg}`,
+    assistant: "",
+    bash_cmd: name === "bash" ? arg : `[${name}] ${arg}`,
     exit_code: exitCode,
     stdout: ok ? output : "",
     stderr: ok ? "" : output,

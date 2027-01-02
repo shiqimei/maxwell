@@ -12,7 +12,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
-import { Markdown } from "@/components/app/markdown";
+import Markdown from "@/components/app/markdown";
 import { CollapsibleToolTrace } from "@/components/app/trajectory-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
