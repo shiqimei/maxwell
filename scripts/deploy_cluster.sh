@@ -44,7 +44,7 @@ scp -q /tmp/maxwell/src/*.hpp /tmp/maxwell/src/*.cpp shiqi@192.168.1.132:/tmp/ma
   cd /tmp/maxwell
   make -j8 MLX_ROOT="$MLX_ROOT" build/maxwell-worker
   mkdir -p /tmp/metal_rl_cluster/build
-  cp -f build/maxwell-worker /tmp/metal_rl_cluster/build/maxwell-worker
+  [ build/maxwell-worker -ef /tmp/metal_rl_cluster/build/maxwell-worker ] || cp -f build/maxwell-worker /tmp/metal_rl_cluster/build/maxwell-worker
 MINI_EOF
 ) &
 PID_MINI=$!
