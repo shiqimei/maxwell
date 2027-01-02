@@ -145,6 +145,9 @@ body {
   font-size: 14px;
   letter-spacing: 0;
   text-rendering: optimizeLegibility;
+  /* Greyscale AA like native/Electron apps; macOS Chrome's default draws text visibly heavier. */
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 ::selection {

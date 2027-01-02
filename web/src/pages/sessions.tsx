@@ -143,13 +143,14 @@ function Process({ think, tools, running, peek }: { think: string; tools: Sessio
   return <>{items}</>;
 }
 
-const replyText = "text-[15px] leading-7";
+// Codex's chat type: system font (SF on macOS), 14px / 1.6, soft near-black.
+const replyText = "text-[14px] leading-[1.6] text-foreground/85";
 
 function UserTurn({ text, ts }: { text: string; ts?: number }) {
   const { lang } = useI18n();
   return (
     <div className="group/turn flex flex-col items-end gap-1">
-      <div className={cn("max-w-[85%] whitespace-pre-wrap break-words rounded-3xl bg-foreground/[0.06] px-5 py-3", replyText)}>{text}</div>
+      <div className={cn("max-w-[85%] whitespace-pre-wrap break-words rounded-3xl bg-foreground/[0.06] px-4 py-2.5", replyText)}>{text}</div>
       <div className="flex items-center gap-1 text-[12px] text-muted-foreground opacity-0 transition-opacity focus-within:opacity-100 group-hover/turn:opacity-100">
         {ts ? <span className="px-1 tabular-nums">{shortTime(ts, lang)}</span> : null}
         <CopyAction text={text} />
@@ -380,7 +381,7 @@ export function SessionsPage() {
   }
 
   return (
-    <div className="flex h-[calc(100dvh-3rem)] gap-4 lg:h-dvh">
+    <div className="flex h-[calc(100dvh-3rem)] gap-4 [font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,system-ui,sans-serif] lg:h-dvh">
       {/* Chat list, sitting flush against the main navigation */}
       <aside className="hidden w-60 shrink-0 flex-col px-3 py-6 md:flex">
         <div className="flex items-center gap-1">
@@ -527,7 +528,7 @@ export function SessionsPage() {
               }}
               placeholder={t("ss.placeholder")}
               aria-label={t("ss.placeholder")}
-              className="block max-h-[200px] w-full resize-none bg-transparent text-[15px] leading-6 outline-none placeholder:text-muted-foreground/70"
+              className="block max-h-[200px] w-full resize-none bg-transparent text-[14px] leading-[1.6] outline-none placeholder:text-muted-foreground/70"
             />
             <div className="mt-2 flex items-center justify-end gap-2">
               {ckptNode ? (
