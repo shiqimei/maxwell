@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Check, ChevronRight, Compass, Copy, Globe, Loader2, PanelLeftClose, PanelLeftOpen, SquarePen, Sigma, Square, TerminalSquare, Trash2 } from "lucide-react";
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -40,8 +40,6 @@ type Pending = {
 const toolIcon = (name: string) => (name === "web_search" ? Compass : name === "web_fetch" ? Globe : TerminalSquare);
 
 const locale = (lang: string) => (lang === "zh" ? "zh-CN" : "en-US");
-const dayLabel = (ms: number, lang: string) =>
-  new Date(ms).toLocaleString(locale(lang), { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const shortTime = (ms: number, lang: string) =>
   new Date(ms).toLocaleString(locale(lang), { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
@@ -364,19 +362,9 @@ export function SessionsPage() {
   } else {
     body = (
       <div className="mx-auto max-w-3xl space-y-8 py-6">
-        {messages.map((m, i) => {
-          // A centred date opens the chat and marks any pause longer than an hour.
-          const prev = messages[i - 1];
-          const stamp = m.ts_ms && (!prev || m.ts_ms - prev.ts_ms > 3_600_000) ? (
-            <p className="text-center text-[12px] text-muted-foreground">{dayLabel(m.ts_ms, lang)}</p>
-          ) : null;
-          return (
-            <Fragment key={i}>
-              {stamp}
-              {m.role === "user" ? <UserTurn text={m.content} ts={m.ts_ms} /> : <AssistantTurn m={m} last={i === messages.length - 1 && !live} />}
-            </Fragment>
-          );
-        })}
+        {messages.map((m, i) =>
+          m.role === "user" ? <UserTurn key={i} text={m.content} ts={m.ts_ms} /> : <AssistantTurn key={i} m={m} last={i === messages.length - 1 && !live} />,
+        )}
         {showOptimistic ? <UserTurn text={live.user} ts={live.started} /> : null}
         {live ? <LiveTurn p={live} now={now} /> : null}
       </div>
