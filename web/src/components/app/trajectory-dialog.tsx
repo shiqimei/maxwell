@@ -1,7 +1,7 @@
 // Trial trajectory inspector — layout follows grok2api's request-audit detail dialog.
 // Long trajectories (up to 200 turns) are virtualised so only visible steps are rendered.
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Check, ChevronLeft, ChevronRight, Copy, CornerDownRight, TerminalSquare } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, CornerDownRight, ExternalLink, Globe, Search, TerminalSquare } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ErrorState, Hint, LoadingState, tone } from "@/components/app/common";
@@ -103,7 +103,7 @@ function NavButton({ label, disabled, onClick, children }: { label: string; disa
   );
 }
 
-type StepFilter = "all" | "errors" | "nocmd";
+type StepFilter = "all" | "errors" | "nocmd" | "web";
 
 function TrajectoryBody({ trial: tr, scrollRef }: { trial: Trial; scrollRef: React.RefObject<HTMLDivElement | null> }) {
   const { t } = useI18n();
@@ -118,13 +118,20 @@ function TrajectoryBody({ trial: tr, scrollRef }: { trial: Trial; scrollRef: Rea
     prevCmd = s.bash_cmd;
   }
   const noCmd = steps.filter((s, i) => !s.bash_cmd && i !== steps.length - 1).length;
+  const searches = steps.filter((s) => toolOf(s.bash_cmd).kind === "web_search").length;
+  const fetches = steps.filter((s) => toolOf(s.bash_cmd).kind === "web_fetch").length;
   const [filter, setFilter] = useState<StepFilter>("all");
 
   const visible = useMemo(
     () =>
       steps
         .map((s, i) => ({ s, i }))
-        .filter(({ s, i }) => filter === "all" || (filter === "errors" ? !!s.bash_cmd && s.exit_code !== 0 : !s.bash_cmd && i !== steps.length - 1)),
+        .filter(({ s, i }) => {
+          if (filter === "errors") return !!s.bash_cmd && s.exit_code !== 0;
+          if (filter === "nocmd") return !s.bash_cmd && i !== steps.length - 1;
+          if (filter === "web") return toolOf(s.bash_cmd).kind !== "bash";
+          return true;
+        }),
     [steps, filter],
   );
 
@@ -135,8 +142,17 @@ function TrajectoryBody({ trial: tr, scrollRef }: { trial: Trial; scrollRef: Rea
         <Field label={t("col.holdout")} hint={t("hint.holdout")}>{pct(tr.frac)}</Field>
         <Field label={t("traj.toolCalls")} hint={t("traj.toolCallsHint")}>
           {toolCalls}
-          {repeated > 0 || failed > 0 ? (
+          {repeated > 0 || failed > 0 || searches + fetches > 0 ? (
             <div className="mt-0.5 flex flex-wrap gap-x-2 text-[11px] font-normal">
+              {searches + fetches > 0 ? (
+                <span className="text-muted-foreground">
+                  {[
+                    toolCalls - searches - fetches ? t("traj.nShell", { n: toolCalls - searches - fetches }) : "",
+                    searches ? t("traj.nSearch", { n: searches }) : "",
+                    fetches ? t("traj.nFetch", { n: fetches }) : "",
+                  ].filter(Boolean).join(" · ")}
+                </span>
+              ) : null}
               {repeated > 0 ? <span className="text-amber-700 dark:text-amber-400">{t("traj.repeated", { n: repeated })}</span> : null}
               {failed > 0 ? <span className="text-destructive">{t("traj.failed", { n: failed })}</span> : null}
             </div>
@@ -163,11 +179,12 @@ function TrajectoryBody({ trial: tr, scrollRef }: { trial: Trial; scrollRef: Rea
         </Block>
       ) : null}
 
-      {steps.length > 3 && (failed > 0 || noCmd > 0) ? (
+      {steps.length > 3 && (failed > 0 || noCmd > 0 || searches + fetches > 0) ? (
         <Tabs value={filter} onValueChange={(v) => setFilter(v as StepFilter)}>
           <TabsList>
             <TabsTrigger value="all">{t("traj.stepsAll")} · {steps.length}</TabsTrigger>
             {failed ? <TabsTrigger value="errors">{t("traj.stepsErrors")} · {failed}</TabsTrigger> : null}
+            {searches + fetches ? <TabsTrigger value="web">{t("traj.stepsWeb")} · {searches + fetches}</TabsTrigger> : null}
             {noCmd ? <TabsTrigger value="nocmd">{t("traj.stepsNoCmd")} · {noCmd}</TabsTrigger> : null}
           </TabsList>
         </Tabs>
@@ -295,10 +312,18 @@ const StepItem = memo(function StepItem({ step: s, index, last, prev }: { step: 
   const { t } = useI18n();
   const repeated = !!prev && prev.assistant.trim() !== "" && prev.assistant.trim() === s.assistant.trim();
   const unparsedShell = !s.bash_cmd && /```(bash|sh|shell)?\s*\n/.test(s.assistant);
-  const { reasoning, reply } = useMemo(() => splitAssistant(s.assistant, s.bash_cmd), [s.assistant, s.bash_cmd]);
+  const tool = useMemo(() => toolOf(s.bash_cmd), [s.bash_cmd]);
+  const { reasoning, reply } = useMemo(() => splitAssistant(s.assistant, tool.arg), [s.assistant, tool.arg]);
 
   let status: ReactNode;
-  if (s.bash_cmd) {
+  if (s.bash_cmd && tool.kind !== "bash") {
+    const ms = duration(s.exec_ms / 1000);
+    status = (
+      <span className={cn("tabular-nums", s.exit_code === 0 ? "text-muted-foreground" : "text-destructive")}>
+        {s.exit_code === 0 ? t("traj.webStatus", { ms }) : t("traj.webFailed", { ms })}
+      </span>
+    );
+  } else if (s.bash_cmd) {
     status = (
       <span className={cn("tabular-nums", s.exit_code === 0 ? "text-muted-foreground" : "text-destructive")}>
         {t("traj.exit", { code: s.exit_code, ms: s.exec_ms.toFixed(0) })}
@@ -323,9 +348,11 @@ const StepItem = memo(function StepItem({ step: s, index, last, prev }: { step: 
       <div className="space-y-3 px-4 pb-4 pt-2">
         {repeated ? <Note>{t("traj.repeat")}</Note> : null}
         {reasoning ? <Reasoning text={reasoning} /> : null}
-        {reply ? <Prose text={reply} omitCode={s.bash_cmd} /> : !reasoning ? <p className="text-muted-foreground">{t("traj.empty")}</p> : null}
+        {reply ? <Prose text={reply} omitCode={tool.arg} /> : !reasoning ? <p className="text-muted-foreground">{t("traj.empty")}</p> : null}
         {unparsedShell ? <Note>{t("traj.unparsed")}</Note> : null}
-        {s.bash_cmd ? (
+        {tool.kind === "web_search" ? <WebSearchCall query={tool.arg} step={s} /> : null}
+        {tool.kind === "web_fetch" ? <WebFetchCall url={tool.arg} step={s} /> : null}
+        {s.bash_cmd && tool.kind === "bash" ? (
           <div className="space-y-1.5">
             <Label icon={<TerminalSquare className="size-3.5" />} copy={s.bash_cmd}>{t("traj.command")}</Label>
             <Code>{s.bash_cmd}</Code>
@@ -348,6 +375,127 @@ const StepItem = memo(function StepItem({ step: s, index, last, prev }: { step: 
     </li>
   );
 });
+
+type ToolKind = "bash" | "web_search" | "web_fetch";
+
+/** The engine records web tools in `bash_cmd` as "[web_search] <query>" / "[web_fetch] <url>". */
+function toolOf(cmd: string): { kind: ToolKind; arg: string } {
+  const m = /^\[(web_search|web_fetch)\] ([\s\S]*)$/.exec(cmd ?? "");
+  return m ? { kind: m[1] as ToolKind, arg: m[2].trim() } : { kind: "bash", arg: cmd ?? "" };
+}
+
+type SearchHit = { title: string; url: string; snippet: string };
+
+/** Parses the engine's search formatting: "[n] title\nURL: …\nSnippet: …" blocks. */
+function parseSearch(out: string): SearchHit[] {
+  const hits: SearchHit[] = [];
+  for (const block of out.split(/^\[\d+\] /m).slice(1)) {
+    const lines = block.split("\n");
+    const url = lines.find((l) => l.startsWith("URL: "))?.slice(5).trim() ?? "";
+    const si = lines.findIndex((l) => l.startsWith("Snippet: "));
+    const snippet = si >= 0 ? [lines[si].slice(9), ...lines.slice(si + 1)].join(" ") : "";
+    if (url) hits.push({ title: lines[0].trim() || url, url, snippet: snippet.replace(/#+\s*/g, "").replace(/\s+/g, " ").trim() });
+  }
+  return hits;
+}
+
+function splitUrl(url: string): { host: string; path: string } {
+  try {
+    const u = new URL(url);
+    const path = decodeURIComponent(u.pathname + u.search).replace(/\/$/, "");
+    return { host: u.hostname.replace(/^www\./, ""), path };
+  } catch {
+    return { host: url, path: "" };
+  }
+}
+
+function safeHref(url: string) {
+  return /^https?:\/\//i.test(url) ? url : undefined;
+}
+
+function WebSearchCall({ query, step: s }: { query: string; step: Step }) {
+  const { t } = useI18n();
+  const hits = useMemo(() => parseSearch(s.stdout), [s.stdout]);
+  return (
+    <div className="space-y-1.5">
+      <Label icon={<Search className="size-3.5" />} copy={query}>{t("traj.webSearch")}</Label>
+      <div className="flex items-center gap-2 rounded-md bg-muted px-3 py-2 text-[13px]">
+        <Search className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="break-words">{query}</span>
+      </div>
+      {s.stderr ? (
+        <Code error>{s.stderr}</Code>
+      ) : hits.length ? (
+        <>
+          <Label icon={<CornerDownRight className="size-3.5" />} copy={s.stdout}>{t("traj.results", { n: hits.length })}</Label>
+          <ul className="divide-y divide-border/60 rounded-md bg-muted/70">
+            {hits.map((h, i) => {
+              const { host, path } = splitUrl(h.url);
+              return (
+                <li key={i}>
+                  <a href={safeHref(h.url)} target="_blank" rel="noopener noreferrer" className="group/hit block px-3 py-2.5 transition-colors hover:bg-muted">
+                    <div className="flex min-w-0 items-baseline gap-1.5 text-[11px] text-muted-foreground">
+                      <span className="shrink-0 text-foreground/80">{host}</span>
+                      <span className="truncate">{path}</span>
+                    </div>
+                    <div className="mt-0.5 text-[13px] font-medium leading-5 group-hover/hit:underline">{h.title}</div>
+                    {h.snippet ? <p className="mt-0.5 line-clamp-2 text-[12px] leading-5 text-muted-foreground">{h.snippet}</p> : null}
+                  </a>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      ) : s.stdout ? (
+        <>
+          <Label icon={<CornerDownRight className="size-3.5" />} copy={s.stdout}>{t("traj.output")}</Label>
+          <Code muted>{s.stdout}</Code>
+        </>
+      ) : (
+        <p className="pl-5 text-[11px] text-muted-foreground">{t("traj.noResults")}</p>
+      )}
+    </div>
+  );
+}
+
+function WebFetchCall({ url, step: s }: { url: string; step: Step }) {
+  const { t } = useI18n();
+  const { host, path } = splitUrl(url);
+  const m = /^# (.*)\n+/.exec(s.stdout);
+  const title = m?.[1].trim() ?? "";
+  // Extracted page text separates every line with blank lines; keep one line per paragraph.
+  const body = (m ? s.stdout.slice(m[0].length) : s.stdout).replace(/\n[ \t]*(\n[ \t]*)+/g, "\n").trim();
+  return (
+    <div className="space-y-1.5">
+      <Label icon={<Globe className="size-3.5" />} copy={url}>{t("traj.webFetch")}</Label>
+      <a
+        href={safeHref(url)}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="flex min-w-0 items-center gap-2 rounded-md bg-muted px-3 py-2 text-[13px] transition-colors hover:bg-muted/70"
+        title={url}
+      >
+        <Globe className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="shrink-0">{host}</span>
+        <span className="truncate text-muted-foreground">{path}</span>
+        <ExternalLink className="ml-auto size-3.5 shrink-0 text-muted-foreground" />
+      </a>
+      {s.stderr ? (
+        <Code error>{s.stderr}</Code>
+      ) : body || title ? (
+        <>
+          <Label icon={<CornerDownRight className="size-3.5" />} copy={s.stdout}>{t("traj.page")}</Label>
+          <div className="rounded-md bg-muted/70 px-3 py-2.5">
+            {title ? <div className="mb-1 text-[13px] font-medium">{title}</div> : null}
+            <Code plain>{body}</Code>
+          </div>
+        </>
+      ) : (
+        <p className="pl-5 text-[11px] text-muted-foreground">{t("traj.noOutput")}</p>
+      )}
+    </div>
+  );
+}
 
 /**
  * Separate the model's reasoning from its reply. Chat templates usually open `<think>` in the prompt, so the
@@ -458,25 +606,33 @@ function CopyButton({ value }: { value: string }) {
 
 const CLAMP_LINES = 14;
 
-function Code({ children, muted, error }: { children: string; muted?: boolean; error?: boolean }) {
+function Code({ children, muted, error, plain }: { children: string; muted?: boolean; error?: boolean; plain?: boolean }) {
   const { t } = useI18n();
   const lines = children.split("\n").length;
   const [expanded, setExpanded] = useState(false);
-  const clamp = lines > CLAMP_LINES && !expanded;
+  // Prose (fetched pages) is few lines of long paragraphs, so it also folds by length.
+  const long = lines > CLAMP_LINES || (!!plain && children.length > 1200);
+  const clamp = long && !expanded;
   return (
     <div>
       <pre
         className={cn(
-          "overflow-x-auto whitespace-pre-wrap break-words rounded-md px-3 py-2.5 font-mono text-[11.5px] leading-[1.6]",
-          error ? "bg-destructive/8 text-destructive" : muted ? "bg-muted/70 text-foreground/85" : "bg-muted text-foreground",
-          clamp && "max-h-[260px] overflow-hidden [mask-image:linear-gradient(to_bottom,black_75%,transparent)]",
+          "overflow-x-auto whitespace-pre-wrap break-words",
+          plain
+            ? "font-[inherit] text-[12.5px] leading-6 text-foreground/85"
+            : cn(
+                "rounded-md px-3 py-2.5 font-mono text-[11.5px] leading-[1.6]",
+                error ? "bg-destructive/8 text-destructive" : muted ? "bg-muted/70 text-foreground/85" : "bg-muted text-foreground",
+              ),
+          clamp && (plain ? "max-h-[144px]" : "max-h-[260px]"),
+          clamp && "overflow-hidden [mask-image:linear-gradient(to_bottom,black_75%,transparent)]",
         )}
       >
         {children}
       </pre>
-      {lines > CLAMP_LINES ? (
+      {long ? (
         <button type="button" className="mt-1 text-[11px] text-muted-foreground hover:text-foreground" onClick={() => setExpanded((e) => !e)}>
-          {expanded ? t("traj.showLess") : t("traj.showAll", { n: lines })}
+          {expanded ? t("traj.showLess") : plain ? t("traj.showMore") : t("traj.showAll", { n: lines })}
         </button>
       ) : null}
     </div>
