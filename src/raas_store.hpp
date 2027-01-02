@@ -557,9 +557,36 @@ class FlightRecorder {
     if (status != "rolled_back") {
       head_id_ = nd.id;
       head_branch_ = nd.branch;
+      branches_[nd.branch] = nd.id;
       save_head_locked();
     }
     return nd.id;
+  }
+
+  bool create_branch(const std::string& name, const std::string& from_id, bool do_checkout = true) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (name.empty()) return false;
+    std::string target = from_id.empty() ? head_id_ : from_id;
+    bool exists = false;
+    for (const auto& nd : ckpt_nodes_) {
+      if (nd.id == target) { exists = true; break; }
+    }
+    if (!exists) return false;
+    branches_[name] = target;
+    if (do_checkout) {
+      head_id_ = target;
+      head_branch_ = name;
+    }
+    save_head_locked();
+    return true;
+  }
+
+  bool resolve_branch_tip(const std::string& branch, std::string& out_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = branches_.find(branch);
+    if (it == branches_.end()) return false;
+    out_id = it->second;
+    return true;
   }
 
   bool load_checkpoint_bytes(const std::string& id, std::string& out_bytes, std::string& out_branch) const {
@@ -583,7 +610,10 @@ class FlightRecorder {
   void set_head(const std::string& id, const std::string& branch = "") {
     std::lock_guard<std::mutex> lk(mu_);
     head_id_ = id;
-    if (!branch.empty()) head_branch_ = branch;
+    if (!branch.empty()) {
+      head_branch_ = branch;
+      if (branches_.find(branch) == branches_.end()) branches_[branch] = id;
+    }
     save_head_locked();
   }
 
@@ -592,7 +622,16 @@ class FlightRecorder {
     std::ostringstream oss;
     oss << "{\"head\":\"" << store_json_esc(head_id_)
         << "\",\"branch\":\"" << store_json_esc(head_branch_)
-        << "\",\"base_model\":\"MiniCPM5-2B\",\"base_size_mb\":5030,\"nodes\":[";
+        << "\",\"base_model\":\"MiniCPM5-2B\",\"base_size_mb\":5030,\"branches\":[";
+    bool first_b = true;
+    for (const auto& [bname, btip] : branches_) {
+      if (!first_b) oss << ",";
+      first_b = false;
+      oss << "{\"name\":\"" << store_json_esc(bname)
+          << "\",\"head\":\"" << store_json_esc(btip)
+          << "\",\"active\":" << (bname == head_branch_ ? "true" : "false") << "}";
+    }
+    oss << "],\"nodes\":[";
     for (size_t i = 0; i < ckpt_nodes_.size(); ++i) {
       const auto& nd = ckpt_nodes_[i];
       if (i > 0) oss << ",";
@@ -906,6 +945,10 @@ class FlightRecorder {
     if (ckpt_dir_.empty()) return;
     std::ofstream hf(ckpt_dir_ + "/HEAD");
     if (hf) hf << head_id_ << "\n" << head_branch_ << "\n";
+    std::ofstream bf(ckpt_dir_ + "/branches.tsv");
+    if (bf) {
+      for (const auto& [bname, btip] : branches_) bf << bname << "\t" << btip << "\n";
+    }
   }
 
   void load_checkpoints() {
@@ -973,8 +1016,23 @@ class FlightRecorder {
       }
       head_id_ = "ckpt_00000000";
       head_branch_ = "main";
+      branches_["main"] = "ckpt_00000000";
       save_head_locked();
     } else {
+      for (const auto& nd : ckpt_nodes_) {
+        if (nd.status != "rolled_back") branches_[nd.branch] = nd.id;
+      }
+      if (branches_.find("main") == branches_.end()) branches_["main"] = ckpt_nodes_.front().id;
+      std::ifstream bf(ckpt_dir_ + "/branches.tsv");
+      if (bf) {
+        std::string bline;
+        while (std::getline(bf, bline)) {
+          size_t tab = bline.find('\t');
+          if (tab != std::string::npos && tab > 0 && tab + 1 < bline.size()) {
+            branches_[bline.substr(0, tab)] = bline.substr(tab + 1);
+          }
+        }
+      }
       head_id_ = ckpt_nodes_.back().id;
       head_branch_ = ckpt_nodes_.back().branch;
       std::ifstream hf(ckpt_dir_ + "/HEAD");
@@ -993,6 +1051,7 @@ class FlightRecorder {
   std::string ckpt_dag_path_;
   std::string head_id_ = "ckpt_00000000";
   std::string head_branch_ = "main";
+  std::map<std::string, std::string> branches_;
   std::vector<CheckpointNode> ckpt_nodes_;
   mutable std::mutex mu_;
   std::deque<std::string> recent_ids_;

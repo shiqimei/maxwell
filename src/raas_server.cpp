@@ -733,6 +733,46 @@ int main(int argc, char** argv) {
       return {"application/json", ""};
     });
     http_srv->set_post_api_callback([&](const std::string& path, const std::string& body) -> std::string {
+      if (path == "/api/checkpoints/branch") {
+        // Git primitive: `git checkout -b <name> [from_id]` — create an independent experiment branch!
+        auto extract_s = [&](const std::string& key) -> std::string {
+          std::string pat = "\"" + key + "\":\"";
+          size_t p = body.find(pat);
+          if (p == std::string::npos) return "";
+          size_t s = p + pat.size();
+          size_t e = body.find('"', s);
+          return (e != std::string::npos) ? body.substr(s, e - s) : "";
+        };
+        std::string bname = extract_s("name");
+        std::string from_id = extract_s("from");
+        if (bname.empty()) return "{\"ok\":false,\"error\":\"branch name is required\"}";
+        if (from_id.empty()) from_id = recorder.current_head();
+        std::string lbytes, orig_br;
+        if (!recorder.load_checkpoint_bytes(from_id, lbytes, orig_br)) {
+          return "{\"ok\":false,\"error\":\"source checkpoint not found\"}";
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        if (!lbytes.empty()) {
+          trainer.jarvis.put_lora_bin(lbytes);
+          trainer.jarvis.merge();
+        }
+        std::string live_bytes = trainer.jarvis.get_lora_bin();
+        {
+          std::lock_guard<std::mutex> lk(nodes_mu);
+          for (auto* n : nodes) {
+            if (n->healthy.load()) {
+              n->notify_new_lora_bytes(trainer.policy_ver, n->rpc.ssh_host.empty() ? std::string() : live_bytes);
+            }
+          }
+        }
+        recorder.create_branch(bname, from_id, /*do_checkout=*/true);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::ostringstream oss;
+        oss << "{\"ok\":true,\"branch\":\"" << store_json_esc(bname)
+            << "\",\"head\":\"" << store_json_esc(from_id)
+            << "\",\"sync_ms\":" << std::fixed << std::setprecision(2) << ms << "}";
+        return oss.str();
+      }
       if (path == "/api/checkpoints/checkout") {
         auto extract_s = [&](const std::string& key) -> std::string {
           std::string pat = "\"" + key + "\":\"";
@@ -744,9 +784,12 @@ int main(int argc, char** argv) {
         };
         std::string cid = extract_s("id");
         std::string br = extract_s("branch");
+        if (cid.empty() && !br.empty()) {
+          (void)recorder.resolve_branch_tip(br, cid);
+        }
         std::string lbytes, orig_br;
         if (cid.empty() || !recorder.load_checkpoint_bytes(cid, lbytes, orig_br)) {
-          return "{\"ok\":false,\"error\":\"checkpoint not found\"}";
+          return "{\"ok\":false,\"error\":\"checkpoint or branch not found\"}";
         }
         auto t0 = std::chrono::steady_clock::now();
         if (!lbytes.empty()) {

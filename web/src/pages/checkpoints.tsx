@@ -1,4 +1,4 @@
-import { Check, GitBranch, GitCommitHorizontal, HardDrive, RotateCcw } from "lucide-react";
+import { Check, GitBranch, GitBranchPlus, GitCommitHorizontal, HardDrive, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
@@ -26,11 +26,18 @@ interface CheckpointNode {
   ts_ms: number;
 }
 
+interface BranchRef {
+  name: string;
+  head: string;
+  active: boolean;
+}
+
 interface CheckpointDagResponse {
   head: string;
   branch: string;
   base_model: string;
   base_size_mb: number;
+  branches?: BranchRef[];
   nodes: CheckpointNode[];
 }
 
@@ -46,7 +53,7 @@ const LANE_COLORS = [
 export function CheckpointsPage() {
   const [dag, setDag] = useState<CheckpointDagResponse | null>(null);
   const [selectedId, setSelectedId] = useState<string>("");
-  const [newBranch, setNewBranch] = useState<string>("");
+  const [branchName, setBranchName] = useState<string>("");
   const [note, setNote] = useState<string>("");
   const [busy, setBusy] = useState(false);
 
@@ -105,12 +112,38 @@ export function CheckpointsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, branch: branch || "" }),
       });
-      const res = (await r.json()) as { ok?: boolean; head?: string; sync_ms?: number; error?: string };
+      const res = (await r.json()) as { ok?: boolean; head?: string; branch?: string; sync_ms?: number; error?: string };
       if (res.ok) {
-        toast.success(`Switched HEAD -> ${res.head} (${res.sync_ms ?? 0}ms binary LoRA sync)`);
+        toast.success(`Checkout ${res.branch ? `${res.branch} @ ` : ""}${res.head} (${res.sync_ms ?? 0}ms LoRA sync)`);
         await load();
       } else {
         toast.error(res.error || "Checkout failed");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateBranch = async (fromId?: string) => {
+    const name = branchName.trim();
+    if (!name) {
+      toast.error("Branch name is required");
+      return;
+    }
+    setBusy(true);
+    try {
+      const r = await fetch("/api/checkpoints/branch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, from: fromId || selected?.id || dag?.head || "" }),
+      });
+      const res = (await r.json()) as { ok?: boolean; branch?: string; head?: string; sync_ms?: number; error?: string };
+      if (res.ok) {
+        toast.success(`Switched to new branch '${res.branch}' at ${res.head} (${res.sync_ms ?? 0}ms)`);
+        setBranchName("");
+        await load();
+      } else {
+        toast.error(res.error || "Create branch failed");
       }
     } finally {
       setBusy(false);
@@ -128,13 +161,12 @@ export function CheckpointsPage() {
       const r = await fetch("/api/checkpoints/commit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ branch: newBranch.trim() || dag?.branch || "main", message: msg }),
+        body: JSON.stringify({ branch: dag?.branch || "main", message: msg }),
       });
       const res = (await r.json()) as { ok?: boolean; id?: string; branch?: string; error?: string };
       if (res.ok) {
         toast.success(`Committed ${res.id} on branch ${res.branch}`);
         setNote("");
-        setNewBranch("");
         setSelectedId(res.id || "");
         await load();
       } else {
@@ -173,11 +205,23 @@ export function CheckpointsPage() {
           title={`LoRA Checkpoint DAG (${dag?.nodes.length ?? 0} patches)`}
           actions={
             <div className="flex flex-wrap items-center gap-1.5">
-              {layout.branches.map(([b, lane]) => (
-                <span key={b} className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                  <span className="size-2 rounded-full" style={{ backgroundColor: LANE_COLORS[lane % LANE_COLORS.length] }} />
-                  {b}
-                </span>
+              {(dag?.branches ?? layout.branches.map(([name]) => ({ name, head: "", active: name === dag?.branch }))).map((b, idx) => (
+                <button
+                  key={b.name}
+                  type="button"
+                  disabled={busy || b.active}
+                  onClick={() => void handleCheckout(b.head, b.name)}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10px] transition-colors",
+                    b.active
+                      ? "border-emerald-500/50 bg-emerald-500/10 font-semibold text-foreground"
+                      : "cursor-pointer text-muted-foreground hover:bg-muted",
+                  )}
+                  title={b.active ? `Active branch (${b.head})` : `Checkout branch ${b.name}`}
+                >
+                  <span className="size-2 rounded-full" style={{ backgroundColor: LANE_COLORS[idx % LANE_COLORS.length] }} />
+                  {b.name}
+                </button>
               ))}
             </div>
           }
@@ -337,14 +381,23 @@ export function CheckpointsPage() {
             )}
           </Panel>
 
-          <Panel title="Commit Checkpoint">
-            <div className="space-y-2.5">
+          <Panel title={`New Branch (from ${selected?.id ?? dag?.head ?? "HEAD"})`}>
+            <div className="flex items-center gap-2">
               <Input
-                placeholder={`Branch (default: ${dag?.branch ?? "main"}, e.g. exp/looped-v3)`}
-                value={newBranch}
-                onChange={(e) => setNewBranch(e.target.value)}
-                className="h-8 text-xs font-mono"
+                placeholder="e.g. exp/gpqa-web-rl"
+                value={branchName}
+                onChange={(e) => setBranchName(e.target.value)}
+                className="h-8 flex-1 font-mono text-xs"
               />
+              <Button size="sm" variant="secondary" disabled={busy || !branchName.trim()} onClick={() => void handleCreateBranch(selected?.id)}>
+                <GitBranchPlus className="mr-1.5 size-3.5" />
+                Branch &amp; Switch
+              </Button>
+            </div>
+          </Panel>
+
+          <Panel title={`Commit on ${dag?.branch ?? "main"}`}>
+            <div className="space-y-2.5">
               <Input
                 placeholder="Commit message (required, e.g. Before GPQA web-search RL)"
                 value={note}
