@@ -1,4 +1,4 @@
-import { Camera, Check, GitBranch, GitCommitHorizontal, HardDrive, RotateCcw } from "lucide-react";
+import { Check, GitBranch, GitCommitHorizontal, HardDrive, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
@@ -117,21 +117,28 @@ export function CheckpointsPage() {
     }
   };
 
-  const handleCreateCheckpoint = async () => {
+  const handleCommit = async () => {
+    const msg = note.trim();
+    if (!msg) {
+      toast.error("Commit message is required");
+      return;
+    }
     setBusy(true);
     try {
-      const r = await fetch("/api/checkpoints/create", {
+      const r = await fetch("/api/checkpoints/commit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ branch: newBranch.trim() || dag?.branch || "main", note: note.trim() || "Manual LoRA checkpoint" }),
+        body: JSON.stringify({ branch: newBranch.trim() || dag?.branch || "main", message: msg }),
       });
-      const res = (await r.json()) as { ok?: boolean; id?: string; branch?: string };
+      const res = (await r.json()) as { ok?: boolean; id?: string; branch?: string; error?: string };
       if (res.ok) {
-        toast.success(`Saved checkpoint ${res.id} on branch ${res.branch}`);
+        toast.success(`Committed ${res.id} on branch ${res.branch}`);
         setNote("");
         setNewBranch("");
         setSelectedId(res.id || "");
         await load();
+      } else {
+        toast.error(res.error || "Commit failed");
       }
     } finally {
       setBusy(false);
@@ -330,23 +337,23 @@ export function CheckpointsPage() {
             )}
           </Panel>
 
-          <Panel title="Create Checkpoint / Fork Branch">
+          <Panel title="Commit Checkpoint">
             <div className="space-y-2.5">
               <Input
-                placeholder={`Branch name (default: ${dag?.branch ?? "main"}, e.g. exp/looped-v3)`}
+                placeholder={`Branch (default: ${dag?.branch ?? "main"}, e.g. exp/looped-v3)`}
                 value={newBranch}
                 onChange={(e) => setNewBranch(e.target.value)}
                 className="h-8 text-xs font-mono"
               />
               <Input
-                placeholder="Checkpoint note (e.g. Before GPQA web-search RL)"
+                placeholder="Commit message (required, e.g. Before GPQA web-search RL)"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
                 className="h-8 text-xs"
               />
-              <Button size="sm" className="w-full" disabled={busy} onClick={() => void handleCreateCheckpoint()}>
-                <Camera className="mr-1.5 size-3.5" />
-                Save Current GPU Checkpoint
+              <Button size="sm" className="w-full" disabled={busy || !note.trim()} onClick={() => void handleCommit()}>
+                <GitCommitHorizontal className="mr-1.5 size-3.5" />
+                Commit
               </Button>
             </div>
           </Panel>

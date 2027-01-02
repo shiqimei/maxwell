@@ -769,7 +769,7 @@ int main(int argc, char** argv) {
             << "\",\"sync_ms\":" << std::fixed << std::setprecision(2) << ms << "}";
         return oss.str();
       }
-      if (path == "/api/checkpoints/create" || path == "/api/checkpoints") {
+      if (path == "/api/checkpoints/commit" || path == "/api/checkpoints/create" || path == "/api/checkpoints") {
         auto extract_s = [&](const std::string& key) -> std::string {
           std::string pat = "\"" + key + "\":\"";
           size_t p = body.find(pat);
@@ -779,14 +779,20 @@ int main(int argc, char** argv) {
           return (e != std::string::npos) ? body.substr(s, e - s) : "";
         };
         std::string br = extract_s("branch");
-        std::string note = extract_s("note");
+        std::string msg = extract_s("message");
+        if (msg.empty()) msg = extract_s("note");
+        size_t a = msg.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) {
+          return "{\"ok\":false,\"error\":\"commit message is required\"}";
+        }
+        size_t b = msg.find_last_not_of(" \t\r\n");
+        msg = msg.substr(a, b - a + 1);
         if (br.empty()) br = recorder.current_branch();
-        if (note.empty()) note = "Manual LoRA checkpoint";
         std::string lbytes = trainer.jarvis.get_lora_bin();
         std::string cid = recorder.record_checkpoint(
             "", recorder.current_head(), br, lbytes,
             telemetry.last_loss.load(), telemetry.last_kl_base.load(), telemetry.last_entropy.load(),
-            telemetry.audit_passed.load(), telemetry.audit_total.load(), "checkpoint", note);
+            telemetry.audit_passed.load(), telemetry.audit_total.load(), "checkpoint", msg);
         return "{\"ok\":true,\"id\":\"" + cid + "\",\"branch\":\"" + br + "\"}";
       }
       if (path == "/api/queue/clear") {
