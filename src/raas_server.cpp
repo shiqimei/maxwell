@@ -769,7 +769,7 @@ int main(int argc, char** argv) {
             << "\",\"sync_ms\":" << std::fixed << std::setprecision(2) << ms << "}";
         return oss.str();
       }
-      if (path == "/api/checkpoints/snapshot") {
+      if (path == "/api/checkpoints/create" || path == "/api/checkpoints") {
         auto extract_s = [&](const std::string& key) -> std::string {
           std::string pat = "\"" + key + "\":\"";
           size_t p = body.find(pat);
@@ -781,13 +781,13 @@ int main(int argc, char** argv) {
         std::string br = extract_s("branch");
         std::string note = extract_s("note");
         if (br.empty()) br = recorder.current_branch();
-        if (note.empty()) note = "Manual LoRA diff snapshot";
+        if (note.empty()) note = "Manual LoRA checkpoint";
         std::string lbytes = trainer.jarvis.get_lora_bin();
         std::string cid = recorder.next_ckpt_id();
         recorder.record_checkpoint(
             cid, recorder.current_head(), br, lbytes,
             telemetry.last_loss.load(), telemetry.last_kl_base.load(), telemetry.last_entropy.load(),
-            telemetry.audit_passed.load(), telemetry.audit_total.load(), "snapshot", note);
+            telemetry.audit_passed.load(), telemetry.audit_total.load(), "checkpoint", note);
         return "{\"ok\":true,\"id\":\"" + cid + "\",\"branch\":\"" + br + "\"}";
       }
       if (path == "/api/queue/clear") {

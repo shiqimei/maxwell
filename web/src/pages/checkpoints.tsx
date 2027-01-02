@@ -117,17 +117,17 @@ export function CheckpointsPage() {
     }
   };
 
-  const handleSnapshot = async () => {
+  const handleCreateCheckpoint = async () => {
     setBusy(true);
     try {
-      const r = await fetch("/api/checkpoints/snapshot", {
+      const r = await fetch("/api/checkpoints/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ branch: newBranch.trim() || dag?.branch || "main", note: note.trim() || "Manual LoRA diff snapshot" }),
+        body: JSON.stringify({ branch: newBranch.trim() || dag?.branch || "main", note: note.trim() || "Manual LoRA checkpoint" }),
       });
       const res = (await r.json()) as { ok?: boolean; id?: string; branch?: string };
       if (res.ok) {
-        toast.success(`Saved LoRA diff patch ${res.id} on branch ${res.branch}`);
+        toast.success(`Saved checkpoint ${res.id} on branch ${res.branch}`);
         setNote("");
         setNewBranch("");
         setSelectedId(res.id || "");
@@ -330,7 +330,7 @@ export function CheckpointsPage() {
             )}
           </Panel>
 
-          <Panel title="Snapshot / Fork New Branch">
+          <Panel title="Create Checkpoint / Fork Branch">
             <div className="space-y-2.5">
               <Input
                 placeholder={`Branch name (default: ${dag?.branch ?? "main"}, e.g. exp/looped-v3)`}
@@ -339,14 +339,14 @@ export function CheckpointsPage() {
                 className="h-8 text-xs font-mono"
               />
               <Input
-                placeholder="Commit note (e.g. Before GPQA web-search RL)"
+                placeholder="Checkpoint note (e.g. Before GPQA web-search RL)"
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
                 className="h-8 text-xs"
               />
-              <Button size="sm" className="w-full" disabled={busy} onClick={() => void handleSnapshot()}>
+              <Button size="sm" className="w-full" disabled={busy} onClick={() => void handleCreateCheckpoint()}>
                 <Camera className="mr-1.5 size-3.5" />
-                Save Current GPU LoRA Diff Patch
+                Save Current GPU Checkpoint
               </Button>
             </div>
           </Panel>
