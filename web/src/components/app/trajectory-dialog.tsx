@@ -1,7 +1,7 @@
 // Trial trajectory inspector — layout follows grok2api's request-audit detail dialog.
 // Long trajectories (up to 200 turns) are virtualised so only visible steps are rendered.
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Check, ChevronLeft, ChevronRight, Copy, CornerDownRight, ExternalLink, Globe, Search, TerminalSquare } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, CornerDownRight, Compass, ExternalLink, Globe, TerminalSquare } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { ErrorState, Hint, LoadingState, tone } from "@/components/app/common";
@@ -418,9 +418,8 @@ function WebSearchCall({ query, step: s }: { query: string; step: Step }) {
   const hits = useMemo(() => parseSearch(s.stdout), [s.stdout]);
   return (
     <div className="space-y-1.5">
-      <Label icon={<Search className="size-3.5" />} copy={query}>{t("traj.webSearch")}</Label>
+      <Label icon={<Compass className="size-3.5" />} copy={query}>{t("traj.webSearch")}</Label>
       <div className="flex items-center gap-2 rounded-md bg-muted px-3 py-2 text-[13px]">
-        <Search className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="break-words">{query}</span>
       </div>
       {s.stderr ? (
@@ -475,7 +474,6 @@ function WebFetchCall({ url, step: s }: { url: string; step: Step }) {
         className="flex min-w-0 items-center gap-2 rounded-md bg-muted px-3 py-2 text-[13px] transition-colors hover:bg-muted/70"
         title={url}
       >
-        <Globe className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="shrink-0">{host}</span>
         <span className="truncate text-muted-foreground">{path}</span>
         <ExternalLink className="ml-auto size-3.5 shrink-0 text-muted-foreground" />
