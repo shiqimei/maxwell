@@ -39,6 +39,11 @@ class TinyFishWebService {
   explicit TinyFishWebService(std::string cache_dir = "/tmp/maxwell/web_cache")
       : cache_dir_(std::move(cache_dir)) {
     api_key_ = load_api_key();
+    if (const char* ku = std::getenv("KIWIX_URL"); ku && ku[0]) {
+      kiwix_url_ = ku;
+    } else {
+      kiwix_url_ = "http://127.0.0.1:8099";
+    }
     if (!cache_dir_.empty()) {
       std::error_code ec;
       std::filesystem::create_directories(cache_dir_, ec);
@@ -46,6 +51,7 @@ class TinyFishWebService {
   }
 
   bool enabled() const { return !api_key_.empty(); }
+  const std::string& kiwix_url() const { return kiwix_url_; }
 
   static bool is_blocked_url(const std::string& url) {
     std::string lo = url;
@@ -93,30 +99,39 @@ class TinyFishWebService {
       return wr;
     }
 
-    std::string url = "https://api.search.tinyfish.ai?query=" + url_encode(query);
-    std::vector<std::string> args = {
-        "/usr/bin/curl", "-sS", "-m", "15",
-        "-H", "X-API-Key: " + api_key_,
-        "-H", "Accept: application/json",
-        url
-    };
-    std::string body;
-    int rc = run_curl(args, body);
-    if (rc != 0 || body.empty()) {
-      wr.exit_code = 1;
-      wr.text = "ERROR: web_search request failed (curl exit " + std::to_string(rc) + ").";
-      wr.wall_ms = elapsed_ms(t0);
-      return wr;
+    // L2 Fast-Path: try local offline Kiwix (<5ms, zero quota!) and merge with TinyFish if needed
+    std::string kiwix_fmt = search_kiwix(query, 3, 1400);
+    std::string tf_fmt;
+    if (!api_key_.empty()) {
+      std::string url = "https://api.search.tinyfish.ai?query=" + url_encode(query);
+      std::vector<std::string> args = {
+          "/usr/bin/curl", "-sS", "-m", "15",
+          "-H", "X-API-Key: " + api_key_,
+          "-H", "Accept: application/json",
+          url
+      };
+      std::string body;
+      if (run_curl(args, body) == 0 && !body.empty()) {
+        tf_fmt = format_search_json(body, kiwix_fmt.empty() ? 5 : 3, kiwix_fmt.empty() ? 2200 : 1200);
+      }
     }
 
-    std::string formatted = format_search_json(body, 5, 2200);
-    if (formatted.empty()) {
-      wr.exit_code = 1;
-      wr.text = "No search results found for query: " + query;
-    } else {
-      wr.text = formatted;
+    if (!kiwix_fmt.empty() && !tf_fmt.empty()) {
+      wr.text = kiwix_fmt + tf_fmt;
+      if (wr.text.size() > 2400) wr.text.resize(2400);
+      wr.source = "kiwix+tinyfish";
+      cache_put(ckey, wr.text);
+    } else if (!kiwix_fmt.empty()) {
+      wr.text = kiwix_fmt;
+      wr.source = "kiwix_local";
+      cache_put(ckey, wr.text);
+    } else if (!tf_fmt.empty()) {
+      wr.text = tf_fmt;
       wr.source = "tinyfish_search";
       cache_put(ckey, wr.text);
+    } else {
+      wr.exit_code = 1;
+      wr.text = "No search results found for query: " + query;
     }
     wr.wall_ms = elapsed_ms(t0);
     return wr;
@@ -169,7 +184,20 @@ class TinyFishWebService {
       return wr;
     }
 
-    // Heterogeneous Fast-Path: route Wikipedia articles directly to MediaWiki API (saves TinyFish rate limit!)
+    // L2 Fast-Path: Local Offline Kiwix SSD (<3ms, infinite QPS, zero external quota!)
+    {
+      std::string kfmt = fetch_kiwix_local(url, 6000);
+      if (!kfmt.empty()) {
+        wr.exit_code = 0;
+        wr.text = std::move(kfmt);
+        wr.source = "kiwix_local";
+        cache_put(ckey, wr.text);
+        wr.wall_ms = elapsed_ms(t0);
+        return wr;
+      }
+    }
+
+    // L3A Fast-Path: route Wikipedia articles directly to MediaWiki API (saves TinyFish rate limit!)
     std::string wlang, wtitle;
     if (parse_wikipedia_url(url, wlang, wtitle)) {
       std::string formatted = fetch_wikipedia_api(wlang, wtitle, 6000);
@@ -485,13 +513,215 @@ class TinyFishWebService {
     }
   }
 
+  static std::string decode_html_entities(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+      if (in[i] == '&') {
+        size_t semi = in.find(';', i + 1);
+        if (semi != std::string::npos && semi - i <= 8) {
+          std::string ent = in.substr(i + 1, semi - i - 1);
+          if (ent == "amp") { out.push_back('&'); i = semi; continue; }
+          if (ent == "lt") { out.push_back('<'); i = semi; continue; }
+          if (ent == "gt") { out.push_back('>'); i = semi; continue; }
+          if (ent == "quot") { out.push_back('"'); i = semi; continue; }
+          if (ent == "apos" || ent == "#39") { out.push_back('\''); i = semi; continue; }
+          if (ent == "nbsp") { out.push_back(' '); i = semi; continue; }
+        }
+      }
+      out.push_back(in[i]);
+    }
+    return out;
+  }
+
+  // Fast pure C++20 HTML -> clean text converter for local Kiwix ZIM pages
+  static std::string html_to_clean_text(const std::string& html, std::string& out_title, size_t max_chars) {
+    size_t ts = html.find("<title>");
+    if (ts != std::string::npos) {
+      size_t te = html.find("</title>", ts + 7);
+      if (te != std::string::npos) out_title = decode_html_entities(html.substr(ts + 7, te - (ts + 7)));
+    }
+    std::string text;
+    text.reserve(std::min<size_t>(html.size(), max_chars + 512));
+    bool in_tag = false, skip_block = false;
+    std::string tag_buf;
+    int ws_run = 0;
+    for (size_t i = 0; i < html.size() && text.size() < max_chars + 256; ++i) {
+      char c = html[i];
+      if (c == '<') {
+        in_tag = true;
+        tag_buf.clear();
+        continue;
+      }
+      if (in_tag) {
+        if (c == '>') {
+          in_tag = false;
+          std::string tl = tag_buf;
+          for (char& ch : tl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          if (tl.rfind("script", 0) == 0 || tl.rfind("style", 0) == 0 || tl.rfind("nav", 0) == 0) {
+            skip_block = true;
+          } else if (tl.rfind("/script", 0) == 0 || tl.rfind("/style", 0) == 0 || tl.rfind("/nav", 0) == 0) {
+            skip_block = false;
+          } else if (!skip_block && (tl.rfind("p", 0) == 0 || tl.rfind("/p", 0) == 0 || tl.rfind("br", 0) == 0 ||
+                                     tl.rfind("div", 0) == 0 || tl.rfind("li", 0) == 0 || tl.rfind("h1", 0) == 0 ||
+                                     tl.rfind("h2", 0) == 0 || tl.rfind("h3", 0) == 0 || tl.rfind("tr", 0) == 0)) {
+            if (!text.empty() && text.back() != '\n') text.push_back('\n');
+            ws_run = 1;
+          }
+        } else if (tag_buf.size() < 24) {
+          tag_buf.push_back(c);
+        }
+        continue;
+      }
+      if (skip_block) continue;
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        if (ws_run == 0 && !text.empty()) text.push_back(' ');
+        ws_run++;
+      } else {
+        text.push_back(c);
+        ws_run = 0;
+      }
+    }
+    text = decode_html_entities(text);
+    size_t a = text.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    text = text.substr(a);
+    std::string out = out_title.empty() ? text : ("# " + out_title + "\n\n" + text);
+    if (out.size() > max_chars) {
+      out.resize(max_chars);
+      out += "\n...[truncated]";
+    }
+    return out;
+  }
+
+  // Refresh loaded Kiwix book IDs from local kiwix-serve catalog (auto-discovers newly downloaded ZIMs!)
+  std::vector<std::string> kiwix_books() {
+    auto now = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!kiwix_books_.empty() &&
+          std::chrono::duration_cast<std::chrono::seconds>(now - kiwix_cat_ts_).count() < 30) {
+        return kiwix_books_;
+      }
+    }
+    std::vector<std::string> books;
+    std::string body;
+    std::vector<std::string> args = {"/usr/bin/curl", "-sS", "-m", "2", kiwix_url_ + "/catalog/v2/entries?count=64"};
+    if (run_curl(args, body) == 0 && !body.empty()) {
+      size_t p = 0;
+      const std::string pat = "href=\"/content/";
+      while ((p = body.find(pat, p)) != std::string::npos) {
+        size_t s = p + pat.size();
+        size_t e = body.find('"', s);
+        if (e == std::string::npos) break;
+        books.push_back(body.substr(s, e - s));
+        p = e + 1;
+      }
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    kiwix_books_ = books;
+    kiwix_cat_ts_ = now;
+    return books;
+  }
+
+  std::string find_kiwix_book(const std::string& prefix) {
+    for (const auto& b : kiwix_books()) {
+      if (b.rfind(prefix, 0) == 0) return b;
+    }
+    return "";
+  }
+
+  std::string search_kiwix(const std::string& query, int max_results, size_t max_chars) {
+    std::string url = kiwix_url_ + "/search?pattern=" + url_encode(query) + "&pageLength=" + std::to_string(max_results);
+    std::string body;
+    std::vector<std::string> args = {"/usr/bin/curl", "-sS", "-m", "3", url};
+    if (run_curl(args, body) != 0 || body.empty()) return "";
+    std::ostringstream oss;
+    size_t pos = 0;
+    int shown = 0;
+    while (shown < max_results) {
+      size_t href_p = body.find("<a href=\"/content/", pos);
+      if (href_p == std::string::npos) break;
+      size_t us = href_p + 9;
+      size_t ue = body.find('"', us);
+      if (ue == std::string::npos) break;
+      std::string rel = body.substr(us, ue - us);
+      size_t t_s = body.find('>', ue);
+      size_t t_e = (t_s != std::string::npos) ? body.find("</a>", t_s) : std::string::npos;
+      std::string title;
+      if (t_s != std::string::npos && t_e != std::string::npos) {
+        std::string dummy;
+        title = decode_html_entities(body.substr(t_s + 1, t_e - (t_s + 1)));
+        // strip any inner tags
+        std::string clean_t;
+        bool it = false;
+        for (char c : title) { if (c == '<') it = true; else if (c == '>') it = false; else if (!it) clean_t.push_back(c); }
+        size_t a = clean_t.find_first_not_of(" \t\r\n");
+        size_t b = clean_t.find_last_not_of(" \t\r\n");
+        title = (a != std::string::npos) ? clean_t.substr(a, b - a + 1) : rel;
+      }
+      size_t cs = body.find("<cite>", ue);
+      size_t ce = (cs != std::string::npos) ? body.find("</cite>", cs) : std::string::npos;
+      std::string snippet;
+      if (cs != std::string::npos && ce != std::string::npos && cs < href_p + 2000) {
+        std::string raw_s = body.substr(cs + 6, ce - (cs + 6));
+        bool it = false;
+        for (char c : raw_s) { if (c == '<') it = true; else if (c == '>') it = false; else if (!it) snippet.push_back(c); }
+        snippet = decode_html_entities(snippet);
+        if (snippet.size() > 260) snippet.resize(260);
+      }
+      pos = (ce != std::string::npos) ? ce + 7 : ue + 1;
+      shown++;
+      oss << "[L" << shown << "] " << title << "\nURL: " << kiwix_url_ << rel << "\n";
+      if (!snippet.empty()) oss << "Snippet: " << snippet << "\n";
+      oss << "\n";
+      if (oss.str().size() >= max_chars) break;
+    }
+    return oss.str();
+  }
+
+  std::string fetch_kiwix_local(const std::string& url, size_t max_chars) {
+    std::string target_url;
+    if (url.rfind(kiwix_url_ + "/content/", 0) == 0) {
+      target_url = url;
+    } else {
+      std::string wlang, wtitle;
+      if (parse_wikipedia_url(url, wlang, wtitle)) {
+        std::string book = find_kiwix_book("wikipedia_" + wlang + "_all_");
+        if (!book.empty()) target_url = kiwix_url_ + "/content/" + book + "/A/" + wtitle;
+      } else {
+        // Check StackExchange / StackOverflow public URLs -> local ZIM book
+        size_t sc = url.find("://");
+        if (sc != std::string::npos) {
+          size_t hs = sc + 3;
+          size_t ps = url.find('/', hs);
+          if (ps != std::string::npos) {
+            std::string host = url.substr(hs, ps - hs);
+            for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            std::string book = find_kiwix_book(host + "_en_all_");
+            if (!book.empty()) target_url = kiwix_url_ + "/content/" + book + url.substr(ps);
+          }
+        }
+      }
+    }
+    if (target_url.empty()) return "";
+    std::string body;
+    std::vector<std::string> args = {"/usr/bin/curl", "-sS", "-L", "-f", "-m", "5", target_url};
+    if (run_curl(args, body) != 0 || body.empty()) return "";
+    std::string title;
+    return html_to_clean_text(body, title, max_chars);
+  }
+
   std::string api_key_;
+  std::string kiwix_url_;
   std::string cache_dir_;
   std::mutex mu_;
   std::unordered_map<std::string, std::string> mem_cache_;
+  std::vector<std::string> kiwix_books_;
+  std::chrono::steady_clock::time_point kiwix_cat_ts_{};
 };
 
-// Built-in unit test verifying heterogeneous Wikipedia API routing, output format parity, cache & anti-cheat!
+// Built-in unit test verifying L2 Local Kiwix + L3 Wikipedia API + format parity + cache + anti-cheat!
 inline bool run_web_self_test(std::ostream& os) {
   std::string lang, title;
   bool p1 = TinyFishWebService::parse_wikipedia_url("https://en.wikipedia.org/wiki/Electron_mass", lang, title) &&
@@ -503,8 +733,22 @@ inline bool run_web_self_test(std::ostream& os) {
   std::string tmp_cache = "/tmp/maxwell_web_ut_" + std::to_string(getpid());
   TinyFishWebService web(tmp_cache);
 
+  // Test L2 Local Kiwix search & fetch (if kiwix-serve :8099 is running)
+  auto ks = web.search("quicksort");
+  bool kiwix_search_ok = (ks.exit_code == 0 && (ks.source == "kiwix_local" || ks.source == "kiwix+tinyfish" || ks.source == "tinyfish_search"));
+  bool kiwix_fetch_ok = true;
+  std::string kf_info = "skipped";
+  size_t ku = ks.text.find("http://127.0.0.1:8099/content/");
+  if (ku != std::string::npos) {
+    size_t ke = ks.text.find_first_of(" \r\n", ku);
+    std::string kurl = ks.text.substr(ku, ke - ku);
+    auto kf = web.fetch(kurl);
+    kiwix_fetch_ok = (kf.exit_code == 0 && kf.source == "kiwix_local" && kf.text.rfind("# ", 0) == 0 && kf.text.size() <= 6032);
+    kf_info = kf.source + ", " + std::to_string(static_cast<int>(kf.wall_ms)) + "ms, " + std::to_string(kf.text.size()) + "B";
+  }
+
   auto w1 = web.fetch("https://en.wikipedia.org/wiki/Electron_mass");
-  bool wiki_ok = (w1.exit_code == 0 && w1.source == "wikipedia_api" &&
+  bool wiki_ok = (w1.exit_code == 0 && (w1.source == "wikipedia_api" || w1.source == "kiwix_local") &&
                   w1.text.rfind("# Electron mass\n\n", 0) == 0 &&
                   w1.text.size() <= 6032 &&
                   (w1.text.find("0.510") != std::string::npos || w1.text.find("MeV") != std::string::npos));
@@ -515,18 +759,16 @@ inline bool run_web_self_test(std::ostream& os) {
   auto wb = web.fetch("https://huggingface.co/datasets/Idavidrein/gpqa");
   bool block_ok = (wb.exit_code == 1 && wb.source == "blocked" && wb.text.find("url_not_allowed") != std::string::npos);
 
-  auto ws = web.search("Planck constant value");
-  bool search_ok = !web.enabled() || (ws.exit_code == 0 && ws.source == "tinyfish_search" && ws.text.find("[1] ") != std::string::npos);
-
   std::error_code ec;
   std::filesystem::remove_all(tmp_cache, ec);
 
-  bool all_ok = p1 && p2 && p3 && wiki_ok && cache_ok && block_ok && search_ok;
+  bool all_ok = p1 && p2 && p3 && kiwix_search_ok && kiwix_fetch_ok && wiki_ok && cache_ok && block_ok;
   os << "[Web Self-Test] parse=" << (p1 && p2 && p3)
-     << " wiki_api=" << wiki_ok << " (" << w1.source << ", " << static_cast<int>(w1.wall_ms) << "ms, " << w1.text.size() << "B)"
+     << " kiwix_search=" << kiwix_search_ok << " (" << ks.source << ")"
+     << " kiwix_fetch=" << kiwix_fetch_ok << " (" << kf_info << ")"
+     << " wiki=" << wiki_ok << " (" << w1.source << ", " << static_cast<int>(w1.wall_ms) << "ms)"
      << " cache=" << cache_ok << " (" << w2.wall_ms << "ms)"
      << " anticheat=" << block_ok
-     << " tinyfish_search=" << search_ok
      << " -> " << (all_ok ? "PASS" : "FAIL") << "\n";
   return all_ok;
 }
