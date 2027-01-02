@@ -288,10 +288,10 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
               t.is_solvable = (cols[2] != "0");
               t.is_eval = true;   // ZERO-LEAKAGE EVAL LANE!
               t.priority = 0;     // Highest priority!
-              t.temp = 0.0f;      // Deterministic greedy Pass@1
+              t.temp = 0.6f;      // Official thinking-model eval temperature (prevents T=0 greedy <think> loops!)
               t.max_turns = 200;  // Frontier long-horizon budget (guarded by 3x consecutive Loop Guard!)
-              t.max_new_t1 = 32768;  // Full Frontier 32K thinking/output budget unlocked by Paged KV Cache!
-              t.max_new_tn = 16384;
+              t.max_new_t1 = 4096;  // 4K per turn (Paged KV supports full 131K multi-turn context without loop runaway!)
+              t.max_new_tn = 4096;
               t.prompt_text = b64_decode(cols[3]);
               t.system_prompt = sys_prompt;
               t.tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a bash command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]";
@@ -304,6 +304,18 @@ static void run_tcp_server(int port, TaskQueue& tq, ReplayQueue& rq, SandboxServ
             tq.push_batch(std::move(etasks));
             std::fprintf(fp, "OK ENQUEUED %zu\n", cnt);
           }
+          std::fflush(fp);
+        } else if (cmd == "SET_LOOP") {
+          int lp = 1, ls = 26, le = 34, lskv = 0;
+          float la = 0.5f;
+          iss >> lp >> ls >> le >> la >> lskv;
+          auto sys_pref_ids = tok.encode("<s><|im_start|>system\n" + sys_prompt + "<|im_end|>\n<|im_start|>user\n", false);
+          std::lock_guard<std::mutex> lk(nodes_mu);
+          for (auto* n : nodes) {
+            n->rpc.set_loop(lp, ls, le, la, lskv != 0);
+            if (!sys_prompt.empty()) (void)n->rpc.prefix_warm(sys_pref_ids);
+          }
+          std::fprintf(fp, "OK LOOP passes=%d L%d..%d alpha=%.3f shared_kv=%d\n", lp, ls, le - 1, la, lskv);
           std::fflush(fp);
         } else if (cmd == "STATS") {
           double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -344,6 +356,11 @@ int main(int argc, char** argv) {
   int jarvis_slots = 32;
   int mini_slots = 16;
   int tick_steps = 16;
+  int loop_passes = 1;
+  int loop_start = 26;
+  int loop_end = 34;
+  float loop_alpha = 0.5f;
+  bool loop_shared_kv = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -362,6 +379,11 @@ int main(int argc, char** argv) {
     else if (a == "--jarvis-slots" && i + 1 < argc) jarvis_slots = std::stoi(argv[++i]);
     else if (a == "--mini-slots" && i + 1 < argc) mini_slots = std::stoi(argv[++i]);
     else if (a == "--tick" && i + 1 < argc) tick_steps = std::stoi(argv[++i]);
+    else if (a == "--loop-passes" && i + 1 < argc) loop_passes = std::stoi(argv[++i]);
+    else if (a == "--loop-start" && i + 1 < argc) loop_start = std::stoi(argv[++i]);
+    else if (a == "--loop-end" && i + 1 < argc) loop_end = std::stoi(argv[++i]);
+    else if (a == "--loop-alpha" && i + 1 < argc) loop_alpha = std::stof(argv[++i]);
+    else if (a == "--loop-shared-kv") loop_shared_kv = true;
     else if (a == "--checkpoint-dir" && i + 1 < argc) ckpt_dir = argv[++i];
     else if (a == "--no-checkpoint") ckpt_dir.clear();
     else if (a == "--resume") resume = true;
@@ -477,6 +499,12 @@ int main(int argc, char** argv) {
       std::cout << "  [Maxwell-Resume] Restored best_policy.safetensors (v" << rs.policy_ver
                 << ", " << (rs.lora_bytes.size() / 1024) << " KB) from " << ckpt.dir() << "\n" << std::flush;
     }
+  }
+
+  // Apply initial Looped Transformer configuration (if --loop-passes > 1) before Prefix-KV Warm!
+  if (loop_passes > 1) {
+    jarvis->set_loop(loop_passes, loop_start, loop_end, loop_alpha, loop_shared_kv);
+    if (mini) mini->set_loop(loop_passes, loop_start, loop_end, loop_alpha, loop_shared_kv);
   }
 
   // Pre-warm shared SYS_PROMPT Prefix-KV only when a non-empty system prompt is configured

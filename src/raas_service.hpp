@@ -379,6 +379,13 @@ class WorkerRPC {
     expect_ok("SET_KL_BETA");
   }
 
+  void set_loop(int passes, int start, int end, float alpha, bool shared_kv) {
+    std::lock_guard<std::mutex> lk(gpu_mu);
+    std::fprintf(to_child_, "SET_LOOP %d %d %d %.4f %d\n", passes, start, end, alpha, shared_kv ? 1 : 0);
+    std::fflush(to_child_);
+    expect_ok("SET_LOOP");
+  }
+
   RlooStepOut step_rloo_batch(const std::vector<std::vector<int>>& seqs, const std::vector<int>& plens,
                               const std::vector<float>& advs, float lr = 1.2e-5f,
                               const std::vector<std::vector<uint8_t>>& masks = {},
