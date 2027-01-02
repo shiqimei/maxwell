@@ -106,6 +106,7 @@ class SessionManager {
       : store_dir_(std::move(store_dir)) {
     std::error_code ec;
     std::filesystem::create_directories(store_dir_, ec);
+    load_existing_sessions();
   }
 
   static int64_t now_ms() {
@@ -132,6 +133,10 @@ class SessionManager {
     std::filesystem::create_directories(s.work_dir, ec);
     sessions_[s.id] = s;
     order_.push_back(s.id);
+    if (!store_dir_.empty()) {
+      std::ofstream sf(store_dir_ + "/" + s.id + ".json");
+      if (sf) sf << serialize_session_locked(s);
+    }
     return s;
   }
 
@@ -141,6 +146,7 @@ class SessionManager {
     if (it == sessions_.end()) return false;
     std::error_code ec;
     if (!it->second.work_dir.empty()) std::filesystem::remove_all(it->second.work_dir, ec);
+    if (!store_dir_.empty()) std::filesystem::remove(store_dir_ + "/" + id + ".json", ec);
     sessions_.erase(it);
     order_.erase(std::remove(order_.begin(), order_.end(), id), order_.end());
     return true;
@@ -538,6 +544,122 @@ class SessionManager {
   }
 
  private:
+  static std::string j_str(const std::string& js, const std::string& key) {
+    std::string pat = "\"" + key + "\":\"";
+    size_t p = js.find(pat);
+    if (p == std::string::npos) return "";
+    size_t q = p + pat.size();
+    std::string out;
+    while (q < js.size()) {
+      char c = js[q++];
+      if (c == '"') break;
+      if (c == '\\' && q < js.size()) {
+        char e = js[q++];
+        switch (e) {
+          case '"': out.push_back('"'); break;
+          case '\\': out.push_back('\\'); break;
+          case 'n': out.push_back('\n'); break;
+          case 'r': out.push_back('\r'); break;
+          case 't': out.push_back('\t'); break;
+          default: out.push_back(e); break;
+        }
+      } else {
+        out.push_back(c);
+      }
+    }
+    return out;
+  }
+
+  static double j_num(const std::string& js, const std::string& key) {
+    std::string pat = "\"" + key + "\":";
+    size_t p = js.find(pat);
+    if (p == std::string::npos) return 0.0;
+    try { return std::stod(js.substr(p + pat.size())); } catch (...) { return 0.0; }
+  }
+
+  static std::vector<std::string> j_obj_array(const std::string& js, const std::string& key) {
+    std::vector<std::string> res;
+    std::string pat = "\"" + key + "\":[";
+    size_t p = js.find(pat);
+    if (p == std::string::npos) return res;
+    p += pat.size();
+    while (p < js.size()) {
+      while (p < js.size() && (js[p] == ' ' || js[p] == ',' || js[p] == '\n' || js[p] == '\r' || js[p] == '\t')) p++;
+      if (p >= js.size() || js[p] == ']') break;
+      if (js[p] != '{') { p++; continue; }
+      size_t start = p;
+      int depth = 0;
+      bool in_s = false;
+      while (p < js.size()) {
+        char c = js[p++];
+        if (in_s) {
+          if (c == '\\' && p < js.size()) p++;
+          else if (c == '"') in_s = false;
+        } else {
+          if (c == '"') in_s = true;
+          else if (c == '{') depth++;
+          else if (c == '}' && --depth == 0) break;
+        }
+      }
+      res.push_back(js.substr(start, p - start));
+    }
+    return res;
+  }
+
+  void load_existing_sessions() {
+    if (store_dir_.empty()) return;
+    std::error_code ec;
+    std::vector<ChatSession> loaded;
+    for (const auto& entry : std::filesystem::directory_iterator(store_dir_, ec)) {
+      if (!entry.is_regular_file()) continue;
+      std::string fn = entry.path().filename().string();
+      if (fn.rfind("sess_", 0) != 0 || fn.size() < 10 || fn.compare(fn.size() - 5, 5, ".json") != 0) continue;
+      std::ifstream ifs(entry.path());
+      if (!ifs) continue;
+      std::string js((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+      if (js.empty()) continue;
+      ChatSession s;
+      s.id = j_str(js, "id");
+      if (s.id.empty()) continue;
+      s.title = j_str(js, "title");
+      s.work_dir = j_str(js, "work_dir");
+      s.checkpoint_id = j_str(js, "checkpoint_id");
+      s.branch = j_str(js, "branch");
+      s.created_ms = static_cast<int64_t>(j_num(js, "created_ms"));
+      s.updated_ms = static_cast<int64_t>(j_num(js, "updated_ms"));
+      for (const auto& mjs : j_obj_array(js, "messages")) {
+        SessionMessage m;
+        m.role = j_str(mjs, "role");
+        m.thinking = j_str(mjs, "thinking");
+        m.content = j_str(mjs, "content");
+        m.checkpoint_id = j_str(mjs, "checkpoint_id");
+        m.tokens = static_cast<int>(j_num(mjs, "tokens"));
+        m.wall_ms = j_num(mjs, "wall_ms");
+        m.ts_ms = static_cast<int64_t>(j_num(mjs, "ts_ms"));
+        for (const auto& tjs : j_obj_array(mjs, "tools")) {
+          SessionToolTrace tr;
+          tr.call_id = j_str(tjs, "callId");
+          tr.name = j_str(tjs, "name");
+          tr.arg = j_str(tjs, "arg");
+          tr.exit_code = static_cast<int>(j_num(tjs, "exit_code"));
+          tr.output = j_str(tjs, "output");
+          tr.wall_ms = j_num(tjs, "wall_ms");
+          m.tools.push_back(std::move(tr));
+        }
+        s.messages.push_back(std::move(m));
+      }
+      loaded.push_back(std::move(s));
+    }
+    std::sort(loaded.begin(), loaded.end(), [](const ChatSession& a, const ChatSession& b) {
+      return a.updated_ms < b.updated_ms;
+    });
+    for (auto& s : loaded) {
+      std::string sid = s.id;
+      sessions_[sid] = std::move(s);
+      order_.push_back(std::move(sid));
+    }
+  }
+
   std::string serialize_session_locked(const ChatSession& s) const {
     std::string run_st = "idle";
     if (!s.active_run_id.empty()) {
