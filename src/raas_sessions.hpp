@@ -252,23 +252,20 @@ class SessionManager {
     std::thread([this, run, sid, work_dir, history_copy = std::move(history_copy),
                  sys_prompt, &tok, &worker, &sb, ckpt_id, max_steps, temp]() mutable {
       auto t0 = std::chrono::steady_clock::now();
-      std::vector<int> prompt_ids;
-      {
-        std::ostringstream conv;
-        for (size_t i = 0; i < history_copy.size(); ++i) {
-          const auto& m = history_copy[i];
-          if (i + 1 == history_copy.size()) {
-            if (i == 0) {
-              prompt_ids = tok.apply_chat_template(sys_prompt, m.content, /*enable_thinking=*/true);
-            } else {
-              conv << m.content;
-              prompt_ids = tok.apply_chat_template(sys_prompt, conv.str(), /*enable_thinking=*/true);
-            }
-          } else {
-            conv << "[" << m.role << "]: " << m.content << "\n\n";
-          }
-        }
+    // Build exact native MiniCPM5-2B multi-turn chat template (<|im_start|>user / <|im_start|>assistant)!
+    std::vector<int> prompt_ids;
+    {
+      std::ostringstream tpl;
+      tpl << "<s>";
+      if (!sys_prompt.empty()) {
+        tpl << "<|im_start|>system\n" << sys_prompt << "<|im_end|>\n";
       }
+      for (const auto& m : history_copy) {
+        tpl << "<|im_start|>" << m.role << "\n" << m.content << "<|im_end|>\n";
+      }
+      tpl << "<|im_start|>assistant\n<think>\n";
+      prompt_ids = tok.encode(tpl.str(), false);
+    }
 
       SessionMessage am;
       am.role = "assistant";
@@ -317,7 +314,7 @@ class SessionManager {
             }
           };
 
-          auto out_ids = worker.gen_prefix_stream(prompt_ids, 1024, temp, on_tok);
+          auto out_ids = worker.gen_prefix_stream(prompt_ids, 4096, temp, on_tok);
           total_gen_toks += static_cast<int>(out_ids.size());
           std::string raw = tok.decode(out_ids, /*skip_special=*/false);
           for (const char* sp : {"<|im_end|>", "</s>", "<|endoftext|>"}) {
@@ -325,13 +322,18 @@ class SessionManager {
             if (p != std::string::npos) raw.resize(p);
           }
 
-          std::string step_think, step_vis = raw;
+          std::string step_think, step_vis;
           size_t te = raw.rfind("</think>");
           if (te != std::string::npos) {
             size_t ts = raw.find("<think>");
             size_t a = (ts != std::string::npos) ? (ts + 7) : 0;
             if (te > a) step_think = raw.substr(a, te - a);
             step_vis = raw.substr(te + 8);
+          } else {
+            // Generation hit max_new before closing </think> -> keep it in thinking, not raw content!
+            size_t ts = raw.find("<think>");
+            step_think = (ts != std::string::npos) ? raw.substr(ts + 7) : raw;
+            step_vis = "(Thinking hit max token limit before final answer.)";
           }
           auto trim = [](std::string s) {
             size_t a = s.find_first_not_of(" \t\r\n");
