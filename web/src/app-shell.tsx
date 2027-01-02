@@ -1,5 +1,5 @@
 // App shell — mirrors grok2api's app-shell (224px sidebar, 1280px content column, mobile sheet).
-import { Boxes, Database, FlaskConical, GitBranch, Languages, LayoutDashboard, ListChecks, Menu, PanelLeftClose, Play, type LucideIcon } from "lucide-react";
+import { Boxes, Database, FlaskConical, GitBranch, Languages, LayoutDashboard, ListChecks, Menu, Play, type LucideIcon } from "lucide-react";
 import { Suspense, useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 
@@ -12,7 +12,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { usePipeline } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { ChatList } from "@/lib/chats";
-import { SidebarProvider, useMainSidebar } from "@/lib/sidebar";
 import { duration } from "@/lib/format";
 import { useI18n, type Key } from "@/lib/i18n";
 
@@ -66,7 +65,6 @@ function SidebarBody({ onNavigate }: { onNavigate?: () => void }) {
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
   const chats = pathname.startsWith("/sessions");
-  const nav = useMainSidebar();
 
   // Switching back to RL returns to whichever RL page was open last.
   useEffect(() => {
@@ -92,16 +90,6 @@ function SidebarBody({ onNavigate }: { onNavigate?: () => void }) {
             <TabsTrigger value="rl" className="flex-1">{t("nav.rl")}</TabsTrigger>
           </TabsList>
         </Tabs>
-        {chats && !onNavigate ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon" className="size-8 shrink-0 rounded-full text-sidebar-foreground/70 hover:text-sidebar-foreground" onClick={nav.toggle} aria-label={t("shell.hideSidebar")}>
-                <PanelLeftClose className="size-4" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{t("shell.hideSidebar")}</TooltipContent>
-          </Tooltip>
-        ) : null}
       </div>
       <nav className="mt-5 min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2" aria-label={chats ? t("nav.chats") : t("nav.rl")}>
         {chats ? <ChatList onNavigate={onNavigate} /> : <NavLinks onNavigate={onNavigate} />}
@@ -155,9 +143,7 @@ function SidebarFooter() {
 
 export function AppShell() {
   return (
-    <SidebarProvider>
-      <Shell />
-    </SidebarProvider>
+    <Shell />
   );
 }
 
@@ -166,18 +152,16 @@ function Shell() {
   const [mobileOpen, setMobileOpen] = useState(false);
   // Chat fills the viewport; every other page keeps the roomy document padding.
   const fullHeight = useLocation().pathname.startsWith("/sessions");
-  // Only the chat page offers the collapse toggle, so only it honours the preference.
-  const collapsed = useMainSidebar().collapsed && fullHeight;
   return (
     <div className="min-h-screen bg-background">
-      <aside className={cn("fixed inset-y-0 left-0 z-30 hidden h-screen w-[224px] flex-col overflow-hidden border-r border-sidebar-border bg-sidebar px-3 py-6", !collapsed && "lg:flex")}>
+      <aside className="fixed inset-y-0 left-0 z-30 hidden h-screen w-[224px] flex-col overflow-hidden border-r border-sidebar-border bg-sidebar px-3 py-6 lg:flex">
         <SidebarBody />
         <div className="relative z-10 mt-4 shrink-0 bg-sidebar pt-4">
           <SidebarFooter />
         </div>
       </aside>
 
-      <div className={cn("flex min-h-screen flex-col", !collapsed && "lg:pl-[224px]")}>
+      <div className="flex min-h-screen flex-col lg:pl-[224px]">
         <header className="sticky top-0 z-40 flex h-12 items-center justify-between border-b bg-background px-4 lg:hidden">
           <Button variant="ghost" size="icon" className="size-8" aria-label={t("nav.open")} onClick={() => setMobileOpen(true)}>
             <Menu className="size-4" />

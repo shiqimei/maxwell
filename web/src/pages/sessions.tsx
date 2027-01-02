@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Check, ChevronRight, Compass, Copy, Globe, Loader2, PanelLeftOpen, SquarePen, Sigma, Square, TerminalSquare, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, ChevronRight, Compass, Copy, Globe, Loader2, SquarePen, Sigma, Square, TerminalSquare, Trash2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
@@ -23,7 +23,6 @@ import {
 import { cn } from "@/lib/cn";
 import { compact, duration } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { useMainSidebar } from "@/lib/sidebar";
 import { LAST_CHAT_KEY, pendingAbort, setPending, useChatNav, usePending, useRemoveChat, type Pending } from "@/lib/chats";
 
 const toolIcon = (name: string) => (name === "web_search" ? Compass : name === "web_fetch" ? Globe : TerminalSquare);
@@ -235,7 +234,6 @@ export function SessionsPage() {
   const list = useSessions();
   const session = useSession(id);
   const ckpts = useCheckpoints();
-  const nav = useMainSidebar();
 
   const [draft, setDraft] = useState("");
   const [selectedCkpt, setSelectedCkpt] = useState<string>("");
@@ -392,15 +390,7 @@ export function SessionsPage() {
   }
 
   return (
-    <div className="relative flex h-[calc(100dvh-3rem)] [font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,system-ui,sans-serif] lg:h-dvh">
-      {nav.collapsed ? (
-        <span className="absolute left-3 top-4 z-10 hidden lg:block">
-          <IconAction hint={t("shell.showSidebar")} onClick={nav.toggle} className="rounded-full">
-            <PanelLeftOpen className="size-4" />
-          </IconAction>
-        </span>
-      ) : null}
-
+    <div className="flex h-[calc(100dvh-3rem)] [font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,system-ui,sans-serif] lg:h-dvh">
       {/* Conversation */}
       <section className="flex min-w-0 flex-1 flex-col">
         {/* Below lg the sidebar (with the chat list) is behind the menu, so name the chat here. */}

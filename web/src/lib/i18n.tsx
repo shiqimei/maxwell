@@ -105,8 +105,6 @@ const en = {
   "ss.send": "Send",
   "ss.notFound": "This chat no longer exists.",
   "ss.toBottom": "Jump to latest",
-  "shell.hideSidebar": "Hide navigation",
-  "shell.showSidebar": "Show navigation",
   "nav.open": "Open navigation",
   "lang.switch": "中文",
 
@@ -464,8 +462,6 @@ const zh: Record<Key, string> = {
   "ss.send": "发送",
   "ss.notFound": "这段对话已经不存在了。",
   "ss.toBottom": "跳到最新",
-  "shell.hideSidebar": "收起导航栏",
-  "shell.showSidebar": "展开导航栏",
   "nav.open": "打开导航",
   "lang.switch": "English",
 
