@@ -754,23 +754,11 @@ class RolloutNode {
       }
       sl.state = State::IN_SANDBOX;
       if (tc.name == "web_search") {
-        if (++sl.web_search_uses > 8) {
-          std::promise<ExecResult> pr;
-          ExecResult er; er.exit_code = 1; er.stderr_str = "ERROR: web_search max_uses (8) exceeded for this episode.";
-          pr.set_value(std::move(er));
-          sl.bash_fut = pr.get_future();
-        } else {
-          sl.bash_fut = sb_.submit_web_search(tc.arg);
-        }
+        sl.web_search_uses++;
+        sl.bash_fut = sb_.submit_web_search(tc.arg);
       } else if (tc.name == "web_fetch") {
-        if (++sl.web_fetch_uses > 5) {
-          std::promise<ExecResult> pr;
-          ExecResult er; er.exit_code = 1; er.stderr_str = "ERROR: web_fetch max_uses (5) exceeded for this episode.";
-          pr.set_value(std::move(er));
-          sl.bash_fut = pr.get_future();
-        } else {
-          sl.bash_fut = sb_.submit_web_fetch(tc.arg);
-        }
+        sl.web_fetch_uses++;
+        sl.bash_fut = sb_.submit_web_fetch(tc.arg);
       } else {
         sl.bash_fut = sb_.submit_exec(sl.wd, tc.arg);
       }
