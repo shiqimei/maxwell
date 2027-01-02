@@ -22,7 +22,7 @@ import {
   type SessionTool,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { duration, num, relativeTime } from "@/lib/format";
+import { duration, num } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useMainSidebar } from "@/lib/sidebar";
 
@@ -231,7 +231,7 @@ function Hero({ branch, disabled, onPick }: { branch: string; disabled: boolean;
 }
 
 export function SessionsPage() {
-  const { t, lang } = useI18n();
+  const { t } = useI18n();
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
   const id = params.get("id");
@@ -377,7 +377,7 @@ export function SessionsPage() {
       <aside className="hidden w-60 shrink-0 flex-col px-3 py-6 md:flex">
         <div className="flex items-center gap-1">
           <span className="hidden lg:inline-flex">
-            <IconAction hint={nav.collapsed ? t("shell.showSidebar") : t("shell.hideSidebar")} onClick={nav.toggle}>
+            <IconAction hint={nav.collapsed ? t("shell.showSidebar") : t("shell.hideSidebar")} onClick={nav.toggle} className="rounded-full">
               {nav.collapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
             </IconAction>
           </span>
@@ -405,11 +405,9 @@ export function SessionsPage() {
                     s.id === id ? "bg-foreground/[0.07] text-foreground" : "text-foreground/80 hover:bg-foreground/[0.04] hover:text-foreground",
                   )}
                 >
-                  <button type="button" onClick={() => open(s.id)} className="flex w-full items-baseline gap-2 px-2.5 py-2 text-left">
+                  <button type="button" onClick={() => open(s.id)} className="flex w-full items-center gap-2 px-2.5 py-2 text-left group-hover:pr-8">
                     <span className="min-w-0 flex-1 truncate text-[13px]">{name}</span>
-                    <span className={cn("shrink-0 text-[11px] tabular-nums text-muted-foreground", !busy && "group-hover:invisible")}>
-                      {busy ? <Loader2 className="size-3 animate-spin" /> : relativeTime(s.updated_ms, lang)}
-                    </span>
+                    {busy ? <Loader2 className="size-3 shrink-0 animate-spin text-muted-foreground" /> : null}
                   </button>
                   {!busy ? (
                     <ConfirmAction
