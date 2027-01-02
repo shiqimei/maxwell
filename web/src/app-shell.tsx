@@ -1,5 +1,5 @@
 // App shell — mirrors grok2api's app-shell (224px sidebar, 1280px content column, mobile sheet).
-import { Boxes, Database, FlaskConical, GitBranch, Languages, LayoutDashboard, ListChecks, Menu, Play, type LucideIcon } from "lucide-react";
+import { Boxes, Database, FlaskConical, GitBranch, Languages, LayoutDashboard, ListChecks, Menu, MessageSquareTerminal, Play, type LucideIcon } from "lucide-react";
 import { Suspense, useState } from "react";
 import { Link, NavLink, Outlet } from "react-router-dom";
 
@@ -21,6 +21,7 @@ const navigation: { href: string; label: Key; icon: LucideIcon }[] = [
   { href: "/evals", label: "nav.evals", icon: FlaskConical },
   { href: "/tasks", label: "nav.tasks", icon: Boxes },
   { href: "/datasets", label: "nav.datasets", icon: Database },
+  { href: "/sessions", label: "nav.sessions", icon: MessageSquareTerminal },
 ];
 
 function NavLinks({ onNavigate }: { onNavigate?: () => void }) {

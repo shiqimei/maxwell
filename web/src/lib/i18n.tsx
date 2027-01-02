@@ -70,6 +70,7 @@ const en = {
   "nav.evals": "Evals",
   "nav.tasks": "Tasks",
   "nav.datasets": "Datasets",
+  "nav.sessions": "Sessions",
   "nav.open": "Open navigation",
   "lang.switch": "中文",
 
@@ -392,6 +393,7 @@ const zh: Record<Key, string> = {
   "nav.evals": "评测",
   "nav.tasks": "题目",
   "nav.datasets": "数据集",
+  "nav.sessions": "会话",
   "nav.open": "打开导航",
   "lang.switch": "English",
 

@@ -28,6 +28,7 @@
 #include "raas_queue.hpp"
 #include "raas_sandbox.hpp"
 #include "raas_service.hpp"
+#include "raas_sessions.hpp"
 #include "tokenizer.hpp"
 
 using namespace mrl::raas;
@@ -557,6 +558,7 @@ int main(int argc, char** argv) {
   auditor.evaluate_and_gate("r0_base", "");
 
   std::unique_ptr<OpenAIHttpServer> http_srv;
+  SessionManager session_mgr(ckpt_dir.empty() ? "/tmp/maxwell/sessions" : (ckpt_dir + "/sessions"));
   PipelineHistory history;
   if (http_port > 0) {
     std::vector<WorkerRPC*> http_workers = {jarvis.get()};
@@ -626,6 +628,13 @@ int main(int argc, char** argv) {
       }
       if (path == "/api/checkpoints") {
         return {"application/json", recorder.checkpoints_json()};
+      }
+      if (path == "/api/sessions") {
+        return {"application/json", session_mgr.list_json()};
+      }
+      if (path.rfind("/api/sessions/", 0) == 0) {
+        std::string sid = path.substr(14);
+        return {"application/json", session_mgr.session_json(sid)};
       }
       if (path == "/api/pipeline") {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
@@ -733,6 +742,35 @@ int main(int argc, char** argv) {
       return {"application/json", ""};
     });
     http_srv->set_post_api_callback([&](const std::string& path, const std::string& body) -> std::string {
+      if (path == "/api/sessions") {
+        auto extract_s = [&](const std::string& key) -> std::string {
+          std::string pat = "\"" + key + "\":\"";
+          size_t p = body.find(pat);
+          if (p == std::string::npos) return "";
+          size_t s = p + pat.size();
+          size_t e = body.find('"', s);
+          return (e != std::string::npos) ? body.substr(s, e - s) : "";
+        };
+        auto s = session_mgr.create_session(extract_s("title"), recorder.current_head(), recorder.current_branch());
+        return session_mgr.session_json(s.id);
+      }
+      if (path.rfind("/api/sessions/", 0) == 0) {
+        std::string rest = path.substr(14);
+        size_t sl = rest.find('/');
+        std::string sid = (sl == std::string::npos) ? rest : rest.substr(0, sl);
+        std::string act = (sl == std::string::npos) ? "" : rest.substr(sl + 1);
+        if (act == "delete") {
+          bool ok = session_mgr.delete_session(sid);
+          return ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"session not found\"}";
+        }
+        if (act == "messages") {
+          std::string content = http_json::extract_str_field(body, "content");
+          if (content.empty()) return "{\"error\":\"content is required\"}";
+          return session_mgr.send_message(
+              sid, content, SYS_PROMPT, tok, trainer.jarvis, sb,
+              recorder.current_head(), recorder.current_branch(), /*max_steps=*/6, /*temp=*/0.6f);
+        }
+      }
       if (path == "/api/checkpoints/branch") {
         // Git primitive: `git checkout -b <name> [from_id]` — create an independent experiment branch!
         auto extract_s = [&](const std::string& key) -> std::string {

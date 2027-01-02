@@ -19,6 +19,7 @@ const CheckpointsPage = lazy(() => import("@/pages/checkpoints").then((m) => ({ 
 const EvalsPage = lazy(() => import("@/pages/evals").then((m) => ({ default: m.EvalsPage })));
 const TasksPage = lazy(() => import("@/pages/tasks").then((m) => ({ default: m.TasksPage })));
 const DatasetsPage = lazy(() => import("@/pages/datasets").then((m) => ({ default: m.DatasetsPage })));
+const SessionsPage = lazy(() => import("@/pages/sessions").then((m) => ({ default: m.SessionsPage })));
 
 // Follow the OS appearance (grok2api's light/dark tokens are both defined in index.css).
 const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -46,6 +47,7 @@ const router = createBrowserRouter([
           { path: "/evals", element: <EvalsPage /> },
           { path: "/tasks", element: <TasksPage /> },
           { path: "/datasets", element: <DatasetsPage /> },
+          { path: "/sessions", element: <SessionsPage /> },
         ],
       },
     ],
