@@ -1,10 +1,10 @@
-import { ArrowDown, ArrowUp, Check, ChevronRight, Compass, Copy, Globe, Loader2, PanelLeftClose, PanelLeftOpen, SquarePen, Sigma, Square, TerminalSquare, Trash2 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { ArrowDown, ArrowUp, Check, ChevronRight, Compass, Copy, Globe, Loader2, PanelLeftOpen, SquarePen, Sigma, Square, TerminalSquare, Trash2 } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
-import { EmptyState, ErrorState, Hint, LoadingState } from "@/components/app/common";
+import { EmptyState, Hint, LoadingState } from "@/components/app/common";
 import { ConfirmAction } from "@/components/app/confirm-action";
 import { CollapsibleToolTrace, TrajectoryMarkdown } from "@/components/app/trajectory-dialog";
 import { Button } from "@/components/ui/button";
@@ -12,7 +12,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   createSession,
-  deleteSession,
   streamSessionMessage,
   useCheckpoints,
   useSession,
@@ -25,17 +24,7 @@ import { cn } from "@/lib/cn";
 import { compact, duration } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useMainSidebar } from "@/lib/sidebar";
-
-/** The turn being generated right now; `sid` is null until the first message of a new chat creates it. */
-type Pending = {
-  sid: string | null;
-  user: string;
-  think: string;
-  text: string;
-  tools: SessionTool[];
-  running: { name: string; arg: string } | null;
-  started: number;
-};
+import { LAST_CHAT_KEY, pendingAbort, setPending, useChatNav, usePending, useRemoveChat, type Pending } from "@/lib/chats";
 
 const toolIcon = (name: string) => (name === "web_search" ? Compass : name === "web_fetch" ? Globe : TerminalSquare);
 
@@ -238,24 +227,6 @@ function Hero({ branch, disabled, onPick }: { branch: string; disabled: boolean;
   );
 }
 
-/* The in-flight turn lives outside the component so it survives switching tabs:
- * the stream keeps running, and coming back shows it still "Working". */
-let pendingTurn: Pending | null = null;
-const pendingSubs = new Set<() => void>();
-const pendingAbort: { current: AbortController | null } = { current: null };
-function setPending(next: Pending | null | ((p: Pending | null) => Pending | null)) {
-  pendingTurn = typeof next === "function" ? next(pendingTurn) : next;
-  pendingSubs.forEach((f) => f());
-}
-const subscribePending = (f: () => void) => {
-  pendingSubs.add(f);
-  return () => void pendingSubs.delete(f);
-};
-const usePending = () => useSyncExternalStore(subscribePending, () => pendingTurn);
-
-/** Last chat the user had open, restored when they come back to the tab. */
-const LAST_KEY = "maxwell:session";
-
 export function SessionsPage() {
   const { t } = useI18n();
   const qc = useQueryClient();
@@ -278,11 +249,8 @@ export function SessionsPage() {
   const ckptNode = ckpts.data?.nodes.find((n) => n.id === effectiveCkpt);
   const abortRef = pendingAbort;
 
-  const open = (next: string | null) => {
-    // Choosing "New chat" (or deleting the open chat) is remembered too: coming back shows a fresh chat.
-    if (!next) localStorage.removeItem(LAST_KEY);
-    setParams(next ? { id: next } : {}, { replace: false });
-  };
+  const { open } = useChatNav();
+  const remove = useRemoveChat();
 
   const mounted = useRef(true);
   useEffect(() => {
@@ -294,7 +262,7 @@ export function SessionsPage() {
 
   // Remember whichever chat is open, however it was opened (list, picker, link).
   useEffect(() => {
-    if (id) localStorage.setItem(LAST_KEY, id);
+    if (id) localStorage.setItem(LAST_CHAT_KEY, id);
   }, [id]);
 
   // Arriving from the nav (no ?id): reopen the last chat, once the list confirms it still exists.
@@ -304,7 +272,7 @@ export function SessionsPage() {
       restored.current = true;
       return;
     }
-    const last = localStorage.getItem(LAST_KEY);
+    const last = localStorage.getItem(LAST_CHAT_KEY);
     if (!last) {
       restored.current = true;
       return;
@@ -312,7 +280,7 @@ export function SessionsPage() {
     if (!list.data) return;
     restored.current = true;
     if (list.data.some((x) => x.id === last)) setParams({ id: last }, { replace: true });
-    else localStorage.removeItem(LAST_KEY);
+    else localStorage.removeItem(LAST_CHAT_KEY);
   }, [id, list.data, setParams]);
 
   // Tick the "Working · Ns" counter.
@@ -365,7 +333,7 @@ export function SessionsPage() {
         patch(() => ({ sid }));
         // If the user already left the tab, don't rewrite another page's URL; just remember the chat.
         if (mounted.current) open(sid);
-        else localStorage.setItem(LAST_KEY, sid);
+        else localStorage.setItem(LAST_CHAT_KEY, sid);
       }
       const done = await streamSessionMessage(
         sid,
@@ -396,19 +364,7 @@ export function SessionsPage() {
     }
   };
 
-  const remove = async (sid: string) => {
-    try {
-      await deleteSession(sid);
-      toast.success(t("ss.deleted"));
-      qc.removeQueries({ queryKey: ["session", sid] });
-      void qc.invalidateQueries({ queryKey: ["sessions"] });
-      if (sid === id) open(null);
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e));
-    }
-  };
 
-  const sessions = list.data ?? [];
   const liveBranch = ckpts.data ? `${ckpts.data.branch} · ${ckpts.data.head}` : "—";
   const messages = data?.messages ?? [];
   // If the server already recorded the user's message (e.g. a refetch mid-turn), don't show it twice.
@@ -436,86 +392,20 @@ export function SessionsPage() {
   }
 
   return (
-    <div className="flex h-[calc(100dvh-3rem)] gap-4 [font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,system-ui,sans-serif] lg:h-dvh">
-      {/* Chat list, sitting flush against the main navigation */}
-      <aside className="hidden w-60 shrink-0 flex-col px-3 py-6 md:flex">
-        <div className="flex items-center gap-1">
-          <span className="hidden lg:inline-flex">
-            <IconAction hint={nav.collapsed ? t("shell.showSidebar") : t("shell.hideSidebar")} onClick={nav.toggle} className="rounded-full">
-              {nav.collapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
-            </IconAction>
-          </span>
-          <Button variant="secondary" size="sm" className="flex-1 justify-start gap-2" onClick={() => open(null)}>
-            <SquarePen className="size-3.5" />
-            {t("ss.new")}
-          </Button>
-        </div>
-        <nav className="-mx-1 mt-4 min-h-0 flex-1 space-y-0.5 overflow-y-auto px-1 pb-2">
-          {list.isError ? (
-            <ErrorState message={String(list.error)} onRetry={() => void list.refetch()} />
-          ) : !list.data ? (
-            <LoadingState className="min-h-24" />
-          ) : sessions.length === 0 ? (
-            <p className="px-2.5 py-2 text-[13px] text-muted-foreground">{t("ss.empty")}</p>
-          ) : (
-            sessions.map((s) => {
-              const busy = pending?.sid === s.id;
-              const name = s.title || t("ss.untitled");
-              return (
-                <div
-                  key={s.id}
-                  className={cn(
-                    "group relative rounded-md transition-colors",
-                    s.id === id ? "bg-foreground/[0.07] text-foreground" : "text-foreground/80 hover:bg-foreground/[0.04] hover:text-foreground",
-                  )}
-                >
-                  <button type="button" onClick={() => open(s.id)} className="flex w-full items-center gap-2 px-2.5 py-2 text-left group-hover:pr-8">
-                    <span className="min-w-0 flex-1 truncate text-[13px]">{name}</span>
-                    {busy ? <Loader2 className="size-3 shrink-0 animate-spin text-muted-foreground" /> : null}
-                  </button>
-                  {!busy ? (
-                    <ConfirmAction
-                      destructive
-                      title={t("ss.deleteTitle", { title: name })}
-                      description={t("ss.deleteBody")}
-                      confirmLabel={t("ss.delete")}
-                      onConfirm={() => void remove(s.id)}
-                      trigger={
-                        <button
-                          type="button"
-                          aria-label={t("ss.delete")}
-                          className="absolute right-1.5 top-1/2 hidden -translate-y-1/2 rounded p-1 text-muted-foreground transition-colors hover:text-destructive focus-visible:block group-hover:block"
-                        >
-                          <Trash2 className="size-3.5" />
-                        </button>
-                      }
-                    />
-                  ) : null}
-                </div>
-              );
-            })
-          )}
-        </nav>
-      </aside>
+    <div className="relative flex h-[calc(100dvh-3rem)] [font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,system-ui,sans-serif] lg:h-dvh">
+      {nav.collapsed ? (
+        <span className="absolute left-3 top-4 z-10 hidden lg:block">
+          <IconAction hint={t("shell.showSidebar")} onClick={nav.toggle} className="rounded-full">
+            <PanelLeftOpen className="size-4" />
+          </IconAction>
+        </span>
+      ) : null}
 
       {/* Conversation */}
       <section className="flex min-w-0 flex-1 flex-col">
-        {/* Narrow screens have no chat list, so a picker stands in for it (and names the chat). */}
-        <header className="flex shrink-0 items-center gap-2 px-5 pt-4 sm:px-8 md:hidden">
-          {sessions.length > 0 ? (
-            <Select value={id ?? ""} onValueChange={(v) => open(v)}>
-              <SelectTrigger className="h-8 min-w-0 flex-1 text-[13px]" aria-label={t("nav.sessions")}>
-                <SelectValue placeholder={t("ss.untitled")} />
-              </SelectTrigger>
-              <SelectContent>
-                {sessions.map((s) => (
-                  <SelectItem key={s.id} value={s.id} className="text-[13px]">{s.title || t("ss.untitled")}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          ) : (
-            <h1 className="flex-1 truncate text-base font-medium">{title}</h1>
-          )}
+        {/* Below lg the sidebar (with the chat list) is behind the menu, so name the chat here. */}
+        <header className="flex shrink-0 items-center gap-2 px-5 pt-4 sm:px-8 lg:hidden">
+          <h1 className="min-w-0 flex-1 truncate text-base font-medium">{title}</h1>
           <IconAction hint={t("ss.new")} onClick={() => open(null)}>
             <SquarePen className="size-4" />
           </IconAction>

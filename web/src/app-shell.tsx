@@ -1,21 +1,23 @@
 // App shell — mirrors grok2api's app-shell (224px sidebar, 1280px content column, mobile sheet).
-import { Boxes, Database, FlaskConical, GitBranch, Languages, LayoutDashboard, ListChecks, Menu, Play, SquareTerminal, type LucideIcon } from "lucide-react";
-import { Suspense, useState } from "react";
-import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import { Boxes, Database, FlaskConical, GitBranch, Languages, LayoutDashboard, ListChecks, Menu, PanelLeftClose, Play, type LucideIcon } from "lucide-react";
+import { Suspense, useEffect, useState } from "react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { LoadingState } from "@/components/app/common";
 import { TrajectoryDialog } from "@/components/app/trajectory-dialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { usePipeline } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import { ChatList } from "@/lib/chats";
 import { SidebarProvider, useMainSidebar } from "@/lib/sidebar";
 import { duration } from "@/lib/format";
 import { useI18n, type Key } from "@/lib/i18n";
 
+/** RL mode of the sidebar; Chats mode lists conversations instead (see ChatList). */
 const navigation: { href: string; label: Key; icon: LucideIcon }[] = [
-  { href: "/sessions", label: "nav.sessions", icon: SquareTerminal },
   { href: "/overview", label: "nav.overview", icon: LayoutDashboard },
   { href: "/trials", label: "nav.trials", icon: ListChecks },
   { href: "/jobs", label: "nav.jobs", icon: Play },
@@ -53,6 +55,58 @@ function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
         </NavLink>
       ))}
     </div>
+  );
+}
+
+const RL_PAGE_KEY = "maxwell:rl-page";
+
+/** One sidebar, two modes: Chats (the default landing) and RL (training pages). The mode follows the URL. */
+function SidebarBody({ onNavigate }: { onNavigate?: () => void }) {
+  const { t } = useI18n();
+  const navigate = useNavigate();
+  const { pathname, search } = useLocation();
+  const chats = pathname.startsWith("/sessions");
+  const nav = useMainSidebar();
+
+  // Switching back to RL returns to whichever RL page was open last.
+  useEffect(() => {
+    // Only real RL pages count ("/" is just a redirect to Chats).
+    if (navigation.some((n) => pathname.startsWith(n.href))) localStorage.setItem(RL_PAGE_KEY, pathname + search);
+  }, [pathname, search]);
+
+  return (
+    <>
+      <div className="flex shrink-0 items-center gap-1">
+        <Tabs
+          value={chats ? "chats" : "rl"}
+          onValueChange={(v) => {
+            const last = localStorage.getItem(RL_PAGE_KEY);
+            const rl = last && navigation.some((n) => last.startsWith(n.href)) ? last : "/overview";
+            navigate(v === "chats" ? "/sessions" : rl);
+            onNavigate?.();
+          }}
+          className="min-w-0 flex-1"
+        >
+          <TabsList className="w-full">
+            <TabsTrigger value="chats" className="flex-1">{t("nav.chats")}</TabsTrigger>
+            <TabsTrigger value="rl" className="flex-1">{t("nav.rl")}</TabsTrigger>
+          </TabsList>
+        </Tabs>
+        {chats && !onNavigate ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button variant="ghost" size="icon" className="size-8 shrink-0 rounded-full text-sidebar-foreground/70 hover:text-sidebar-foreground" onClick={nav.toggle} aria-label={t("shell.hideSidebar")}>
+                <PanelLeftClose className="size-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>{t("shell.hideSidebar")}</TooltipContent>
+          </Tooltip>
+        ) : null}
+      </div>
+      <nav className="mt-5 min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2" aria-label={chats ? t("nav.chats") : t("nav.rl")}>
+        {chats ? <ChatList onNavigate={onNavigate} /> : <NavLinks onNavigate={onNavigate} />}
+      </nav>
+    </>
   );
 }
 
@@ -117,12 +171,7 @@ function Shell() {
   return (
     <div className="min-h-screen bg-background">
       <aside className={cn("fixed inset-y-0 left-0 z-30 hidden h-screen w-[224px] flex-col overflow-hidden border-r border-sidebar-border bg-sidebar px-3 py-6", !collapsed && "lg:flex")}>
-        <div className="flex h-7 shrink-0 items-center px-2.5">
-          <Link to="/sessions" className="text-base font-semibold text-foreground">Maxwell</Link>
-        </div>
-        <nav className="mt-7 min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2" aria-label="Navigation">
-          <NavLinks />
-        </nav>
+        <SidebarBody />
         <div className="relative z-10 mt-4 shrink-0 bg-sidebar pt-4">
           <SidebarFooter />
         </div>
@@ -137,9 +186,9 @@ function Shell() {
           <span className="size-8" />
         </header>
         <Dialog open={mobileOpen} onOpenChange={setMobileOpen}>
-          <DialogContent className="left-0 top-0 flex h-dvh max-w-[224px] translate-x-0 translate-y-0 flex-col rounded-none bg-sidebar px-3 py-4">
-            <DialogTitle className="px-2.5 text-base">Maxwell</DialogTitle>
-            <nav className="mt-3 flex-1"><NavLinks onNavigate={() => setMobileOpen(false)} /></nav>
+          <DialogContent className="left-0 top-0 flex h-dvh max-w-[224px] translate-x-0 translate-y-0 flex-col rounded-none bg-sidebar px-3 pb-4 pt-12">
+            <DialogTitle className="sr-only">Maxwell</DialogTitle>
+            <SidebarBody onNavigate={() => setMobileOpen(false)} />
             <SidebarFooter />
           </DialogContent>
         </Dialog>
