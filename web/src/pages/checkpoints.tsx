@@ -82,7 +82,7 @@ export function CheckpointsPage() {
           </div>
 
           <div className="grid items-start gap-3 xl:grid-cols-[minmax(0,1fr)_380px]">
-            <Panel title={t("ck.history")} actions={tree ? <BranchLegend tree={tree} nodes={nodes} onPick={setSelectedId} /> : null}>
+            <Panel title={t("ck.history")}>
               {!tree ? (
                 <LoadingState />
               ) : !nodes.length ? (
@@ -92,9 +92,10 @@ export function CheckpointsPage() {
               )}
             </Panel>
 
-            <Panel title={t("ck.detail")}>
+            {/* The selected checkpoint's own name is the heading; no generic "Checkpoint" title above it. */}
+            <section className="rounded-lg bg-card p-4 sm:p-5">
               {!tree ? <LoadingState /> : selected ? <Detail tree={tree} node={selected} onBranched={setSelectedId} /> : <EmptyState message={t("ck.select")} />}
-            </Panel>
+            </section>
           </div>
         </>
       )}
@@ -107,28 +108,6 @@ function laneMap(tree: CheckpointTree, nodes: Checkpoint[]) {
   for (const b of tree.branches ?? []) if (!lanes.has(b.name)) lanes.set(b.name, lanes.size);
   for (const n of [...nodes].reverse()) if (!lanes.has(n.branch)) lanes.set(n.branch, lanes.size);
   return lanes;
-}
-
-function BranchLegend({ tree, nodes, onPick }: { tree: CheckpointTree; nodes: Checkpoint[]; onPick: (id: string) => void }) {
-  const { t } = useI18n();
-  const lanes = laneMap(tree, nodes);
-  const branches = tree.branches ?? [...lanes.keys()].map((name) => ({ name, head: "", active: name === tree.branch }));
-  return (
-    <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1 text-xs">
-      <Hint hint={t("ck.historyHint")} className="text-[11px] text-muted-foreground">{t("ck.nBranches", { n: branches.length })}</Hint>
-      {branches.map((b) => (
-        <button
-          key={b.name}
-          type="button"
-          onClick={() => b.head && onPick(b.head)}
-          className={cn("inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 transition-colors hover:bg-muted", b.active ? "font-medium text-foreground" : "text-muted-foreground")}
-        >
-          <span className={cn("size-2 rounded-full bg-current", LANES[(lanes.get(b.name) ?? 0) % LANES.length])} />
-          {b.name}
-        </button>
-      ))}
-    </div>
-  );
 }
 
 function HistoryList({ tree, nodes, selectedId, onSelect }: { tree: CheckpointTree; nodes: Checkpoint[]; selectedId: string | null; onSelect: (id: string) => void }) {
@@ -171,8 +150,7 @@ function HistoryList({ tree, nodes, selectedId, onSelect }: { tree: CheckpointTr
           const cls = n.status === "rolled_back" ? "text-destructive" : LANES[(lanes.get(n.branch) ?? 0) % LANES.length];
           return (
             <g key={n.id} className={cls}>
-              {n.is_head ? <circle cx={x(n)} cy={y(i)} r={8.5} fill="currentColor" fillOpacity={0.15} /> : null}
-              <circle cx={x(n)} cy={y(i)} r={4.5} fill={n.is_head ? "currentColor" : "var(--card)"} stroke="currentColor" strokeWidth={2} />
+              <circle cx={x(n)} cy={y(i)} r={n.is_head ? 5 : 4} fill={n.is_head ? "currentColor" : "var(--card)"} stroke="currentColor" strokeWidth={n.is_head ? 0 : 1.75} />
             </g>
           );
         })}
@@ -183,21 +161,17 @@ function HistoryList({ tree, nodes, selectedId, onSelect }: { tree: CheckpointTr
           const sel = n.id === selectedId;
           return (
             <li key={n.id}>
-              <button
-                type="button"
-                onClick={() => onSelect(n.id)}
-                style={{ height: ROW, paddingLeft: graphW + 4 }}
-                className={cn("flex w-full items-center gap-3 rounded-md pr-3 text-left transition-colors hover:bg-muted/60", sel && "bg-muted")}
-              >
+              <button type="button" onClick={() => onSelect(n.id)} style={{ height: ROW, paddingLeft: graphW }} className="group flex w-full text-left">
+                <div className={cn("flex h-full min-w-0 flex-1 items-center gap-3 rounded-md px-3 transition-colors group-hover:bg-muted/60", sel && "bg-muted group-hover:bg-muted")}>
                 <div className="min-w-0 flex-1">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span className="truncate text-[13px] font-medium">{titleOf(n, t("ck.baseBadge"))}</span>
                     {n.is_head ? <Badge variant="secondary" className={cn("h-5 shrink-0 px-1.5 text-[10px]", tone.success)}>{t("ck.liveBadge")}</Badge> : null}
                     {(refs.get(n.id) ?? []).map((r) => (
-                      <Badge key={r.name} variant="outline" className={cn("h-5 shrink-0 gap-1 px-1.5 text-[10px] font-normal", r.active && "font-medium")}>
+                      <span key={r.name} className={cn("inline-flex shrink-0 items-center gap-1 text-[11px]", r.active ? "text-foreground" : "text-muted-foreground")}>
                         <GitBranch className={cn("size-3", LANES[(lanes.get(r.name) ?? 0) % LANES.length])} />
                         {r.name}
-                      </Badge>
+                      </span>
                     ))}
                     {n.status === "rolled_back" ? <Badge variant="destructive" className="h-5 shrink-0 px-1.5 text-[10px]">{t("ck.rolledBack")}</Badge> : null}
                   </div>
@@ -208,8 +182,9 @@ function HistoryList({ tree, nodes, selectedId, onSelect }: { tree: CheckpointTr
                   </div>
                 </div>
                 <div className="hidden shrink-0 text-right text-[11px] tabular-nums text-muted-foreground sm:block">
-                  <div>{isBase(n) ? t("ck.baseBadge") : `${fmtMB(n.size_kb)} MB`}</div>
+                  {isBase(n) ? null : <div>{fmtMB(n.size_kb)} MB</div>}
                   <div className="mt-0.5">{t("ck.auditShort", { p: n.audit_passed, t: n.audit_total })}</div>
+                </div>
                 </div>
               </button>
             </li>
@@ -252,7 +227,7 @@ function Detail({ tree, node: n, onBranched }: { tree: CheckpointTree; node: Che
     <div className="space-y-4">
       <div>
         <div className="flex items-start justify-between gap-3">
-          <h3 className="text-[15px] font-medium leading-6">{title}</h3>
+          <h2 className="pt-1 text-[15px] font-medium leading-6">{title}</h2>
           {n.is_head ? <Badge variant="secondary" className={cn("shrink-0", tone.success)}>{t("ck.liveBadge")}</Badge> : null}
         </div>
         <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">{n.id}</p>
