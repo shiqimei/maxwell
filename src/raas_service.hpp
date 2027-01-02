@@ -1190,6 +1190,21 @@ class TrainerService {
     if (recorder) {
       recorder->record_train_step(policy_ver, st.train_s, sync_ms, st.avg_loss, st.avg_kl_base,
                                   st.avg_entropy, st.avg_clip_frac, fresh_samples, stale_dropped, zero_var_skipped);
+      int ap = telemetry ? telemetry->audit_passed.load() : 5;
+      int at = telemetry ? telemetry->audit_total.load() : 12;
+      if (mean_kl > 0.25f) {
+        recorder->record_checkpoint(
+            "v" + std::to_string(policy_ver) + "_rb" + std::to_string(kl_rollbacks),
+            recorder->current_head(), "rollback/kl", st.lora_bytes,
+            st.avg_loss, st.avg_kl_base, st.avg_entropy, ap, at,
+            "rolled_back", "KL spike auto-rollback (" + std::to_string(mean_kl) + " > 0.25)");
+      } else {
+        recorder->record_checkpoint(
+            "v" + std::to_string(policy_ver),
+            recorder->current_head(), recorder->current_branch(), st.lora_bytes,
+            st.avg_loss, st.avg_kl_base, st.avg_entropy, ap, at,
+            "active", "RLOO step v" + std::to_string(policy_ver) + " (" + std::to_string(fresh_samples) + " samples)");
+      }
     }
     return st;
   }

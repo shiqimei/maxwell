@@ -624,6 +624,9 @@ int main(int argc, char** argv) {
       if (path == "/api/train/history") {
         return {"application/json", recorder.train_history_json()};
       }
+      if (path == "/api/checkpoints") {
+        return {"application/json", recorder.checkpoints_json()};
+      }
       if (path == "/api/pipeline") {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
         std::lock_guard<std::mutex> lk(nodes_mu);
@@ -730,6 +733,66 @@ int main(int argc, char** argv) {
       return {"application/json", ""};
     });
     http_srv->set_post_api_callback([&](const std::string& path, const std::string& body) -> std::string {
+      if (path == "/api/checkpoints/checkout") {
+        auto extract_s = [&](const std::string& key) -> std::string {
+          std::string pat = "\"" + key + "\":\"";
+          size_t p = body.find(pat);
+          if (p == std::string::npos) return "";
+          size_t s = p + pat.size();
+          size_t e = body.find('"', s);
+          return (e != std::string::npos) ? body.substr(s, e - s) : "";
+        };
+        std::string cid = extract_s("id");
+        std::string br = extract_s("branch");
+        std::string lbytes, orig_br;
+        if (cid.empty() || !recorder.load_checkpoint_bytes(cid, lbytes, orig_br)) {
+          return "{\"ok\":false,\"error\":\"checkpoint not found\"}";
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        if (!lbytes.empty()) {
+          trainer.jarvis.put_lora_bin(lbytes);
+          trainer.jarvis.merge();
+        }
+        std::string live_bytes = trainer.jarvis.get_lora_bin();
+        {
+          std::lock_guard<std::mutex> lk(nodes_mu);
+          for (auto* n : nodes) {
+            if (n->healthy.load()) {
+              n->notify_new_lora_bytes(trainer.policy_ver, n->rpc.ssh_host.empty() ? std::string() : live_bytes);
+            }
+          }
+        }
+        recorder.set_head(cid, br.empty() ? orig_br : br);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::ostringstream oss;
+        oss << "{\"ok\":true,\"head\":\"" << cid << "\",\"branch\":\"" << (br.empty() ? orig_br : br)
+            << "\",\"sync_ms\":" << std::fixed << std::setprecision(2) << ms << "}";
+        return oss.str();
+      }
+      if (path == "/api/checkpoints/snapshot") {
+        auto extract_s = [&](const std::string& key) -> std::string {
+          std::string pat = "\"" + key + "\":\"";
+          size_t p = body.find(pat);
+          if (p == std::string::npos) return "";
+          size_t s = p + pat.size();
+          size_t e = body.find('"', s);
+          return (e != std::string::npos) ? body.substr(s, e - s) : "";
+        };
+        std::string br = extract_s("branch");
+        std::string note = extract_s("note");
+        if (br.empty()) br = recorder.current_branch();
+        if (note.empty()) note = "Manual LoRA diff snapshot";
+        std::string lbytes = trainer.jarvis.get_lora_bin();
+        auto ts = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count();
+        std::string cid = "snap_" + std::to_string(ts % 100000);
+        recorder.record_checkpoint(
+            cid, recorder.current_head(), br, lbytes,
+            telemetry.last_loss.load(), telemetry.last_kl_base.load(), telemetry.last_entropy.load(),
+            telemetry.audit_passed.load(), telemetry.audit_total.load(), "snapshot", note);
+        return "{\"ok\":true,\"id\":\"" + cid + "\",\"branch\":\"" + br + "\"}";
+      }
       if (path == "/api/queue/clear") {
         size_t cleared = tq.clear();
         return "{\"ok\":true,\"cleared\":" + std::to_string(cleared) + ",\"pending\":" + std::to_string(tq.pending()) + "}";

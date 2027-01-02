@@ -15,6 +15,7 @@ import "./index.css";
 const OverviewPage = lazy(() => import("@/pages/overview").then((m) => ({ default: m.OverviewPage })));
 const TrialsPage = lazy(() => import("@/pages/trials").then((m) => ({ default: m.TrialsPage })));
 const JobsPage = lazy(() => import("@/pages/jobs").then((m) => ({ default: m.JobsPage })));
+const CheckpointsPage = lazy(() => import("@/pages/checkpoints").then((m) => ({ default: m.CheckpointsPage })));
 const EvalsPage = lazy(() => import("@/pages/evals").then((m) => ({ default: m.EvalsPage })));
 const TasksPage = lazy(() => import("@/pages/tasks").then((m) => ({ default: m.TasksPage })));
 const DatasetsPage = lazy(() => import("@/pages/datasets").then((m) => ({ default: m.DatasetsPage })));
@@ -41,6 +42,7 @@ const router = createBrowserRouter([
           { path: "/", element: <OverviewPage /> },
           { path: "/trials", element: <TrialsPage /> },
           { path: "/jobs", element: <JobsPage /> },
+          { path: "/checkpoints", element: <CheckpointsPage /> },
           { path: "/evals", element: <EvalsPage /> },
           { path: "/tasks", element: <TasksPage /> },
           { path: "/datasets", element: <DatasetsPage /> },

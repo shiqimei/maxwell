@@ -87,7 +87,11 @@ class FlightRecorder {
       std::filesystem::create_directories(dir_, ec);
       traj_path_ = dir_ + "/trajectories.jsonl";
       train_path_ = dir_ + "/train_log.jsonl";
+      ckpt_dir_ = dir_ + "/checkpoints";
+      ckpt_dag_path_ = ckpt_dir_ + "/dag.jsonl";
+      std::filesystem::create_directories(ckpt_dir_, ec);
       load_from_disk();
+      load_checkpoints();
     }
   }
 
@@ -459,6 +463,147 @@ class FlightRecorder {
         << "}\n";
   }
 
+  // ---- Git-like LoRA Diff-Patch Checkpoint DAG ----
+  struct CheckpointNode {
+    std::string id;
+    std::string parent_id;
+    std::string branch = "main";
+    std::string sha = "00000000";
+    std::string base_model = "MiniCPM5-2B";
+    size_t size_kb = 0;
+    float loss = 0.0f;
+    float kl_base = 0.0f;
+    float entropy = 0.0f;
+    int audit_passed = 5;
+    int audit_total = 12;
+    std::string status = "active";  // "base", "active", "rolled_back", "snapshot"
+    std::string note;
+    int64_t ts_ms = 0;
+  };
+
+  std::string current_head() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return head_id_;
+  }
+
+  std::string current_branch() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return head_branch_;
+  }
+
+  std::string record_checkpoint(const std::string& id, const std::string& parent_id,
+                                const std::string& branch, const std::string& lora_bytes,
+                                float loss, float kl_base, float entropy,
+                                int audit_passed, int audit_total,
+                                const std::string& status, const std::string& note) {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : lora_bytes) { h ^= c; h *= 1099511628211ULL; }
+    char sbuf[16];
+    std::snprintf(sbuf, sizeof(sbuf), "%08llx", static_cast<unsigned long long>(h & 0xffffffffULL));
+
+    CheckpointNode nd;
+    nd.id = id;
+    nd.parent_id = parent_id.empty() ? head_id_ : parent_id;
+    nd.branch = branch.empty() ? head_branch_ : branch;
+    nd.sha = lora_bytes.empty() ? "00000000" : std::string(sbuf);
+    nd.size_kb = (lora_bytes.size() + 1023) / 1024;
+    nd.loss = loss;
+    nd.kl_base = kl_base;
+    nd.entropy = entropy;
+    nd.audit_passed = audit_passed;
+    nd.audit_total = audit_total;
+    nd.status = status;
+    nd.note = note;
+    nd.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+                   .count();
+
+    if (!ckpt_dir_.empty() && !lora_bytes.empty()) {
+      std::ofstream bf(ckpt_dir_ + "/lora_" + nd.id + ".bin", std::ios::binary);
+      if (bf) bf.write(lora_bytes.data(), static_cast<std::streamsize>(lora_bytes.size()));
+    }
+    if (!ckpt_dag_path_.empty()) {
+      std::ofstream ofs(ckpt_dag_path_, std::ios::app);
+      if (ofs) {
+        ofs << "{\"id\":\"" << store_json_esc(nd.id)
+            << "\",\"parent_id\":\"" << store_json_esc(nd.parent_id)
+            << "\",\"branch\":\"" << store_json_esc(nd.branch)
+            << "\",\"sha\":\"" << nd.sha
+            << "\",\"base_model\":\"" << nd.base_model
+            << "\",\"size_kb\":" << nd.size_kb
+            << ",\"loss\":" << std::fixed << std::setprecision(5) << nd.loss
+            << ",\"kl_base\":" << nd.kl_base
+            << ",\"entropy\":" << nd.entropy
+            << ",\"audit_passed\":" << nd.audit_passed
+            << ",\"audit_total\":" << nd.audit_total
+            << ",\"status\":\"" << store_json_esc(nd.status)
+            << "\",\"note\":\"" << store_json_esc(nd.note)
+            << "\",\"ts_ms\":" << nd.ts_ms << "}\n";
+      }
+    }
+    ckpt_nodes_.push_back(nd);
+    if (status != "rolled_back") {
+      head_id_ = nd.id;
+      head_branch_ = nd.branch;
+      save_head_locked();
+    }
+    return nd.id;
+  }
+
+  bool load_checkpoint_bytes(const std::string& id, std::string& out_bytes, std::string& out_branch) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& nd : ckpt_nodes_) {
+      if (nd.id == id) {
+        out_branch = nd.branch;
+        if (nd.status == "base" || nd.size_kb == 0) {
+          out_bytes.clear();
+          return true;
+        }
+        std::ifstream bf(ckpt_dir_ + "/lora_" + id + ".bin", std::ios::binary);
+        if (!bf) return false;
+        out_bytes.assign((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());
+        return !out_bytes.empty();
+      }
+    }
+    return false;
+  }
+
+  void set_head(const std::string& id, const std::string& branch = "") {
+    std::lock_guard<std::mutex> lk(mu_);
+    head_id_ = id;
+    if (!branch.empty()) head_branch_ = branch;
+    save_head_locked();
+  }
+
+  std::string checkpoints_json() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::ostringstream oss;
+    oss << "{\"head\":\"" << store_json_esc(head_id_)
+        << "\",\"branch\":\"" << store_json_esc(head_branch_)
+        << "\",\"base_model\":\"MiniCPM5-2B\",\"base_size_mb\":5030,\"nodes\":[";
+    for (size_t i = 0; i < ckpt_nodes_.size(); ++i) {
+      const auto& nd = ckpt_nodes_[i];
+      if (i > 0) oss << ",";
+      oss << "{\"id\":\"" << store_json_esc(nd.id)
+          << "\",\"parent_id\":\"" << store_json_esc(nd.parent_id)
+          << "\",\"branch\":\"" << store_json_esc(nd.branch)
+          << "\",\"sha\":\"" << nd.sha
+          << "\",\"size_kb\":" << nd.size_kb
+          << ",\"loss\":" << std::fixed << std::setprecision(5) << nd.loss
+          << ",\"kl_base\":" << nd.kl_base
+          << ",\"entropy\":" << nd.entropy
+          << ",\"audit_passed\":" << nd.audit_passed
+          << ",\"audit_total\":" << nd.audit_total
+          << ",\"status\":\"" << store_json_esc(nd.status)
+          << "\",\"note\":\"" << store_json_esc(nd.note)
+          << "\",\"is_head\":" << (nd.id == head_id_ ? "true" : "false")
+          << ",\"ts_ms\":" << nd.ts_ms << "}";
+    }
+    oss << "]}";
+    return oss.str();
+  }
+
   // GET /api/train/history -> JSON array of recent train & audit events for live Web UI curves!
   std::string train_history_json(size_t max_rows = 200) const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -746,9 +891,98 @@ class FlightRecorder {
     }
   }
 
+  void save_head_locked() {
+    if (ckpt_dir_.empty()) return;
+    std::ofstream hf(ckpt_dir_ + "/HEAD");
+    if (hf) hf << head_id_ << "\n" << head_branch_ << "\n";
+  }
+
+  void load_checkpoints() {
+    auto get_s = [](const std::string& js, const std::string& key) -> std::string {
+      std::string pat = "\"" + key + "\":\"";
+      size_t p = js.find(pat);
+      if (p == std::string::npos) return "";
+      size_t s = p + pat.size();
+      size_t e = js.find('"', s);
+      return (e != std::string::npos) ? js.substr(s, e - s) : "";
+    };
+    auto get_n = [](const std::string& js, const std::string& key) -> double {
+      std::string pat = "\"" + key + "\":";
+      size_t p = js.find(pat);
+      if (p == std::string::npos) return 0.0;
+      try { return std::stod(js.substr(p + pat.size())); } catch (...) { return 0.0; }
+    };
+    if (!ckpt_dag_path_.empty()) {
+      std::ifstream ifs(ckpt_dag_path_);
+      std::string line;
+      while (std::getline(ifs, line)) {
+        if (line.empty() || line.front() != '{') continue;
+        CheckpointNode nd;
+        nd.id = get_s(line, "id");
+        if (nd.id.empty()) continue;
+        nd.parent_id = get_s(line, "parent_id");
+        nd.branch = get_s(line, "branch");
+        if (nd.branch.empty()) nd.branch = "main";
+        nd.sha = get_s(line, "sha");
+        nd.size_kb = static_cast<size_t>(get_n(line, "size_kb"));
+        nd.loss = static_cast<float>(get_n(line, "loss"));
+        nd.kl_base = static_cast<float>(get_n(line, "kl_base"));
+        nd.entropy = static_cast<float>(get_n(line, "entropy"));
+        nd.audit_passed = static_cast<int>(get_n(line, "audit_passed"));
+        nd.audit_total = static_cast<int>(get_n(line, "audit_total"));
+        nd.status = get_s(line, "status");
+        nd.note = get_s(line, "note");
+        nd.ts_ms = static_cast<int64_t>(get_n(line, "ts_ms"));
+        ckpt_nodes_.push_back(std::move(nd));
+      }
+    }
+    if (ckpt_nodes_.empty()) {
+      CheckpointNode root;
+      root.id = "v0";
+      root.parent_id = "";
+      root.branch = "main";
+      root.sha = "00000000";
+      root.size_kb = 0;
+      root.audit_passed = 5;
+      root.audit_total = 12;
+      root.status = "base";
+      root.note = "Frozen BF16 MiniCPM5-2B base model (0 KB LoRA diff)";
+      root.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count();
+      ckpt_nodes_.push_back(root);
+      if (!ckpt_dag_path_.empty()) {
+        std::ofstream ofs(ckpt_dag_path_, std::ios::app);
+        if (ofs) {
+          ofs << "{\"id\":\"v0\",\"parent_id\":\"\",\"branch\":\"main\",\"sha\":\"00000000\","
+              << "\"base_model\":\"MiniCPM5-2B\",\"size_kb\":0,\"loss\":0,\"kl_base\":0,\"entropy\":0,"
+              << "\"audit_passed\":5,\"audit_total\":12,\"status\":\"base\","
+              << "\"note\":\"Frozen BF16 MiniCPM5-2B base model (0 KB LoRA diff)\",\"ts_ms\":" << root.ts_ms << "}\n";
+        }
+      }
+      head_id_ = "v0";
+      head_branch_ = "main";
+      save_head_locked();
+    } else {
+      head_id_ = ckpt_nodes_.back().id;
+      head_branch_ = ckpt_nodes_.back().branch;
+      std::ifstream hf(ckpt_dir_ + "/HEAD");
+      if (hf) {
+        std::string hid, hbr;
+        if (std::getline(hf, hid) && !hid.empty()) head_id_ = hid;
+        if (std::getline(hf, hbr) && !hbr.empty()) head_branch_ = hbr;
+      }
+    }
+  }
+
   std::string dir_;
   std::string traj_path_;
   std::string train_path_;
+  std::string ckpt_dir_;
+  std::string ckpt_dag_path_;
+  std::string head_id_ = "v0";
+  std::string head_branch_ = "main";
+  std::vector<CheckpointNode> ckpt_nodes_;
   mutable std::mutex mu_;
   std::deque<std::string> recent_ids_;
   std::unordered_map<std::string, TrialRecord> trial_by_id_;
