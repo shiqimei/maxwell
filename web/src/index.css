@@ -148,3 +148,33 @@ body {
 :focus-visible {
   outline-color: var(--ring);
 }
+
+/* Syntax highlighting (highlight.js token classes). Muted hues on the code block's own bg-muted surface. */
+.hljs {
+  --hl-keyword: oklch(0.47 0.17 300);
+  --hl-string: oklch(0.5 0.13 150);
+  --hl-number: oklch(0.55 0.14 60);
+  --hl-title: oklch(0.5 0.15 250);
+  --hl-builtin: oklch(0.52 0.12 210);
+  --hl-variable: oklch(0.55 0.16 20);
+  --hl-meta: oklch(0.55 0.02 260);
+}
+.dark .hljs {
+  --hl-keyword: oklch(0.78 0.12 300);
+  --hl-string: oklch(0.8 0.12 150);
+  --hl-number: oklch(0.82 0.12 70);
+  --hl-title: oklch(0.78 0.11 250);
+  --hl-builtin: oklch(0.8 0.1 210);
+  --hl-variable: oklch(0.78 0.12 20);
+  --hl-meta: oklch(0.7 0.02 260);
+}
+.hljs-keyword, .hljs-selector-tag, .hljs-type, .hljs-doctag { color: var(--hl-keyword); }
+.hljs-string, .hljs-regexp, .hljs-addition, .hljs-attribute, .hljs-template-tag { color: var(--hl-string); }
+.hljs-number, .hljs-literal, .hljs-symbol, .hljs-bullet { color: var(--hl-number); }
+.hljs-title, .hljs-section, .hljs-name, .hljs-selector-id, .hljs-selector-class { color: var(--hl-title); }
+.hljs-built_in, .hljs-class .hljs-title, .hljs-title.class_ { color: var(--hl-builtin); }
+.hljs-variable, .hljs-template-variable, .hljs-params, .hljs-attr, .hljs-property, .hljs-deletion { color: var(--hl-variable); }
+.hljs-meta, .hljs-subst { color: var(--hl-meta); }
+.hljs-comment, .hljs-quote { color: var(--color-muted-foreground); font-style: italic; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 600; }

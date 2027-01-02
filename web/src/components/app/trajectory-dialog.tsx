@@ -25,7 +25,7 @@ const Markdown = lazy(() => import("@/components/app/markdown"));
 function MD({ text, className }: { text: string; className?: string }) {
   return (
     <Suspense fallback={<p className={cn("whitespace-pre-wrap break-words", className)}>{text}</p>}>
-      <Markdown text={text} className={className} block={(code) => <Code>{code}</Code>} />
+      <Markdown text={text} className={className} block={(code, lang) => <Code lang={lang}>{code}</Code>} />
     </Suspense>
   );
 }
@@ -382,7 +382,7 @@ const StepItem = memo(function StepItem({ step: s, index, last, prev }: { step: 
         {s.bash_cmd && tool.kind === "bash" ? (
           <div className="space-y-1.5">
             <Label icon={<TerminalSquare className="size-3.5" />} copy={s.bash_cmd}>{t("traj.command")}</Label>
-            <Code>{s.bash_cmd}</Code>
+            <Code lang="bash">{s.bash_cmd}</Code>
             {s.stdout ? (
               <>
                 <Label icon={<CornerDownRight className="size-3.5" />} copy={s.stdout}>{t("traj.output")}</Label>
@@ -613,8 +613,28 @@ function CopyButton({ value }: { value: string }) {
 
 const CLAMP_LINES = 14;
 
-function Code({ children, muted, error, plain }: { children: string; muted?: boolean; error?: boolean; plain?: boolean }) {
+const MAX_HIGHLIGHT = 20_000;
+
+/** Highlighted HTML for `code` once the highlighter chunk has loaded; null for plain text. */
+function useHighlight(code: string, lang?: string) {
+  const [html, setHtml] = useState<string | null>(null);
+  useEffect(() => {
+    setHtml(null);
+    if (!lang || code.length > MAX_HIGHLIGHT) return;
+    let alive = true;
+    void import("@/lib/highlight").then(({ highlight }) => {
+      if (alive) setHtml(highlight(code, lang.toLowerCase()));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [code, lang]);
+  return html;
+}
+
+function Code({ children, muted, error, plain, lang }: { children: string; muted?: boolean; error?: boolean; plain?: boolean; lang?: string }) {
   const { t } = useI18n();
+  const html = useHighlight(children, error || plain ? undefined : lang);
   const lines = children.split("\n").length;
   const [expanded, setExpanded] = useState(false);
   // Prose (fetched pages) is few lines of long paragraphs, so it also folds by length.
@@ -633,10 +653,10 @@ function Code({ children, muted, error, plain }: { children: string; muted?: boo
               ),
           clamp && (plain ? "max-h-[144px]" : "max-h-[260px]"),
           clamp && "overflow-hidden [mask-image:linear-gradient(to_bottom,black_75%,transparent)]",
+          html && "hljs",
         )}
-      >
-        {children}
-      </pre>
+        {...(html ? { dangerouslySetInnerHTML: { __html: html } } : { children })}
+      />
       {long ? (
         <button type="button" className="mt-1 text-[11px] text-muted-foreground hover:text-foreground" onClick={() => setExpanded((e) => !e)}>
           {expanded ? t("traj.showLess") : plain ? t("traj.showMore") : t("traj.showAll", { n: lines })}

@@ -85,6 +85,8 @@ export function OverviewPage() {
         <WorkersPanel nodes={st?.nodes ?? []} faults={p?.node_faults ?? 0} requeued={p?.requeued_tasks ?? 0} />
       </div>
 
+      <TrainingCurvesPanel />
+
       <Panel
         title={t("ov.recent")}
         actions={
@@ -101,6 +103,74 @@ export function OverviewPage() {
 }
 
 type Series = "rollouts_per_s" | "tok_per_s";
+type TrainMetric = "loss" | "kl_base" | "entropy" | "clip_frac";
+
+interface TrainStepRow {
+  ts_ms: number;
+  event: string;
+  policy_ver?: number;
+  loss?: number;
+  kl_base?: number;
+  entropy?: number;
+  clip_frac?: number;
+  zero_var_skip?: number;
+}
+
+function TrainingCurvesPanel() {
+  const [metric, setMetric] = useState<TrainMetric>("loss");
+  const [rows, setRows] = useState<TrainStepRow[]>([]);
+
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      fetch("/api/train/history")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { steps?: TrainStepRow[] } | null) => {
+          if (!alive || !d?.steps) return;
+          setRows(d.steps.filter((s) => s.event === "train"));
+        })
+        .catch(() => {});
+    };
+    load();
+    const id = setInterval(load, 5000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+
+  if (rows.length === 0) return null;
+
+  return (
+    <Panel
+      title="RL Training Curves"
+      actions={
+        <Tabs value={metric} onValueChange={(v) => setMetric(v as TrainMetric)}>
+          <TabsList className="h-7">
+            <TabsTrigger value="loss" className="h-6 px-2 text-[11px]">Loss</TabsTrigger>
+            <TabsTrigger value="kl_base" className="h-6 px-2 text-[11px]">KL</TabsTrigger>
+            <TabsTrigger value="entropy" className="h-6 px-2 text-[11px]">Entropy</TabsTrigger>
+            <TabsTrigger value="clip_frac" className="h-6 px-2 text-[11px]">Clip</TabsTrigger>
+          </TabsList>
+        </Tabs>
+      }
+    >
+      <div className="h-[180px]">
+        <ResponsiveContainer width="100%" height="100%">
+          <AreaChart data={rows} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
+            <defs>
+              <linearGradient id="trFill" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="var(--foreground)" stopOpacity={0.14} />
+                <stop offset="100%" stopColor="var(--foreground)" stopOpacity={0} />
+              </linearGradient>
+            </defs>
+            <XAxis dataKey="policy_ver" tickFormatter={(v) => `v${v}`} tick={{ fontSize: 10 }} />
+            <YAxis width={46} tick={{ fontSize: 10 }} />
+            <ChartTooltip />
+            <Area type="monotone" dataKey={metric} stroke="var(--foreground)" fill="url(#trFill)" strokeWidth={1.5} />
+          </AreaChart>
+        </ResponsiveContainer>
+      </div>
+    </Panel>
+  );
+}
 
 /** Server-side history when available (/api/pipeline/history); otherwise sample locally while the page is open. */
 function ThroughputPanel({ pipeline }: { pipeline?: Pipeline }) {
