@@ -187,7 +187,7 @@ class SessionManager {
     int total_gen_toks = 0;
 
     for (int step = 0; step < max_steps; ++step) {
-      auto out_ids = worker.generate_with_prefix(prompt_ids, 1024, temp);
+      auto out_ids = worker.gen_prefix(prompt_ids, 1024, temp);
       total_gen_toks += static_cast<int>(out_ids.size());
       std::string raw = tok.decode(out_ids, /*skip_special=*/false);
       // Strip trailing <|im_end|> / </s>
@@ -267,7 +267,17 @@ class SessionManager {
     if (it == sessions_.end()) return "{\"error\":\"session deleted\"}";
     it->second.messages.push_back(std::move(am));
     it->second.updated_ms = now_ms();
-    return serialize_session_locked(it->second);
+    std::string js = serialize_session_locked(it->second);
+    // Persist real user trajectory (NEVER sent to ReplayQueue / RL Trainer — strictly user_session lane!)
+    if (!store_dir_.empty()) {
+      std::ofstream tf(store_dir_ + "/user_trajectories.jsonl", std::ios::app);
+      if (tf) {
+        tf << "{\"lane\":\"user_session\",\"recorded_ms\":" << now_ms() << ",\"session\":" << js << "}\n";
+      }
+      std::ofstream sf(store_dir_ + "/" + id + ".json");
+      if (sf) sf << js;
+    }
+    return js;
   }
 
  private:

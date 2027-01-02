@@ -5,17 +5,15 @@ import {
   ChevronRight,
   FolderOpen,
   GitBranch,
-  Globe,
   Loader2,
   MessageSquarePlus,
-  Search,
-  Terminal,
   Trash2,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { Markdown } from "@/components/app/markdown";
+import { CollapsibleToolTrace } from "@/components/app/trajectory-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
@@ -59,35 +57,6 @@ const STARTERS = [
   "Search local arXiv for 'Looped Transformer' papers and summarize the top hit.",
   "Inspect the workspace with bash, write a small C++20 hello test, compile and run it.",
 ];
-
-function ToolCard({ trace }: { trace: SessionToolTrace }) {
-  const [open, setOpen] = useState(false);
-  const Icon = trace.name === "web_search" ? Search : trace.name === "web_fetch" ? Globe : Terminal;
-  const ok = trace.exit_code === 0;
-  return (
-    <div className="overflow-hidden rounded-lg border border-border/80 bg-muted/30 text-xs">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/60"
-      >
-        {open ? <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />}
-        <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="font-mono text-[11px] font-medium text-foreground">{trace.name}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">{trace.arg}</span>
-        <span className={cn("shrink-0 font-mono text-[10px]", ok ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400")}>
-          exit {trace.exit_code}
-        </span>
-        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{Math.round(trace.wall_ms)}ms</span>
-      </button>
-      {open ? (
-        <pre className="max-h-64 overflow-auto border-t border-border/60 bg-background/70 px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-words">
-          {trace.output}
-        </pre>
-      ) : null}
-    </div>
-  );
-}
 
 function ThinkingBlock({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
@@ -331,7 +300,14 @@ export function SessionsPage() {
                     {m.tools && m.tools.length > 0 ? (
                       <div className="space-y-1.5">
                         {m.tools.map((tr, ti) => (
-                          <ToolCard key={ti} trace={tr} />
+                          <CollapsibleToolTrace
+                            key={ti}
+                            name={tr.name}
+                            arg={tr.arg}
+                            exitCode={tr.exit_code}
+                            output={tr.output}
+                            wallMs={tr.wall_ms}
+                          />
                         ))}
                       </div>
                     ) : null}

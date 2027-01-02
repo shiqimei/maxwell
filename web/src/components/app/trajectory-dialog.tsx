@@ -288,7 +288,7 @@ function Siblings({ group, current }: { group: string; current: string }) {
               title={r.trial_id}
               className={cn(
                 "flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-left transition-colors",
-                isCurrent ? "border-foreground/30 bg-background" : "border-transparent bg-muted/60 hover:bg-muted",
+                isCurrent ? "border-foreground/30 bg-background" : "border-transparent bg-foreground/[0.05] hover:bg-foreground/[0.09]",
               )}
             >
               <span className={cn("size-1.5 rounded-full", o.label === "out.passed" ? "bg-emerald-500" : o.variant === "destructive" ? "bg-destructive" : "bg-muted-foreground/50")} />
@@ -459,7 +459,7 @@ function WebSearchCall({ query, step: s }: { query: string; step: Step }) {
               const { host, path } = splitUrl(h.url);
               return (
                 <li key={i}>
-                  <a href={safeHref(h.url)} target="_blank" rel="noopener noreferrer" className="group/hit block px-3 py-2.5 transition-colors hover:bg-muted">
+                  <a href={safeHref(h.url)} target="_blank" rel="noopener noreferrer" className="group/hit block px-3 py-2.5 transition-colors hover:bg-foreground/[0.05]">
                     <div className="flex min-w-0 items-baseline gap-1.5 text-[11px] text-muted-foreground">
                       <span className="shrink-0 text-foreground/80">{host}</span>
                       <span className="truncate">{path}</span>
@@ -498,7 +498,7 @@ function WebFetchCall({ url, step: s }: { url: string; step: Step }) {
         href={safeHref(url)}
         target="_blank"
         rel="noopener noreferrer"
-        className="flex min-w-0 items-center gap-2 rounded-md bg-muted px-3 py-2 text-[13px] transition-colors hover:bg-muted/70"
+        className="flex min-w-0 items-center gap-2 rounded-md bg-muted px-3 py-2 text-[13px] transition-colors hover:bg-foreground/[0.08]"
         title={url}
       >
         <span className="shrink-0">{host}</span>
@@ -680,4 +680,64 @@ function Prose({ text, omitCode }: { text: string; omitCode?: string }) {
   }, [text, omitCode]);
   if (!body) return null;
   return <MD text={body} className="text-[13px] leading-6 text-foreground" />;
+}
+
+/** Reusable collapsible tool card sharing the exact TrajectoryDialog renderers (Web search / Web fetch / Bash). */
+export function CollapsibleToolTrace({
+  name,
+  arg,
+  exitCode,
+  output,
+  wallMs,
+}: {
+  name: string;
+  arg: string;
+  exitCode: number;
+  output: string;
+  wallMs: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const ok = exitCode === 0;
+  const Icon = name === "web_search" ? Compass : name === "web_fetch" ? Globe : Terminal;
+  const stepLike: Step = {
+    turn: 1,
+    assistant_text: "",
+    bash_cmd: name === "bash" ? arg : `${name}: ${arg}`,
+    exit_code: exitCode,
+    stdout: ok ? output : "",
+    stderr: ok ? "" : output,
+    exec_ms: wallMs,
+  };
+  return (
+    <div className="overflow-hidden rounded-lg border border-border/80 bg-muted/25">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/60"
+      >
+        <ChevronDown className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", !open && "-rotate-90")} />
+        <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+        <span className="font-mono text-[11px] font-medium text-foreground">{name}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">{arg}</span>
+        <span className={cn("shrink-0 font-mono text-[10px]", ok ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400")}>
+          exit {exitCode}
+        </span>
+        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{Math.round(wallMs)}ms</span>
+      </button>
+      {open ? (
+        <div className="border-t border-border/60 bg-background/60 p-3">
+          {name === "web_search" ? (
+            <WebSearchCall query={arg} step={stepLike} />
+          ) : name === "web_fetch" ? (
+            <WebFetchCall url={arg} step={stepLike} />
+          ) : (
+            <div className="space-y-2">
+              <Code lang="bash">{arg}</Code>
+              {output ? <Code muted={ok} error={!ok}>{output}</Code> : null}
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
 }
