@@ -481,6 +481,13 @@ class FlightRecorder {
     int64_t ts_ms = 0;
   };
 
+  std::string next_ckpt_id(const std::string& suffix = "") const {
+    std::lock_guard<std::mutex> lk(mu_);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "ckpt_%03zu", ckpt_nodes_.size());
+    return std::string(buf) + suffix;
+  }
+
   std::string current_head() const {
     std::lock_guard<std::mutex> lk(mu_);
     return head_id_;
@@ -938,7 +945,7 @@ class FlightRecorder {
     }
     if (ckpt_nodes_.empty()) {
       CheckpointNode root;
-      root.id = "v0";
+      root.id = "ckpt_000";
       root.parent_id = "";
       root.branch = "main";
       root.sha = "00000000";
@@ -954,13 +961,13 @@ class FlightRecorder {
       if (!ckpt_dag_path_.empty()) {
         std::ofstream ofs(ckpt_dag_path_, std::ios::app);
         if (ofs) {
-          ofs << "{\"id\":\"v0\",\"parent_id\":\"\",\"branch\":\"main\",\"sha\":\"00000000\","
+          ofs << "{\"id\":\"ckpt_000\",\"parent_id\":\"\",\"branch\":\"main\",\"sha\":\"00000000\","
               << "\"base_model\":\"MiniCPM5-2B\",\"size_kb\":0,\"loss\":0,\"kl_base\":0,\"entropy\":0,"
               << "\"audit_passed\":5,\"audit_total\":12,\"status\":\"base\","
               << "\"note\":\"Frozen BF16 MiniCPM5-2B base model (0 KB LoRA diff)\",\"ts_ms\":" << root.ts_ms << "}\n";
         }
       }
-      head_id_ = "v0";
+      head_id_ = "ckpt_000";
       head_branch_ = "main";
       save_head_locked();
     } else {
@@ -980,7 +987,7 @@ class FlightRecorder {
   std::string train_path_;
   std::string ckpt_dir_;
   std::string ckpt_dag_path_;
-  std::string head_id_ = "v0";
+  std::string head_id_ = "ckpt_000";
   std::string head_branch_ = "main";
   std::vector<CheckpointNode> ckpt_nodes_;
   mutable std::mutex mu_;
